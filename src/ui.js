@@ -16,6 +16,61 @@ function useRadar(controller) {
   return useSyncExternalStore(subscribe, read, read);
 }
 
+/**
+ * In-page fallbacks for the plugin's own shortcuts.
+ *
+ * The host registry owns the gestures whenever it accepted every command. When
+ * it refused one (an older Web build, a browser that dislikes Alt-only
+ * bindings), these listeners keep the same keys alive. They run in the bubble
+ * phase and skip anything the host already handled.
+ */
+function useShortcutFallback(controller) {
+  useEffect(function () {
+    if (controller.hasShortcut === true) return undefined;
+    const onKey = function (event) {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey) return;
+      if (event.altKey && event.shiftKey) {
+        if (event.code === 'KeyS') {
+          event.preventDefault();
+          controller.toggleSplit();
+        }
+        return;
+      }
+      if (!event.altKey) return;
+      const digit = /^Digit([1-6])$/.exec(event.code);
+      if (digit !== null) {
+        const id = typeof controller.splitIds === 'function' ? controller.splitIds()[Number(digit[1]) - 1] : undefined;
+        if (id !== undefined) {
+          event.preventDefault();
+          controller.focusPane(id);
+        }
+        return;
+      }
+      if (event.code === 'BracketRight') {
+        event.preventDefault();
+        controller.cyclePinned(1);
+        return;
+      }
+      if (event.code === 'BracketLeft') {
+        event.preventDefault();
+        controller.cyclePinned(-1);
+        return;
+      }
+      if (event.code === 'KeyP') {
+        event.preventDefault();
+        controller.togglePinnedCurrent();
+        return;
+      }
+      if (event.code === 'KeyR') {
+        event.preventDefault();
+        controller.toggle();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return function () { window.removeEventListener('keydown', onKey); };
+  }, [controller]);
+}
+
 function useNow(interval) {
   const tick = interval || 1000;
   const [now, setNow] = useState(Date.now());
@@ -82,6 +137,9 @@ function Icon(props) {
       break;
     case 'pin-filled':
       children = [h('path', { d: 'M5.2 2.2h5.6l-.9 3.2 2.1 2.2H4l2.1-2.2-.9-3.2Z', fill: 'currentColor' }), iconPath('M8 7.6v6.2')];
+      break;
+    case 'lock':
+      children = [iconRect(3.4, 6.8, 9.2, 7, 1.3), iconPath('M5.6 6.8V4.9a2.4 2.4 0 0 1 4.8 0v1.9'), iconPath('M8 9.7v1.8')];
       break;
     case 'stop':
       children = [iconRect(4.2, 4.2, 7.6, 7.6, 1.2, { fill: 'currentColor', stroke: 'none' })];
@@ -168,6 +226,7 @@ function Icon(props) {
       children = [iconPath('M3 8.2 6.4 11.6 13 4.6')];
       break;
     case 'warning':
+    case 'approval':
       children = [iconPath('M8 2.2 14 13H2z'), iconPath('M8 6.2v3.2'), iconPath('M8 11.4h.01')];
       break;
     case 'plus':
@@ -208,6 +267,44 @@ function Icon(props) {
       break;
     case 'session':
       children = [iconPath('M2.4 3.2h11.2v7.4H7.2l-2.8 2.6v-2.6H2.4z')];
+      break;
+    case 'split':
+      children = [
+        iconRect(2.2, 2.2, 5.1, 5.1, 1.1, { key: 'a' }),
+        iconRect(8.7, 2.2, 5.1, 5.1, 1.1, { key: 'b' }),
+        iconRect(2.2, 8.7, 5.1, 5.1, 1.1, { key: 'c' }),
+        iconRect(8.7, 8.7, 5.1, 5.1, 1.1, { opacity: 0.42, key: 'd' }),
+      ];
+      break;
+    case 'split-focus':
+      children = [iconRect(2.2, 2.2, 11.6, 11.6, 1.6, { opacity: 0.4, key: 'a' }), iconRect(4.6, 4.6, 6.8, 6.8, 1.2, { key: 'b' })];
+      break;
+    case 'dock':
+      children = [iconRect(2.1, 2.6, 11.8, 10.8, 1.8, { key: 'frame' }), iconPath('M9.9 2.6v10.8', { key: 'split' }), iconPath('M11.6 5.6h1.3M11.6 8h1.3M11.6 10.4h1.3', { opacity: 0.55, key: 'lines' })];
+      break;
+    case 'undo':
+      children = [iconPath('M5.4 3.2 2.6 6l2.8 2.8'), iconPath('M2.8 6h6.1a4.2 4.2 0 0 1 0 8.4H5.6')];
+      break;
+    case 'redo':
+      children = [iconPath('M10.6 3.2 13.4 6l-2.8 2.8'), iconPath('M13.2 6H7.1a4.2 4.2 0 0 0 0 8.4h3.3')];
+      break;
+    case 'agent':
+      children = [iconCircle(8, 5, 2.3), iconPath('M3.5 13.4a4.6 4.6 0 0 1 9 0')];
+      break;
+    case 'home':
+      children = [iconPath('M2.4 7.3 8 2.5l5.6 4.8'), iconPath('M4.1 6.5v7h7.8v-7')];
+      break;
+    case 'timer':
+      children = [iconCircle(8, 8.6, 5), iconPath('M8 5.8v2.8l1.9 1.2'), iconPath('M6.4 1.9h3.2')];
+      break;
+    case 'shield':
+      children = [iconPath('M8 1.9 13 3.7v4.1c0 3-2 5.2-5 6.3-3-1.1-5-3.3-5-6.3V3.7z'), iconPath('M5.9 7.9 7.4 9.4l2.9-3')];
+      break;
+    case 'columns':
+      children = [iconRect(2.2, 3, 11.6, 10, 1.4), iconPath('M8 3v10')];
+      break;
+    case 'eye':
+      children = [iconPath('M1.8 8S4.3 3.9 8 3.9 14.2 8 14.2 8 11.7 12.1 8 12.1 1.8 8 1.8 8Z'), iconCircle(8, 8, 1.9)];
       break;
     default:
       children = [iconCircle(8, 8, 4.8)];
@@ -382,16 +479,6 @@ function sessionSubline(entry, now) {
   return parts;
 }
 
-/** One-line "what is it doing" label for the sidebar pin strip. */
-function sidebarPinStatus(entry) {
-  if (entry.stalled === true) return '疑似卡住 ' + formatDuration(entry.stalledMs);
-  if (entry.status === 'approval') return '等你审批' + waitingSuffix(entry);
-  if (entry.status === 'question') return '等你回答' + waitingSuffix(entry);
-  if (entry.status === 'tool') return entry.currentTool && entry.currentTool.label ? entry.currentTool.label : '调用工具';
-  if (entry.status === 'running') return entry.phase === 'thinking' ? '思考中' : '运行中';
-  return entry.statusLabel || '已固定';
-}
-
 /** The user-chosen safety window as a short label, e.g. "5 分钟". */
 function stallWindowLabel(ms) {
   const minutes = Math.round(((Number(ms) || STALL_AFTER_MS) / 60000) * 10) / 10;
@@ -422,13 +509,6 @@ function liveLine(entry) {
   if (entry.running) return { icon: h(Icon, { name: 'spark', size: 14 }), label: entry.phaseLabel, detail: entry.currentTodo ? entry.currentTodo.content : (entry.reasoning || '正在推进本轮任务'), elapsed: formatDuration(entry.turnTimeMs) };
   if (entry.lastAction) return { icon: h(ToolGlyph, { category: toolCategory(entry.lastAction.name), size: 14 }), label: entry.lastAction.label, detail: entry.lastAction.detail || entry.lastAction.name, elapsed: entry.lastAction.durationMs ? formatDuration(entry.lastAction.durationMs) : '' };
   return { icon: h(Icon, { name: 'clock', size: 14 }), label: entry.statusLabel, detail: entry.lastText || '还没有可展示的动作', elapsed: entry.lastEventAgo !== null ? formatRelative(entry.lastEventAt, Date.now()) : '' };
-}
-
-function timeMetric(label, value, title) {
-  return h('span', { className: 'dsr-card__time', title: title || undefined }, [
-    h('span', { className: 'dsr-card__time-label', key: 'l' }, label),
-    h('strong', { className: 'dsr-card__time-value', key: 'v' }, value > 0 ? formatDuration(value) : '—'),
-  ]);
 }
 
 function SessionRow(props) {
@@ -488,8 +568,9 @@ function SessionRow(props) {
       ]),
     ]),
     h('div', { className: 'dsr-row-actions', key: 'actions' }, [
-      props.onSelect ? h(IconButton, { key: 'detail', name: 'layers', label: '查看实时详情', onClick: function () { props.onSelect(entry.id); } }) : null,
-      props.onPin ? h(IconButton, { key: 'pin', name: entry.pinned ? 'pin-filled' : 'pin', label: entry.pinned ? '取消固定' : '固定到快捷栏', active: entry.pinned, onClick: function () { props.onPin(entry.id); } }) : null,
+      props.onSplit ? h(IconButton, { key: 'split', name: entry.split ? 'split-focus' : 'split', label: entry.split ? '从分屏移除' : '加入分屏监控', active: entry.split === true, onClick: function () { props.onSplit(entry.id); } }) : null,
+      props.onProtect ? h(IconButton, { key: 'protect', name: 'lock', label: entry.protected ? '取消保护' : '保护：不自动归档、不自动删除', active: entry.protected === true, onClick: function () { props.onProtect(entry.id); } }) : null,
+      props.onPin ? h(IconButton, { key: 'pin', name: entry.pinned ? 'pin-filled' : 'pin', label: entry.pinned ? '取消固定' : '固定到标签栏', active: entry.pinned, onClick: function () { props.onPin(entry.id); } }) : null,
       props.onOpen ? h(IconButton, { key: 'open', name: 'arrow-right', label: '直接进入会话', onClick: function () { props.onOpen(entry.id); } }) : null,
     ]),
   ]);
@@ -510,28 +591,12 @@ const CARD_TEXTURES = [
 ];
 
 const PREF_TABS = [
-  { value: 'appearance', label: '外观' },
-  { value: 'tree', label: '会话树' },
-  { value: 'scope', label: '范围' },
-  { value: 'quick', label: '快捷栏' },
-  { value: 'display', label: '显示' },
+  { value: 'appearance', label: '外观', icon: 'spark' },
+  { value: 'scope', label: '范围', icon: 'calendar' },
+  { value: 'split', label: '分屏', icon: 'split' },
+  { value: 'archive', label: '归档', icon: 'archive' },
+  { value: 'display', label: '显示', icon: 'settings' },
 ];
-
-/** Where the conversation tree's entry button sits; every seat is optional. */
-const TREE_ENTRY_OPTIONS = [
-  { value: 'float', label: '浮动按钮' },
-  { value: 'composer', label: '输入栏' },
-  { value: 'both', label: '两处都要' },
-  { value: 'none', label: '不显示' },
-];
-
-/** One line per seat choice, so the setting explains itself. */
-const TREE_ENTRY_HINTS = {
-  float: '浮动按钮浮在会话右下角，按住就能拖到顺手的地方。',
-  composer: '按钮固定在输入框发送键左边，和发送动作挨在一起。',
-  both: '两处都显示：右下角的浮动按钮，加上发送键旁的一枚。',
-  none: '都不显示。会话树仍会为打开它的会话保留已经开着的面板。',
-};
 
 function PrefsSidebar(props) {
   const [tab, setTab] = useState('appearance');
@@ -597,19 +662,28 @@ function PrefsSidebar(props) {
     })),
     h('p', { className: 'dsr-settings__hint', key: 'hint' }, '默认：近 7 天。筛选条里的「全部时间」可以看到更早的历史。'),
   ]);
-  const display = h('div', { className: 'dsr-settings__section', key: 'display' }, [
-    h('div', { className: 'dsr-settings__section-head', key: 'head' }, [
-      h('span', { className: 'dsr-settings__section-title', key: 't' }, '显示与提醒'),
-      h('span', { className: 'dsr-settings__badge', key: 'b' }, '界面'),
-    ]),
-    h('p', { className: 'dsr-settings__note', key: 'note' }, '控制雷达入口、子会话、完成提醒与「疑似卡住」的安全区间；偏好只保存在本机。'),
-    h('label', { className: 'dsr-toggle', key: 'rail' }, [h('span', null, '显示右侧雷达入口'), h('input', { type: 'checkbox', checked: prefs.showRail !== false, onChange: function (event) { set('showRail', event.target.checked); } })]),
-    h('label', { className: 'dsr-toggle', key: 'subagents' }, [h('span', null, '显示子会话'), h('input', { type: 'checkbox', checked: prefs.includeSubagents !== false, onChange: function (event) { set('includeSubagents', event.target.checked); } })]),
-    h('label', { className: 'dsr-toggle', key: 'compact' }, [h('span', null, '紧凑卡片'), h('input', { type: 'checkbox', checked: prefs.compact === true, onChange: function (event) { set('compact', event.target.checked); } })]),
-    h('label', { className: 'dsr-toggle', key: 'badge' }, [h('span', null, '完成待验收提醒'), h('input', { type: 'checkbox', checked: prefs.completionBadge !== false, onChange: function (event) { set('completionBadge', event.target.checked); } })]),
-    h('div', { className: 'dsr-settings__field', key: 'stall' }, [
-      h('span', { className: 'dsr-settings__fieldlabel', key: 'label' }, '疑似卡住的安全区间'),
-      h('span', { className: 'dsr-settings__unit', key: 'unit' }, [
+  const display = h('div', { className: cx('dsr-settings__section', 'dsr-ws-settings'), key: 'display' }, [
+    h('span', { className: 'dsr-ws-group__title', key: 'title' }, [h(Icon, { name: 'settings', size: 12, key: 'i' }), h('span', { key: 'x' }, '显示与提醒')]),
+    h(WsSettingRow, {
+      key: 'rail', icon: 'pulse', title: '右侧雷达入口', sub: '常驻的会话雷达按钮',
+      children: h(WsSwitch, { checked: prefs.showRail !== false, onChange: function (value) { set('showRail', value); } }),
+    }),
+    h(WsSettingRow, {
+      key: 'subagents', icon: 'agent', title: '显示子会话', sub: '把子代理会话一起列出来',
+      children: h(WsSwitch, { checked: prefs.includeSubagents !== false, onChange: function (value) { set('includeSubagents', value); } }),
+    }),
+    h(WsSettingRow, {
+      key: 'compact', icon: 'layers', title: '紧凑卡片', sub: '卡片只留一行摘要',
+      children: h(WsSwitch, { checked: prefs.compact === true, onChange: function (value) { set('compact', value); } }),
+    }),
+    h(WsSettingRow, {
+      key: 'badge', icon: 'check', title: '完成待验收提醒', sub: '跑完但还没点开时留个标记',
+      children: h(WsSwitch, { checked: prefs.completionBadge !== false, onChange: function (value) { set('completionBadge', value); } }),
+    }),
+    h(WsSettingRow, {
+      key: 'stall', icon: 'timer', title: '疑似卡住的安全区间',
+      sub: '跑过这个时长才提醒',
+      children: h('span', { className: 'dsr-settings__unit' }, [
         h('input', {
           key: 'input',
           type: 'number',
@@ -631,97 +705,38 @@ function PrefsSidebar(props) {
         h('span', { className: 'dsr-settings__suffix', key: 'suffix' }, '分钟'),
         h('button', {
           type: 'button', key: 'reset', className: 'dsr-settings__reset',
-          title: '恢复默认 5 分钟', 'aria-label': '把安全区间恢复为默认 5 分钟',
+          title: '恢复默认 ' + STALL_MINUTES_DEFAULT + ' 分钟', 'aria-label': '把安全区间恢复为默认 ' + STALL_MINUTES_DEFAULT + ' 分钟',
           onClick: function () { commitStall(STALL_MINUTES_DEFAULT); },
         }, '默认'),
       ]),
-    ]),
-    h('p', { className: 'dsr-settings__hint', key: 'stall-hint' }, '一次工具调用跑过这个时长（或运行中静默这么久）才标成「疑似卡住」，默认 ' + STALL_MINUTES_DEFAULT + ' 分钟，可填 ' + STALL_MINUTES_MIN + '–' + STALL_MINUTES_MAX + ' 分钟。'),
+    }),
+    h('p', { className: 'dsr-ws-hint', key: 'stall-hint' }, '一次工具调用跑过这个时长（或运行中静默这么久）才标成「疑似卡住」，可填 ' + STALL_MINUTES_MIN + '–' + STALL_MINUTES_MAX + ' 分钟。'),
   ]);
-  const quickState = props.state || {};
-  const quickEntries = Array.isArray(quickState.entries) ? quickState.entries : [];
-  const quickWorkspaces = Array.isArray(quickState.workspaces) ? quickState.workspaces : [];
-  const sessionChoices = quickEntries.filter(function (entry) { return entry.pinned === true; }).concat(quickEntries.filter(function (entry) { return entry.pinned !== true && (isLiveEntry(entry) || entry.unread === true); }).slice(0, 10));
-  const workspaceChoices = quickWorkspaces.slice(0, 8);
-  const quick = h('div', { className: 'dsr-settings__section', key: 'quick' }, [
-    h('div', { className: 'dsr-settings__section-head', key: 'head' }, [
-      h('span', { className: 'dsr-settings__section-title', key: 't' }, '快捷栏与置顶'),
-      h('span', { className: 'dsr-settings__badge', key: 'b' }, '导航'),
-    ]),
-    h('p', { className: 'dsr-settings__note', key: 'note' }, '小快捷栏保留运行中、待验收和固定项目；卡片与图标模式只展示固定会话，可在会话里的设置按钮随时切换。'),
-    h(QuickNavOptions, { prefs: prefs, controller: controller, currentId: quickState.currentId, key: 'navigation' }),
-    h('label', { className: 'dsr-toggle', key: 'sidepins' }, [h('span', null, '在工作区栏顶部置顶会话'), h('input', { type: 'checkbox', checked: prefs.showSidebarPins !== false, onChange: function (event) { set('showSidebarPins', event.target.checked); } })]),
-    h('p', { className: 'dsr-settings__hint', key: 'sidepins-hint' }, '和右侧快捷栏一样：正在运行、已固定的会话，以及你当前正在看的那个会话都会顶到左侧工作区栏最上面，最多 ' + SIDEBAR_PIN_MAX + ' 个；标题可以点开或收起，侧边栏收成图标条时自动隐藏。'),
-    h('div', { className: 'dsr-settings__label', key: 'sessions-label' }, '会话 · 可填写两字图标短名'),
-    sessionChoices.length === 0 ? h('p', { className: 'dsr-settings__hint', key: 'sessions-empty' }, '还没有运行中或钉住的会话。') : h('div', { className: 'dsr-quickpin-list', key: 'sessions' }, sessionChoices.map(function (entry) {
-      return h('div', { className: cx('dsr-quickpin', entry.pinned && 'is-pinned'), key: 's:' + entry.id }, [
-        h('span', { className: 'dsr-quickpin__icon', key: 'icon' }, h(Icon, { name: 'session', size: 13 })),
-        h('span', { className: 'dsr-quickpin__copy', key: 'copy' }, [
-          h('span', { className: 'dsr-quickpin__title', key: 'title', title: entry.title }, entry.title),
-          h('span', { className: 'dsr-quickpin__meta', key: 'meta' }, [entry.workspace || '', entry.pinned ? '已固定' : isLiveEntry(entry) ? '运行中' : entry.unread ? '待验收' : ''].filter(Boolean).join(' · ')),
-        ]),
-        entry.pinned ? h('input', { type: 'text', className: 'dsr-qnav-alias', key: 'alias', maxLength: 4, value: (prefs.quickNavLabels || {})[entry.id] || '', placeholder: quickNavIdentity(entry).short, 'aria-label': '会话短名：' + entry.title, title: '自定义图标短名（最多 2 字）', onChange: function (event) { set('quickNavLabels', { ...(prefs.quickNavLabels || {}), [entry.id]: event.target.value }); } }) : null,
-        h(IconButton, { key: 'pin', name: entry.pinned ? 'pin-filled' : 'pin', label: (entry.pinned ? '从快捷栏取消固定 ' : '固定到快捷栏 ') + entry.title, active: entry.pinned, onClick: function () { controller.togglePin(entry.id); } }),
-      ]);
-    })),
-    h('div', { className: 'dsr-settings__label', key: 'workspaces-label' }, '工作区'),
-    workspaceChoices.length === 0 ? h('p', { className: 'dsr-settings__hint', key: 'workspaces-empty' }, '还没有工作区。') : h('div', { className: 'dsr-quickpin-list', key: 'workspaces' }, workspaceChoices.map(function (workspace) {
-      return h('div', { className: cx('dsr-quickpin', workspace.pinned && 'is-pinned'), key: 'w:' + workspace.id }, [
-        h('span', { className: 'dsr-quickpin__icon is-workspace', key: 'icon' }, h(Icon, { name: 'folder', size: 13 })),
-        h('span', { className: 'dsr-quickpin__copy', key: 'copy' }, [
-          h('span', { className: 'dsr-quickpin__title', key: 'title', title: workspace.title }, workspace.title),
-          h('span', { className: 'dsr-quickpin__meta', key: 'meta' }, [workspace.count + ' 个会话', workspace.pinned ? '已固定' : '未固定'].join(' · ')),
-        ]),
-        h(IconButton, { key: 'pin', name: workspace.pinned ? 'pin-filled' : 'pin', label: (workspace.pinned ? '从快捷栏取消固定 ' : '固定到快捷栏 ') + workspace.title, active: workspace.pinned, onClick: function () { controller.toggleWorkspacePin(workspace.id); } }),
-      ]);
-    })),
-    h('p', { className: 'dsr-settings__hint', key: 'hint' }, '也可以直接在会话卡片、工作区卡片或右侧快捷栏的图钉按钮上操作。'),
-    h('p', { className: 'dsr-settings__hint', key: 'keys' }, '快捷键：Alt+] / Alt+[ 在固定会话间切换，Alt+P 固定或取消固定当前会话。'),
-  ]);
-  const treeEntry = prefs.treeEntry || 'float';
-  const tree = h('div', { className: 'dsr-settings__section', key: 'tree' }, [
-    h('div', { className: 'dsr-settings__section-head', key: 'head' }, [
-      h('span', { className: 'dsr-settings__section-title', key: 't' }, '会话树入口'),
-      h('span', { className: 'dsr-settings__badge', key: 'b' }, '会话里'),
-    ]),
-    h('p', { className: 'dsr-settings__note', key: 'note' }, '会话树面板开在右侧栏：这一会话的全部轮次、从任意一轮分出的新分支、以及跳回别的分支的入口。按钮放在哪由你决定。'),
-    h('div', { className: 'dsr-settings__label', key: 'entry-label' }, '入口位置'),
-    h('div', { className: 'dsr-settings__range', key: 'entries', role: 'group', 'aria-label': '会话树入口位置' }, TREE_ENTRY_OPTIONS.map(function (item) {
-      const active = treeEntry === item.value;
-      return h('button', {
-        type: 'button', key: item.value, className: cx('dsr-settings__range-btn', active && 'is-active'),
-        'aria-pressed': active, onClick: function () { set('treeEntry', item.value); },
-      }, item.label);
-    })),
-    h('p', { className: 'dsr-settings__hint', key: 'entry-hint' }, TREE_ENTRY_HINTS[treeEntry] || TREE_ENTRY_HINTS.float),
-    h('label', { className: 'dsr-toggle', key: 'yield' }, [h('span', null, '侧栏展开时浮动按钮让位'), h('input', { type: 'checkbox', checked: prefs.treeFabYield !== false, onChange: function (event) { set('treeFabYield', event.target.checked); } })]),
-    h('div', { className: 'dsr-settings__field', key: 'pos' }, [
-      h('span', { className: 'dsr-settings__fieldlabel', key: 'label' }, '浮动按钮位置'),
-      h('button', {
-        type: 'button', key: 'reset', className: 'dsr-settings__reset',
-        title: '把浮动按钮放回会话右下角',
-        onClick: function () { set('treeFabPos', null); },
-      }, '恢复默认位置'),
-    ]),
-    h('p', { className: 'dsr-settings__hint', key: 'pos-hint' }, '浮动按钮按住就能拖，松手的位置会被记住；拖动不会误触打开。'),
-    h('p', { className: 'dsr-settings__hint', key: 'rounds-hint' }, '面板里每一轮都直接显示你的指令和 AI 的回复，点一轮看全文、改动的文件和耗时。'),
-  ]);
-  const content = tab === 'scope' ? scope : tab === 'tree' ? tree : tab === 'quick' ? quick : tab === 'display' ? display : appearance;
+  // Split, dock and archive policy live in their own sections: the old quick
+  // navigation strip has been replaced by the browser-style tab bar.
+  const splitSettings = h(SplitSettings, { key: 'split', controller: controller, prefs: prefs, state: props.state || {} });
+  const archiveSettings = h(ArchiveSettings, { key: 'archive', controller: controller, prefs: prefs, state: props.state || {} });
+  const content = tab === 'scope' ? scope
+    : tab === 'split' ? splitSettings
+      : tab === 'archive' ? archiveSettings
+        : tab === 'display' ? display
+          : appearance;
   return h('div', { className: cx('dsr-settings', props.variant && 'dsr-settings--' + props.variant) }, [
     h('header', { className: 'dsr-settings__head', key: 'head' }, [
       h('span', { className: 'dsr-settings__mark', key: 'mark' }, h(Icon, { name: 'settings', size: 15 })),
       h('div', { className: 'dsr-settings__headcopy', key: 'copy' }, [
         h('h2', { className: 'dsr-settings__title', key: 'title' }, '设置'),
-        h('p', { className: 'dsr-settings__sub', key: 'sub' }, '外观、会话树、范围、快捷栏与提醒'),
+        h('p', { className: 'dsr-settings__sub', key: 'sub' }, '外观 · 范围 · 分屏 · 归档'),
       ]),
       close ? h(IconButton, { key: 'close', name: 'close', label: '关闭设置', onClick: close }) : null,
     ]),
     h('div', { className: 'dsr-settings__tabs', key: 'tabs', role: 'tablist', 'aria-label': '设置分类' }, PREF_TABS.map(function (item) {
       return h('button', {
         type: 'button', key: item.value, role: 'tab', 'aria-selected': tab === item.value,
+        title: item.label,
         className: cx('dsr-settings__tab', tab === item.value && 'is-active'),
         onClick: function () { setTab(item.value); },
-      }, item.label);
+      }, [h(Icon, { name: item.icon, size: 12, key: 'i' }), h('span', { key: 't' }, item.label)]);
     })),
     h('div', { className: 'dsr-settings__body', key: 'body', role: 'tabpanel' }, content),
     h('footer', { className: 'dsr-settings__foot', key: 'foot' }, [h(Icon, { name: 'check', size: 11, key: 'i' }), h('span', { key: 't' }, '自动保存到本机浏览器')]),
@@ -761,21 +776,6 @@ function SearchResultsPanel(props) {
       ]);
     }),
   ]);
-}
-
-const QUICKBAR_MAX_SESSIONS = 6;
-const QUICKBAR_MAX_WORKSPACES = 3;
-
-function quickBarIcon(entry) {
-  switch (entry && entry.status) {
-    case 'approval': return 'warning';
-    case 'question': return 'spark';
-    case 'tool': return 'tool';
-    case 'running': return 'pulse';
-    case 'done': return entry && entry.unread ? 'artifact' : 'check';
-    case 'migration': return 'archive';
-    default: return 'session';
-  }
 }
 
 function readSurfacePos(prefs, key) {
@@ -913,417 +913,6 @@ function useSurfaceDrag(name, controller, prefs, surfaceRef, anchor) {
   };
 }
 
-function useQuickBarProximity(surfaceRef) {
-  const [near, setNear] = useState(false);
-  useEffect(function () {
-    let frame = 0;
-    let last = false;
-    const measure = function (event) {
-      const surface = surfaceRef.current;
-      if (!surface || surface.classList.contains('is-dragging')) return;
-      const rect = surface.getBoundingClientRect();
-      const next = event.clientX >= rect.left - 52 &&
-        event.clientX <= window.innerWidth + 4 &&
-        event.clientY >= rect.top - 24 &&
-        event.clientY <= rect.bottom + 24;
-      if (next !== last) {
-        last = next;
-        setNear(next);
-      }
-    };
-    const move = function (event) {
-      if (frame !== 0) return;
-      frame = requestAnimationFrame(function () {
-        frame = 0;
-        measure(event);
-      });
-    };
-    window.addEventListener('pointermove', move, { passive: true });
-    return function () {
-      window.removeEventListener('pointermove', move);
-      if (frame !== 0) cancelAnimationFrame(frame);
-    };
-  }, [surfaceRef]);
-  return near;
-}
-
-function QuickBar(props) {
-  const state = props.state;
-  const surfaceRef = useRef(null);
-  const near = useQuickBarProximity(surfaceRef);
-  const drag = useSurfaceDrag('quickBarPos', props.controller, state && state.prefs, surfaceRef, 'right');
-  if (!state || state.prefs.showQuickBar === false || (state.prefs.quickNavMode || 'mini') !== 'mini') return null;
-  if (state.ui.prefsOpen === true) return null;
-  const entries = Array.isArray(state.entries) ? state.entries : [];
-  const workspaces = Array.isArray(state.workspaces) ? state.workspaces : [];
-  const seen = new Set();
-  const sessions = [];
-  const pushSession = function (entry) {
-    if (!entry || seen.has(entry.id) || entry.archived === true) return;
-    seen.add(entry.id);
-    sessions.push(entry);
-  };
-  sortEntries(entries.filter(function (entry) { return entry.pinned === true; }), 'live').forEach(pushSession);
-  const currentEntry = entries.find(function (entry) { return entry.id === state.currentId; });
-  if (currentEntry !== undefined) pushSession(currentEntry);
-  sortEntries(entries.filter(function (entry) { return entry.pinned !== true && isLiveEntry(entry); }), 'live').forEach(pushSession);
-  sortEntries(entries.filter(function (entry) { return entry.pinned !== true && !isLiveEntry(entry) && entry.unread === true; }), 'recent').forEach(pushSession);
-  const pinnedWorkspaces = workspaces.filter(function (workspace) { return workspace.pinned === true; });
-  const pinGroups = quickNavGroups(quickNavSessions(entries));
-  const foldedIds = new Set();
-  pinGroups.forEach(function (group) { if (group.entries.length > 1 && (state.prefs.quickNavCollapsed || {})[group.key]) group.entries.forEach(function (entry) { foldedIds.add(entry.id); }); });
-  const navigationSessions = sessions.filter(function (entry) { return !foldedIds.has(entry.id); });
-  let visibleSessions = navigationSessions.slice(0, QUICKBAR_MAX_SESSIONS);
-  const currentIndex = navigationSessions.findIndex(function (entry) { return entry.id === state.currentId; });
-  if (currentIndex >= QUICKBAR_MAX_SESSIONS) {
-    visibleSessions = visibleSessions.slice(0, QUICKBAR_MAX_SESSIONS - 1).concat(navigationSessions[currentIndex]);
-  }
-  const visibleWorkspaces = pinnedWorkspaces.slice(0, QUICKBAR_MAX_WORKSPACES);
-  const overflow = navigationSessions.length - visibleSessions.length + pinnedWorkspaces.length - visibleWorkspaces.length;
-  if (sessions.length === 0 && visibleWorkspaces.length === 0) return null;
-  const items = [];
-  items.push(h('span', {
-    className: 'dsr-quickbar__cap',
-    key: 'cap',
-    title: '右侧快捷栏 · 拖动调整位置 · Alt+] 下一个固定会话',
-    onPointerDown: drag.onPointerDown,
-    onPointerMove: drag.onPointerMove,
-    onPointerUp: drag.onPointerUp,
-    onPointerCancel: drag.onPointerCancel,
-  }, [
-    h('span', { className: 'dsr-quickbar__glyph', key: 'g' }, h(Icon, { name: 'pin', size: 11 })),
-    h('span', { className: 'dsr-quickbar__copy', key: 'c' }, h('span', { className: 'dsr-quickbar__label' }, '快捷栏')),
-  ]));
-  const appendSession = function (entry) {
-    const live = isLiveEntry(entry);
-    const statusText = entry.stalled ? '疑似卡住 ' + formatDuration(entry.stalledMs) : (entry.statusLabel || (live ? '运行中' : '最近会话'));
-    const metaText = [statusText, entry.id === state.currentId ? '当前' : '', entry.pinned ? '已固定' : '', entry.unread ? '待验收' : ''].filter(Boolean).join(' · ');
-    const sessionTitle = entry.title || '未命名会话';
-    items.push(h('div', {
-      className: cx('dsr-quickbar__item', entry.pinned && 'is-pinned', entry.id === state.currentId && 'is-current'),
-      key: 'srow:' + entry.id,
-    }, [
-      h('button', {
-        type: 'button',
-        key: 'main',
-        className: cx('dsr-quickbar__btn', entry.pinned && 'is-pinned', live && 'is-live', entry.unread && 'is-review', entry.stalled && 'is-stalled'),
-        'data-glyph-external': '',
-        'data-quickbar-kind': 'session',
-        'data-status': entry.status,
-        title: sessionTitle + ' · ' + metaText,
-        'aria-current': entry.id === state.currentId ? 'true' : undefined,
-        'aria-label': '切换到会话：' + sessionTitle + (entry.id === state.currentId ? '，当前会话' : '') + (entry.unread ? '，最近完成，待验收' : ''),
-        onClick: function () { props.onOpenSession(entry.id); },
-      }, [
-        h('span', { className: 'dsr-quickbar__glyph', key: 'g' }, [
-          h(Icon, { name: quickBarIcon(entry), size: 17, key: 'i' }),
-          live ? h('span', { className: 'dsr-quickbar__status', key: 'live', 'aria-hidden': 'true' }) : null,
-          entry.unread ? h('span', { className: 'dsr-quickbar__alert', key: 'alert', 'aria-hidden': 'true' }) : null,
-        ]),
-        h('span', { className: 'dsr-quickbar__copy', key: 'c' }, [
-          h('span', { className: 'dsr-quickbar__label', key: 'l' }, sessionTitle),
-          h('span', { className: 'dsr-quickbar__meta', key: 'm' }, metaText),
-        ]),
-      ]),
-      h('button', {
-        type: 'button',
-        key: 'pin',
-        className: cx('dsr-quickbar__pin', entry.pinned && 'is-active'),
-        'data-glyph-external': '',
-        title: entry.pinned ? '取消固定会话' : '固定到快捷栏',
-        'aria-label': (entry.pinned ? '取消固定会话：' : '固定到快捷栏：') + sessionTitle,
-        'aria-pressed': entry.pinned ? 'true' : 'false',
-        onClick: function (event) {
-          event.stopPropagation();
-          if (props.onTogglePin) props.onTogglePin(entry.id);
-        },
-      }, h(Icon, { name: entry.pinned ? 'pin-filled' : 'pin', size: 13 })),
-    ]));
-  };
-  pinGroups.forEach(function (group) {
-    if (group.entries.length > 1) {
-      const collapsed = !!(state.prefs.quickNavCollapsed || {})[group.key];
-      const live = group.entries.filter(isLiveEntry).length;
-      const attention = group.entries.some(function (entry) { return entry.stalled || entry.status === 'approval' || entry.status === 'question' || entry.unread; });
-      items.push(h('button', { type: 'button', className: 'dsr-quickbar__btn', key: 'group:' + group.key, 'aria-expanded': !collapsed,
-        title: group.title + ' · ' + group.entries.length + ' 个固定会话' + (attention ? ' · 有待处理' : live ? ' · ' + live + ' 个运行中' : ''),
-        'aria-label': (collapsed ? '展开工作区：' : '折叠工作区：') + group.title,
-        onClick: function () { const next = { ...(state.prefs.quickNavCollapsed || {}) }; if (collapsed) delete next[group.key]; else next[group.key] = true; props.controller.setPref('quickNavCollapsed', next); } }, [
-        h('span', { className: 'dsr-quickbar__glyph', key: 'g' }, [h(Icon, { name: 'folder', size: 15, key: 'i' }), attention ? h('span', { className: 'dsr-quickbar__alert', key: 'a' }) : null]),
-        h('span', { className: 'dsr-quickbar__copy', key: 'c' }, [h('span', { className: 'dsr-quickbar__label', key: 't' }, group.title + ' · ' + group.entries.length), h('span', { className: 'dsr-quickbar__meta', key: 'm' }, (collapsed ? '展开' : '折叠') + (live ? ' · ' + live + ' 个运行中' : ''))]),
-      ]));
-    }
-    group.entries.filter(function (entry) { return visibleSessions.some(function (visible) { return visible.id === entry.id; }); }).forEach(appendSession);
-  });
-  visibleSessions.filter(function (entry) { return !entry.pinned; }).forEach(appendSession);
-  if (visibleSessions.length > 0 && visibleWorkspaces.length > 0) items.push(h('span', { className: 'dsr-quickbar__divider', key: 'divider', 'aria-hidden': 'true' }));
-  visibleWorkspaces.forEach(function (workspace) {
-    const workspaceTitle = workspace.title || '未命名工作区';
-    const workspaceMeta = '工作区' + (workspace.activeCount > 0 ? ' · ' + workspace.activeCount + ' 个运行中' : '');
-    items.push(h('div', { className: 'dsr-quickbar__item is-workspace', key: 'wrow:' + workspace.id }, [
-      h('button', {
-        type: 'button',
-        key: 'main',
-        className: 'dsr-quickbar__btn is-workspace',
-        'data-glyph-external': '',
-        'data-quickbar-kind': 'workspace',
-        title: workspaceTitle + ' · ' + workspaceMeta,
-        'aria-label': '打开工作区：' + workspaceTitle,
-        onClick: function () { props.onOpenWorkspace(workspace.id); },
-      }, [
-        h('span', { className: 'dsr-quickbar__glyph', key: 'g' }, h(Icon, { name: 'folder', size: 16, key: 'i' })),
-        h('span', { className: 'dsr-quickbar__copy', key: 'c' }, [
-          h('span', { className: 'dsr-quickbar__label', key: 'l' }, workspaceTitle),
-          h('span', { className: 'dsr-quickbar__meta', key: 'm' }, workspaceMeta),
-        ]),
-      ]),
-      h('button', {
-        type: 'button',
-        key: 'pin',
-        className: 'dsr-quickbar__pin is-active',
-        'data-glyph-external': '',
-        title: '取消固定工作区',
-        'aria-label': '取消固定工作区：' + workspaceTitle,
-        'aria-pressed': 'true',
-        onClick: function (event) {
-          event.stopPropagation();
-          if (props.onToggleWorkspacePin) props.onToggleWorkspacePin(workspace.id);
-        },
-      }, h(Icon, { name: 'pin-filled', size: 13 })),
-    ]));
-  });
-  if (overflow > 0) items.push(h('button', {
-    type: 'button',
-    key: 'more',
-    className: 'dsr-quickbar__btn is-more',
-    'data-glyph-external': '',
-    title: '还有 ' + overflow + ' 个快捷项，打开会话雷达查看',
-    'aria-label': '还有 ' + overflow + ' 个快捷项，打开会话雷达',
-    onClick: function () { props.onMore(); },
-  }, [
-    h('span', { className: 'dsr-quickbar__glyph', key: 'g' }, '+' + overflow),
-    h('span', { className: 'dsr-quickbar__copy', key: 'c' }, [
-      h('span', { className: 'dsr-quickbar__label', key: 'l' }, '还有 ' + overflow + ' 个快捷项'),
-      h('span', { className: 'dsr-quickbar__meta', key: 'm' }, '打开会话雷达查看'),
-    ]),
-  ]));
-  return h('nav', {
-    ref: drag.attach,
-    className: cx('dsr-quickbar', props.railVisible === false && 'is-solo', near && 'is-near'),
-    'data-glyph-external': '',
-    'aria-label': '右侧快捷栏',
-  }, items);
-}
-/* --- left sidebar pins -------------------------------------------------
- * The workspace column belongs to the host shell (its slot is single-owner),
- * so the strip that lifts running and pinned sessions to the top of that
- * column is portalled into the region element instead of registered as a
- * slot entry. Everything below degrades to nothing when the host has no such
- * region or no react-dom seed.
- */
-
-const SIDEBAR_REGION_SELECTOR = '[class*="regionArea"]';
-const SIDEBAR_PINS_MIN_WIDTH = 150;
-
-function useSidebarRegion(enabled) {
-  const [host, setHost] = useState(null);
-  const [narrow, setNarrow] = useState(false);
-  useEffect(function () {
-    const canMount = enabled && typeof document !== 'undefined' && typeof MutationObserver === 'function';
-    if (!canMount) {
-      setHost(null);
-      setNarrow(false);
-      return undefined;
-    }
-    const node = document.createElement('div');
-    node.className = 'dsr-sidepins-host';
-    node.setAttribute('data-dsr-sidepins-host', '');
-    let frame = 0;
-    let resize = null;
-    let observed = null;
-    const attach = function () {
-      const region = document.querySelector(SIDEBAR_REGION_SELECTOR);
-      if (region === null) {
-        setHost(null);
-        setNarrow(false);
-        return;
-      }
-      if (node.parentNode !== region) region.insertBefore(node, region.firstChild);
-      const width = region.getBoundingClientRect().width;
-      setNarrow(width > 0 && width < SIDEBAR_PINS_MIN_WIDTH);
-      setHost(node.parentNode === region ? node : null);
-      if (typeof ResizeObserver === 'function' && observed !== region) {
-        if (resize !== null) resize.disconnect();
-        resize = new ResizeObserver(schedule);
-        resize.observe(region);
-        observed = region;
-      }
-    };
-    const schedule = function () {
-      if (frame !== 0) return;
-      frame = requestAnimationFrame(function () {
-        frame = 0;
-        attach();
-      });
-    };
-    attach();
-    const observer = new MutationObserver(schedule);
-    observer.observe(document.body, { childList: true, subtree: true });
-    window.addEventListener('resize', schedule);
-    return function () {
-      observer.disconnect();
-      if (resize !== null) resize.disconnect();
-      window.removeEventListener('resize', schedule);
-      if (frame !== 0) cancelAnimationFrame(frame);
-      if (node.parentNode !== null) node.parentNode.removeChild(node);
-      setHost(null);
-      setNarrow(false);
-    };
-  }, [enabled]);
-  return { host, narrow };
-}
-
-/** One strip row: status dot, title, then workspace and what it is doing now. */
-function SidebarPinRow(props) {
-  const entry = props.entry;
-  const current = props.current === true;
-  const title = entry.title || '未命名会话';
-  const status = sidebarPinStatus(entry);
-  const meta = [entry.workspace, status].filter(Boolean).join(' · ');
-  const flags = [];
-  if (current) flags.push({ key: 'current', className: 'dsr-sidepins__flag', label: '当前' });
-  else if (entry.pinned === true) flags.push({ key: 'pinned', className: 'dsr-sidepins__flag is-pin', label: '已固定' });
-  else if (entry.unread === true) flags.push({ key: 'review', className: 'dsr-sidepins__flag is-review', label: '待验收' });
-  return h('div', {
-    className: cx('dsr-sidepins__row', entry.pinned === true && 'is-pinned', current && 'is-current', entry.stalled === true && 'is-stalled'),
-    key: 'pin:' + entry.id,
-    role: 'listitem',
-    'data-dsr-sidepins-row': entry.id,
-    'data-status': entry.status,
-  }, [
-    h('button', {
-      type: 'button',
-      key: 'main',
-      className: 'dsr-sidepins__main',
-      title: title + ' · ' + meta,
-      'aria-current': current ? 'true' : undefined,
-      'aria-label': '打开会话：' + title + '（' + status + '）',
-      onClick: function () { props.onOpen(entry.id); },
-    }, [
-      h('span', {
-        className: cx('dsr-sidepins__dot', entry.stalled === true ? 'is-stalled' : 'is-' + entry.status),
-        key: 'dot',
-        'aria-hidden': 'true',
-      }),
-      h('span', { className: 'dsr-sidepins__copy', key: 'copy' }, [
-        h('span', { className: 'dsr-sidepins__line', key: 'line' }, [
-          h('span', { className: 'dsr-sidepins__name', key: 'name' }, title),
-          flags.length > 0 ? h('span', { className: flags[0].className, key: flags[0].key }, flags[0].label) : null,
-        ]),
-        h('span', { className: 'dsr-sidepins__meta', key: 'meta' }, meta),
-      ]),
-    ]),
-    h('button', {
-      type: 'button',
-      key: 'pin',
-      className: cx('dsr-sidepins__pin', entry.pinned === true && 'is-active'),
-      title: entry.pinned === true ? '取消固定' : '固定到顶部',
-      'aria-label': (entry.pinned === true ? '取消固定会话：' : '固定会话到顶部：') + title,
-      'aria-pressed': entry.pinned === true ? 'true' : 'false',
-      onClick: function (event) {
-        event.stopPropagation();
-        props.onPin(entry.id);
-      },
-    }, h(Icon, { name: entry.pinned === true ? 'pin-filled' : 'pin', size: 12 })),
-  ]);
-}
-
-/** The strip itself, rendered inside the host sidebar column. */
-function SidebarPins(props) {
-  const state = props.state;
-  const controller = props.controller;
-  const group = sidebarPinSessions(state.entries, { max: SIDEBAR_PIN_MAX, currentId: state.currentId });
-  if (group.items.length === 0) return null;
-  const open = (state.prefs || {}).sidebarPinsOpen !== false;
-  const toggle = function () {
-    if (controller && typeof controller.setPref === 'function') controller.setPref('sidebarPinsOpen', !open);
-  };
-  const summary = [];
-  if (group.pinnedCount > 0) summary.push(group.pinnedCount + ' 已固定');
-  if (group.liveCount > 0) summary.push(group.liveCount + ' 运行中');
-  if (group.currentCount > 0) summary.push('当前会话');
-  const head = h('div', { className: 'dsr-sidepins__head', key: 'head' }, [
-    h('button', {
-      type: 'button',
-      key: 'toggle',
-      className: cx('dsr-sidepins__toggle', open && 'is-open'),
-      'aria-expanded': open ? 'true' : 'false',
-      'aria-controls': 'dsr-sidepins-list',
-      title: open ? '收起置顶会话' : '展开置顶会话',
-      onClick: toggle,
-    }, [
-      h(Icon, { name: open ? 'chevron-down' : 'chevron-right', size: 11, key: 'chevron' }),
-      h('span', { className: 'dsr-sidepins__title', key: 'title' }, '置顶会话'),
-      h('span', { className: 'dsr-sidepins__count', key: 'count', title: summary.join(' · ') }, String(group.total)),
-    ]),
-    h('button', {
-      type: 'button',
-      key: 'all',
-      className: 'dsr-sidepins__all',
-      title: '在会话雷达里查看全部会话',
-      'aria-label': '打开会话雷达查看全部会话',
-      onClick: function () { controller.open(); },
-    }, '全部'),
-  ]);
-  if (!open) {
-    const collapsedHint = summary.length > 0 ? summary.join(' · ') : '';
-    return h('section', { className: 'dsr-sidepins is-collapsed', 'data-dsr-sidepins': '', 'aria-label': '置顶会话：运行中与已固定' }, [
-      head,
-      collapsedHint === '' ? null : h('button', {
-        type: 'button',
-        key: 'hint',
-        className: 'dsr-sidepins__hint',
-        title: '展开置顶会话',
-        onClick: toggle,
-      }, collapsedHint),
-    ]);
-  }
-  const rows = group.items.map(function (entry) {
-    return h(SidebarPinRow, {
-      key: 'row:' + entry.id,
-      entry: entry,
-      current: entry.id === state.currentId,
-      onOpen: function (id) { controller.openSession(id); },
-      onPin: function (id) { controller.togglePin(id); },
-    });
-  });
-  const more = group.hidden > 0 ? h('button', {
-    type: 'button',
-    key: 'more',
-    className: 'dsr-sidepins__more',
-    title: '还有 ' + group.hidden + ' 个运行中或已固定的会话',
-    onClick: function () { controller.open(); },
-  }, '还有 ' + group.hidden + ' 个') : null;
-  const list = h('div', {
-    className: 'dsr-sidepins__list',
-    key: 'list',
-    id: 'dsr-sidepins-list',
-    role: 'list',
-    'aria-label': '运行中与已固定的会话',
-  }, more === null ? rows : rows.concat([more]));
-  return h('section', { className: 'dsr-sidepins', 'data-dsr-sidepins': '', 'aria-label': '置顶会话：运行中与已固定' }, [head, list]);
-}
-
-/** Mounts the strip into the sidebar region, or renders nothing at all. */
-function SidebarPinsPortal(props) {
-  const state = props.state;
-  const enabled = state !== null && state !== undefined && (state.prefs || {}).showSidebarPins !== false;
-  const region = useSidebarRegion(enabled);
-  if (!enabled || createPortal === null) return null;
-  if (region.host === null || region.narrow) return null;
-  return createPortal(h(SidebarPins, { state: state, controller: props.controller }), region.host);
-}
-
 function DockFooter(props) {
   const state = props.state;
   return h('div', { className: 'dsr-dock__foot' }, [
@@ -1343,32 +932,7 @@ function Dock(props) {
   const railRef = useRef(null);
   const railDrag = useSurfaceDrag('railPos', controller, state.prefs, railRef);
   const open = state.ui.open;
-  useEffect(function () {
-    if (controller.hasShortcut) return;
-    const fallback = function (event) {
-      if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-      if (event.code === 'BracketRight') {
-        event.preventDefault();
-        controller.cyclePinned(1);
-        return;
-      }
-      if (event.code === 'BracketLeft') {
-        event.preventDefault();
-        controller.cyclePinned(-1);
-        return;
-      }
-      if (event.code === 'KeyP') {
-        event.preventDefault();
-        controller.togglePinnedCurrent();
-        return;
-      }
-      if (event.code !== 'KeyR') return;
-      event.preventDefault();
-      controller.toggle();
-    };
-    window.addEventListener('keydown', fallback, true);
-    return function () { window.removeEventListener('keydown', fallback, true); };
-  }, [controller]);
+  useShortcutFallback(controller);
   useEffect(function () {
     if (!open) return;
     const timer = setTimeout(function () {
@@ -1395,18 +959,6 @@ function Dock(props) {
     const working = state.counts.active + state.counts.waiting;
     const railVisible = state.prefs.showRail !== false;
     return h(Fragment, null, [
-      h(SidebarPinsPortal, { key: 'sidepins', controller: controller, state: state }),
-      h(QuickBar, {
-        key: 'quickbar', state: state, railVisible: railVisible, controller: controller,
-        onTogglePin: function (id) { controller.togglePin(id); },
-        onToggleWorkspacePin: function (id) { controller.toggleWorkspacePin(id); },
-        onOpenSession: function (id) { controller.openSession(id); },
-        onOpenWorkspace: function (id) {
-          if (typeof controller.focusWorkspace === 'function') controller.focusWorkspace(id);
-          else controller.openOverview();
-        },
-        onMore: function () { controller.open(); },
-      }),
       railVisible ? h('button', {
         type: 'button',
         ref: railDrag.attach,
@@ -1470,7 +1022,7 @@ function Dock(props) {
     else if (state.ui.tab === 'live') items.push(h('section', { className: 'dsr-section', key: 'live' }, [
       h(SectionHeader, { key: 'head', title: '进行中', count: live.length }),
       live.length === 0 ? h(EmptyRadar, { key: 'empty', compact: true, onRecent: function () { controller.setTab('recent'); } }) : live.map(function (entry) {
-        return h(SessionRow, { key: entry.id, entry: entry, now: now, compact: state.prefs.compact, onSelect: function (id) { controller.openDetail(id); }, onOpenFull: function (id) { controller.openFullDetail(id); }, onOpen: function (id) { controller.openSession(id); }, onPin: function (id) { controller.togglePin(id); } });
+        return h(SessionRow, { key: entry.id, entry: entry, now: now, compact: state.prefs.compact, onSelect: function (id) { controller.openDetail(id); }, onOpenFull: function (id) { controller.openFullDetail(id); }, onOpen: function (id) { controller.openSession(id); }, onPin: function (id) { controller.togglePin(id); }, onSplit: function (id) { if (entry.split === true) controller.removeFromSplit(id); else controller.addToSplit(id); }, onProtect: function (id) { controller.toggleProtected(id); } });
       }),
     ]));
     if (state.ui.tab === 'live' && recentTail.length > 0) items.push(h('section', { className: 'dsr-section', key: 'recent' }, [
@@ -1482,19 +1034,18 @@ function Dock(props) {
     if (state.ui.tab === 'recent') items.push(h('section', { className: 'dsr-section', key: 'recent' }, [
       h(SectionHeader, { key: 'head', title: '最近会话', count: recentTailSource.length }),
       recentTailSource.length === 0 ? h(EmptyRadar, { key: 'empty', compact: true }) : recentTailSource.map(function (entry) {
-        return h(SessionRow, { key: entry.id, entry: entry, now: now, compact: state.prefs.compact, onSelect: function (id) { controller.openDetail(id); }, onOpenFull: function (id) { controller.openFullDetail(id); }, onOpen: function (id) { controller.openSession(id); }, onPin: function (id) { controller.togglePin(id); } });
+        return h(SessionRow, { key: entry.id, entry: entry, now: now, compact: state.prefs.compact, onSelect: function (id) { controller.openDetail(id); }, onOpenFull: function (id) { controller.openFullDetail(id); }, onOpen: function (id) { controller.openSession(id); }, onPin: function (id) { controller.togglePin(id); }, onSplit: function (id) { if (entry.split === true) controller.removeFromSplit(id); else controller.addToSplit(id); }, onProtect: function (id) { controller.toggleProtected(id); } });
       }),
     ]));
     if (state.ui.tab === 'pinned') items.push(h('section', { className: 'dsr-section', key: 'pinned' }, [
       h(SectionHeader, { key: 'head', title: '正在跟踪', count: pinned.length }),
-      pinned.length === 0 ? h('div', { className: 'dsr-banner' }, '点会话卡片上的图钉把它固定到右侧快捷栏，同时会移到「正在跟踪的会话」。') : pinned.map(function (entry) {
-        return h(SessionRow, { key: entry.id, entry: entry, now: now, compact: state.prefs.compact, onSelect: function (id) { controller.openDetail(id); }, onOpenFull: function (id) { controller.openFullDetail(id); }, onOpen: function (id) { controller.openSession(id); }, onPin: function (id) { controller.togglePin(id); } });
+      pinned.length === 0 ? h('div', { className: 'dsr-banner' }, '点会话卡片上的图钉把它固定到顶部标签栏，也会出现在右侧会话坞和分屏选择里。') : pinned.map(function (entry) {
+        return h(SessionRow, { key: entry.id, entry: entry, now: now, compact: state.prefs.compact, onSelect: function (id) { controller.openDetail(id); }, onOpenFull: function (id) { controller.openFullDetail(id); }, onOpen: function (id) { controller.openSession(id); }, onPin: function (id) { controller.togglePin(id); }, onSplit: function (id) { if (entry.split === true) controller.removeFromSplit(id); else controller.addToSplit(id); }, onProtect: function (id) { controller.toggleProtected(id); } });
       }),
     ]));
     body = h('div', { className: 'dsr-scroll' }, items);
   }
   return h(Fragment, null, [
-    h(SidebarPinsPortal, { key: 'sidepins', controller: controller, state: state }),
     h('div', { className: 'dsr-scrim', key: 'scrim', onClick: function () { controller.close(); } }),
     h('aside', { className: 'dsr-dock', key: 'dock', id: 'dsr-dock', 'data-glyph-external': '' }, [
       h('header', { className: 'dsr-dock__head', key: 'head' }, [
@@ -1847,6 +1398,8 @@ function TreeRoundRow(props) {
   const state = props.state;
   const digest = turnDigest(turn);
   const files = Array.isArray(turn.deliverables) ? turn.deliverables : [];
+  const changes = Array.isArray(turn.changes) ? turn.changes : [];
+  const diff = turn.diff && typeof turn.diff === 'object' ? turn.diff : { added: 0, removed: 0, files: changes.length };
   const kids = Array.isArray(props.children) ? props.children : [];
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -1863,6 +1416,11 @@ function TreeRoundRow(props) {
     setBusy(true);
     Promise.resolve(controller.forkFromTurn(node.id, seq, turn.index)).finally(function () { setBusy(false); });
   };
+  const canRollback = seq > 0 && typeof controller.previewRollback === 'function';
+  const runRollback = function () {
+    if (!canRollback) return;
+    Promise.resolve(controller.previewRollback(node.id, turn.index));
+  };
   const head = h('div', { className: 'dsr-cv__roundrow', key: 'row' }, [
     h('span', { className: cx('dsr-cv__dot', 'is-' + turn.state), key: 'dot', 'aria-hidden': 'true' }),
     h('button', {
@@ -1875,22 +1433,36 @@ function TreeRoundRow(props) {
       h('span', { className: cx('dsr-cv__state', 'is-' + turn.state), key: 'state' }, TURN_STATE_LABEL[turn.state] || turn.state),
       h('span', { className: 'dsr-cv__digest', key: 'digest' }, digest.summary || '这一轮没有工具操作'),
     ]),
-    h('button', {
-      type: 'button',
-      className: cx('dsr-cv__forkbtn', forking && 'is-busy'),
-      key: 'fork',
-      disabled: !canFork || seq <= 0 || forking,
-      title: seq > 0
-        ? '从' + label + '分叉：新分支继承到这里为止的对话，可以接着换一条路往下走'
-        : '这一轮还没有记到日志位置，等宿主补上事件后才能分叉',
-      'aria-label': '从' + label + '分叉一条新分支',
-      onClick: runFork,
-    }, [h(Icon, { name: 'branch', size: 11, key: 'i' }), h('span', { key: 't' }, forking ? '分叉中' : '分叉')]),
+    h('div', { className: 'dsr-cv__roundacts', key: 'acts' }, [
+      h('button', {
+        type: 'button',
+        className: 'dsr-cv__forkbtn dsr-cv__rewindbtn',
+        key: 'rewind',
+        disabled: !canRollback,
+        title: canRollback
+          ? '回到' + label + '：从这一轮末尾切出一条新分支，并可以选择是否同时把文件改回这一轮结束时的状态'
+          : '这一轮还没有记到日志位置，等它结束后才能回退',
+        'aria-label': '回退到' + label,
+        onClick: runRollback,
+      }, h(Icon, { name: 'undo', size: 11, key: 'i' })),
+      h('button', {
+        type: 'button',
+        className: cx('dsr-cv__forkbtn', forking && 'is-busy'),
+        key: 'fork',
+        disabled: !canFork || seq <= 0 || forking,
+        title: seq > 0
+          ? '从' + label + '分叉：新分支继承到这里为止的对话，可以接着换一条路往下走'
+          : '这一轮还没有记到日志位置，等宿主补上事件后才能分叉',
+        'aria-label': '从' + label + '分叉一条新分支',
+        onClick: runFork,
+      }, h(Icon, { name: 'branch', size: 11, key: 'i' })),
+    ]),
   ]);
   const detail = open ? h('div', { className: 'dsr-cv__rounddetail', key: 'detail' }, [
     turn.prompt ? roundBlock('用户指令 · ' + turn.prompt.length + ' 字', h(ExpandableText, { key: 't', text: turn.prompt, limit: 900 }), 'ask') : null,
     turn.text ? roundBlock('AI 回复 · ' + turn.text.length + ' 字', h(ExpandableText, { key: 't', text: turn.text, limit: 760 }), 'say') : null,
     turn.reasoning ? roundBlock('thinking · ' + turn.reasoning.length + ' 字', h(ExpandableText, { key: 't', text: turn.reasoning, limit: 520 }), 'why') : null,
+    changes.length > 0 ? roundBlock('这一轮的改动 · ' + changes.length + ' 处 · +' + (Number(diff.added) || 0) + ' / −' + (Number(diff.removed) || 0), h(WsDiffFiles, { key: 'diff', changes: changes, sessionId: node.id, controller: controller }), 'diff') : null,
     files.length > 0 ? roundBlock('改动的文件 · ' + files.length + ' 个', h('div', { className: 'dsr-cv__files', key: 'list' }, files.map(function (item) {
       return h(TurnFilePill, { key: item.path, item: item, onPreview: function (file) { controller.previewFile(node.id, file); } });
     })), 'files') : null,
@@ -1900,6 +1472,7 @@ function TreeRoundRow(props) {
       turn.steps > 0 ? h('span', { key: 'steps' }, turn.steps + ' 步') : null,
       turn.tokens > 0 ? h('span', { key: 'tok' }, formatTokens(turn.tokens) + ' tok') : null,
       files.length > 0 ? h('span', { key: 'files' }, files.length + ' 个文件改动') : null,
+      changes.length > 0 ? h('span', { key: 'diff' }, changes.length + ' 处改动') : null,
       turn.errors > 0 ? h('span', { className: 'is-error', key: 'err' }, turn.errors + ' 次失败') : null,
     ]),
   ]) : null;
@@ -1928,6 +1501,7 @@ function TreeRoundRow(props) {
   }, [
     head,
     h(RoundWords, { turn: turn, digest: digest.summary, key: 'words' }),
+    h(WsRoundDiff, { turn: turn, key: 'diffstrip', sessionId: node.id, controller: controller, onOpen: function () { setOpen(true); } }),
     detail,
     notice,
     branchCount > 0
@@ -1965,17 +1539,20 @@ function TreeSessionNode(props) {
   }, [open, running, node.id, controller]);
   useEffect(function () { setConfirming(false); }, [node.id]);
   const toggle = function () { setOpenState(!open); };
-  const index = treeChildIndex(node, turns);
+  const index = useMemo(function () { return treeChildIndex(node, turns); }, [node, turns]);
   const title = node.title || entry.title || node.id;
   const roundCount = turns.length > 0 ? turns.length : Number(entry.turn) || 0;
   const meta = [
     entry.running === true ? '运行中' : (entry.statusLabel || ''),
     roundCount > 0 ? roundCount + ' 轮' : '',
   ].filter(Boolean).join(' · ');
-  const size = branchSubtreeSize(node, function (id) {
-    const value = roundsOf(state, id);
-    return value.turns.length > 0 ? value.turns : null;
-  });
+  // Only the confirmation needs the subtree's weight, and only once it opens.
+  const size = confirming
+    ? branchSubtreeSize(node, function (id) {
+      const value = roundsOf(state, id);
+      return value.turns.length > 0 ? value.turns : null;
+    })
+    : null;
   const jump = function () { if (!node.current && typeof props.onJump === 'function') props.onJump(node.id); };
   const confirmDelete = function () {
     if (busy) return;
@@ -2011,7 +1588,11 @@ function TreeSessionNode(props) {
         title: (node.current ? '当前会话 · ' : '跳到这一支 · ') + title,
         onClick: jump,
       }, [
-        h('span', { className: cx('dsr-cv__kind', 'is-' + node.kind), key: 'kind' }, TREE_KIND_TEXT[node.kind] || node.kind),
+        h('span', { className: 'dsr-cv__mark', key: 'mark', 'data-kind': node.kind }, wsMark(entry, node.id)),
+        node.kind === 'root' ? null : h('span', {
+          className: cx('dsr-cv__kind', 'is-' + node.kind), key: 'kind',
+          title: node.kind === 'subagent' ? '子代理会话' : '从某一轮分叉出来的分支',
+        }, h(Icon, { name: node.kind === 'subagent' ? 'agent' : 'branch', size: 10 })),
         h('span', { className: 'dsr-cv__name', key: 'name' }, title),
         node.current ? h('span', { className: 'dsr-cv__current', key: 'cur' }, '当前') : null,
       ]),
@@ -2237,7 +1818,8 @@ function DetailPanel(props) {
       ]),
       h('div', { className: 'dsr-header-actions', key: 'actions' }, [
         h(IconButton, { key: 'full', name: full ? 'compress' : 'expand', label: full ? '退出全屏' : '全屏查看会话详情', active: full, onClick: function () { setFull(!full); } }),
-        h(IconButton, { key: 'pin', name: entry.pinned ? 'pin-filled' : 'pin', label: entry.pinned ? '取消固定' : '固定到快捷栏', active: entry.pinned, onClick: function () { controller.togglePin(entry.id); } }),
+        h(IconButton, { key: 'pin', name: entry.pinned ? 'pin-filled' : 'pin', label: entry.pinned ? '取消固定' : '固定到标签栏', active: entry.pinned, onClick: function () { controller.togglePin(entry.id); } }),
+        h(IconButton, { key: 'protect', name: 'lock', label: entry.protected ? '取消保护：允许自动归档' : '保护：不自动归档或删除', active: entry.protected === true, onClick: function () { controller.toggleProtected(entry.id); } }),
         h(IconButton, { key: 'open', name: 'arrow-right', label: '进入会话', onClick: function () { controller.openSession(entry.id); } }),
       ]),
     ]),
@@ -2382,7 +1964,9 @@ function SessionCard(props) {
         badgeForStatus(entry),
       ]),
       h('div', { className: 'dsr-card__headactions', key: 'actions' }, [
-        props.onPin ? h(IconButton, { key: 'pin', name: entry.pinned ? 'pin-filled' : 'pin', label: entry.pinned ? '取消固定' : '固定到快捷栏', active: entry.pinned, onClick: function () { props.onPin(entry.id); } }) : null,
+        props.onSplit ? h(IconButton, { key: 'split', name: entry.split ? 'split-focus' : 'split', label: entry.split ? '从分屏移除' : '加入分屏监控', active: entry.split === true, onClick: function () { props.onSplit(entry.id); } }) : null,
+        props.onProtect ? h(IconButton, { key: 'protect', name: 'lock', label: entry.protected ? '取消保护' : '保护：不自动归档、不自动删除', active: entry.protected === true, onClick: function () { props.onProtect(entry.id); } }) : null,
+        props.onPin ? h(IconButton, { key: 'pin', name: entry.pinned ? 'pin-filled' : 'pin', label: entry.pinned ? '取消固定' : '固定到标签栏', active: entry.pinned, onClick: function () { props.onPin(entry.id); } }) : null,
       ]),
     ]),
     h('button', {
@@ -2513,6 +2097,10 @@ function PageLiveView(props) {
   }
   const liveIds = new Set(active.map(function (entry) { return entry.id; }));
   const tail = recent.filter(function (entry) { return !liveIds.has(entry.id); }).slice(0, 24);
+  const cardActions = {
+    onSelect: props.onSelect, onOpenFull: props.onOpenFull, onOpen: props.onOpen,
+    onPin: props.onPin, onSplit: props.onSplit, onProtect: props.onProtect,
+  };
   const bar = h(FilterBar, {
     key: 'filters', entries: state.entries, filters: filters, defaultRange: defaultRange, now: props.now,
     shown: props.entries.length, total: state.entries.length,
@@ -2532,7 +2120,7 @@ function PageLiveView(props) {
         children: h('span', { className: 'dsr-board__count', key: 'count' }, tracked.length + ' 个'),
       }),
       h('div', { className: 'dsr-card-grid dsr-card-grid--tracked', key: 'grid' }, tracked.map(function (entry) {
-        return h(SessionCard, { key: entry.id, entry: entry, now: props.now, compact: state.prefs.compact, selected: props.selectedId === entry.id, onSelect: props.onSelect, onOpenFull: props.onOpenFull, onOpen: props.onOpen, onPin: props.onPin });
+        return h(SessionCard, Object.assign({ key: entry.id, entry: entry, now: props.now, compact: state.prefs.compact, selected: props.selectedId === entry.id }, cardActions));
       })),
     ]) : null,
     h('section', { className: 'dsr-board__section dsr-board__section--active', key: 'active' }, [
@@ -2546,7 +2134,7 @@ function PageLiveView(props) {
       active.length === 0
         ? h('div', { className: 'dsr-board__quiet', key: 'empty' }, [h(RadarGlyph, { key: 'glyph', size: 19 }), h('span', { key: 'copy' }, '当前没有运行中的任务，最近的记录在下方。')])
         : h('div', { className: 'dsr-card-grid dsr-card-grid--live', key: 'grid' }, active.map(function (entry) {
-          return h(SessionCard, { key: entry.id, entry: entry, now: props.now, compact: state.prefs.compact, selected: props.selectedId === entry.id, onSelect: props.onSelect, onOpenFull: props.onOpenFull, onOpen: props.onOpen, onPin: props.onPin });
+          return h(SessionCard, Object.assign({ key: entry.id, entry: entry, now: props.now, compact: state.prefs.compact, selected: props.selectedId === entry.id }, cardActions));
         })),
     ]),
     h('section', { className: 'dsr-board__section dsr-board__section--recent', key: 'recent' }, [
@@ -2560,7 +2148,7 @@ function PageLiveView(props) {
       tail.length === 0
         ? h('div', { className: 'dsr-board__quiet', key: 'empty' }, h('span', { key: 'copy' }, '还没有最近会话。'))
         : h('div', { className: 'dsr-card-grid', key: 'grid' }, tail.map(function (entry) {
-          return h(SessionCard, { key: entry.id, entry: entry, now: props.now, compact: state.prefs.compact, selected: props.selectedId === entry.id, onSelect: props.onSelect, onOpenFull: props.onOpenFull, onOpen: props.onOpen, onPin: props.onPin });
+          return h(SessionCard, Object.assign({ key: entry.id, entry: entry, now: props.now, compact: state.prefs.compact, selected: props.selectedId === entry.id }, cardActions));
         })),
     ]),
     h('div', { className: 'dsr-board__foot', key: 'foot' }, '数据来自 Session Controller · token / 上下文来自投影 · 本轮与总计按事件及 sessionStats 计算'),
@@ -2780,7 +2368,7 @@ function WorkspaceBoard(props) {
             h(IconButton, {
               key: 'pin', name: item.pinned ? 'pin-filled' : 'pin',
               className: 'dsr-workspace-card__pin', active: item.pinned,
-              label: (item.pinned ? '从快捷栏取消固定 ' : '固定工作区到快捷栏 ') + item.title,
+              label: (item.pinned ? '取消置顶工作区 ' : '置顶工作区 ') + item.title,
               onClick: function () { controller.toggleWorkspacePin(item.id); },
             }),
             h(IconButton, {
@@ -2801,7 +2389,7 @@ function WorkspaceBoard(props) {
             type: 'button', className: 'dsr-button', key: 'stats', title: '在统计信息里只看这个工作区',
             onClick: function () { if (typeof props.onShowStats === 'function') props.onShowStats({ workspaces: [workspace.title || workspace.path], sessions: [] }); },
           }, [h(Icon, { name: 'activity', size: 12 }), h('span', null, '看统计')]),
-          h(IconButton, { key: 'pin', name: workspace.pinned ? 'pin-filled' : 'pin', label: (workspace.pinned ? '从快捷栏取消固定 ' : '固定工作区到快捷栏 ') + workspace.title, active: workspace.pinned, onClick: function () { controller.toggleWorkspacePin(workspace.id); } }),
+          h(IconButton, { key: 'pin', name: workspace.pinned ? 'pin-filled' : 'pin', label: (workspace.pinned ? '取消置顶工作区 ' : '置顶工作区 ') + workspace.title, active: workspace.pinned, onClick: function () { controller.toggleWorkspacePin(workspace.id); } }),
           h('button', { type: 'button', className: 'dsr-button', key: 'all', onClick: pickAll, disabled: visibleSessions.length === 0 }, '全选'),
           h('button', { type: 'button', className: 'dsr-button', key: 'none', onClick: function () { setPicked([]); setConfirmArchive(false); }, disabled: picked.length === 0 }, '清空'),
         ],
@@ -3505,6 +3093,12 @@ function RadarPage(props) {
   const onOpenFull = function (id) { onSelect(id); controller.setDetailFull(true); };
   const onOpen = function (id) { controller.openSession(id); };
   const onPin = function (id) { controller.togglePin(id); };
+  const onSplit = function (id) {
+    const entry = state.entries.find(function (item) { return item.id === id; }) || null;
+    if (entry !== null && entry.split === true) controller.removeFromSplit(id);
+    else controller.addToSplit(id);
+  };
+  const onProtect = function (id) { controller.toggleProtected(id); };
   const workspaceCount = state.workspaces ? state.workspaces.length : 0;
   return h('div', {
     className: 'dsr-page',
@@ -3562,7 +3156,7 @@ function RadarPage(props) {
         view === 'live' ? h(PageLiveView, {
           key: 'live', entries: filtered, active: active, recent: recent, state: state, now: now, selectedId: selectedId, defaultRange: state.prefs.defaultRange || '7d',
           sort: sortMode, onSort: setSortMode,
-          onSelect: onSelect, onOpenFull: onOpenFull, onOpen: onOpen, onPin: onPin,
+          onSelect: onSelect, onOpenFull: onOpenFull, onOpen: onOpen, onPin: onPin, onSplit: onSplit, onProtect: onProtect,
           onNew: function () { controller.startSession(); },
           onFilter: function (key, value) { controller.setFilter(key, value); },
           onClearFilters: function () { controller.clearFilters(); },
@@ -3625,10 +3219,8 @@ function TreePanel(props) {
       ]),
       h('p', { className: 'dsr-cv__sub', key: 'sub' }, [
         forest.total > 1 ? forest.total + ' 个会话' : '1 个会话',
-        forest.forks > 0 ? ' · ' + forest.forks + ' 个分叉' : '',
-        forest.subagents > 0 ? ' · ' + forest.subagents + ' 个子代理' : '',
-        totalRounds > 0 ? ' · 读到 ' + totalRounds + ' 轮' : '',
-      ].join('')),
+        totalRounds > 0 ? totalRounds + ' 轮' : '还没有轮次',
+      ].join(' · ')),
     ]),
     h('div', { className: 'dsr-cv__actions', key: 'actions' }, [
       h(IconButton, {
@@ -3638,6 +3230,16 @@ function TreePanel(props) {
     ]),
   ]);
   const pool = sessionPool(state);
+  const statChips = [
+    { key: 'forks', label: '分叉', value: forest.forks },
+    { key: 'subagents', label: '子代理', value: forest.subagents },
+  ].filter(item => item.value > 0);
+  const statrow = h('div', { className: 'dsr-cv__statrow', key: 'stats' }, statChips.map(function (item) {
+    return h('span', { className: 'dsr-cv__statchip', key: item.key }, [
+      h('strong', { key: 'v' }, String(item.value)),
+      h('span', { key: 'l' }, item.label),
+    ]);
+  }));
   const crumbs = paths.length > 1
     ? h('nav', { className: 'dsr-cv__path', key: 'path', 'aria-label': '分支路径' }, paths.map(function (id, position) {
       const node = pool.find(function (entry) { return entry.id === id; }) || null;
@@ -3670,6 +3272,7 @@ function TreePanel(props) {
   ]);
   return h('section', { className: 'dsr-cv' }, [
     head,
+    statrow,
     crumbs,
     noticeRow,
     h(SessionTree, {
@@ -3684,87 +3287,25 @@ function TreePanel(props) {
   ]);
 }
 
-/**
- * The floating entry. It follows the session the main view is showing, can be
- * dragged anywhere it is useful (the position is a preference) and steps aside
- * while the panel it opens owns that edge.
+  /**
+ * The conversation's single tree entry: one icon button in the corner. The
+ * panel it opens owns the right edge, so the button steps aside while it is in
+ * front (the controller re-publishes, so no timer is needed).
  */
 function TreeFab(props) {
   const controller = props.controller;
   const state = useRadar(controller);
-  const prefs = state.prefs || {};
-  const mode = prefs.treeEntry || 'float';
   const sessionId = typeof state.currentId === 'string' ? state.currentId : '';
-  const surfaceRef = useRef(null);
-  const drag = useSurfaceDrag('treeFabPos', controller, prefs, surfaceRef, 'right');
-  const [yielded, setYielded] = useState(false);
-  const open = sessionId !== '' && typeof controller.treePanelOpen === 'function' ? controller.treePanelOpen(sessionId) === true : false;
-  useEffect(function () {
-    if (sessionId === '' || prefs.treeFabYield === false) {
-      setYielded(false);
-      return undefined;
-    }
-    const sidebar = typeof controller.treeSidebar === 'function' ? controller.treeSidebar() : undefined;
-    if (sidebar === undefined || sidebar === null) {
-      setYielded(false);
-      return undefined;
-    }
-    // The panel owns the right edge while it is open, so the button steps aside
-    // rather than floating over it. Collapsing the Sidebar brings it back.
-    const sync = function () {
-      let expanded = false;
-      try { expanded = typeof sidebar.isExpanded === 'function' && sidebar.isExpanded() === true; } catch { expanded = false; }
-      setYielded(expanded && controller.treePanelOpen(sessionId) === true);
-    };
-    sync();
-    const timer = setInterval(sync, 900);
-    return function () { clearInterval(timer); };
-  }, [sessionId, controller, prefs.treeFabYield]);
-  if (sessionId === '' || (mode !== 'float' && mode !== 'both')) return null;
-  if (yielded) return null;
+  if (sessionId === '') return null;
+  const open = typeof controller.treePanelOpen === 'function' && controller.treePanelOpen(sessionId) === true;
+  if (open) return null;
   return h('button', {
     type: 'button',
-    ref: drag.attach,
-    className: cx('dsr-treefab', open && 'is-active'),
-    title: '打开会话树 · 这一会话的全部轮次，可以从任意一轮分叉、跳回别的分支 · 按住可以拖到别处',
+    className: 'dsr-treefab',
+    title: '会话树 · 每一轮的指令、回复与改动，可以从任意一轮回退或分叉',
     'aria-label': '打开会话树',
-    'aria-pressed': open ? 'true' : 'false',
-    onPointerDown: drag.onPointerDown,
-    onPointerMove: drag.onPointerMove,
-    onPointerUp: drag.onPointerUp,
-    onPointerCancel: drag.onPointerCancel,
-    onClick: function () {
-      if (drag.consumeDrag()) return;
-      controller.toggleTreeSidebar(sessionId);
-    },
-  }, [
-    h('span', { className: 'dsr-treefab__glyph', key: 'glyph', 'aria-hidden': 'true' }, h(Icon, { name: 'branch', size: 15 })),
-    h('span', { className: 'dsr-treefab__text', key: 'text' }, '会话树'),
-  ]);
-}
-
-/** The tree's second seat: a compact control before the composer's submit action. */
-function TreeComposerButton(props) {
-  const controller = props.controller;
-  const state = useRadar(controller);
-  const prefs = state.prefs || {};
-  const mode = prefs.treeEntry || 'float';
-  const sessionId = typeof props.sessionId === 'string' && props.sessionId !== ''
-    ? props.sessionId
-    : (typeof state.currentId === 'string' ? state.currentId : '');
-  // The panel can be opened or closed from anywhere; a slow tick keeps the
-  // pressed state honest without wiring the button into the Sidebar's store.
-  useNow(1500);
-  if (sessionId === '' || (mode !== 'composer' && mode !== 'both')) return null;
-  const open = typeof controller.treePanelOpen === 'function' ? controller.treePanelOpen(sessionId) === true : false;
-  return h('button', {
-    type: 'button',
-    className: cx('dsr-treetoggle', open && 'is-active'),
-    title: open ? '收起会话树' : '打开会话树：这一会话的全部轮次，可以从任意一轮分叉、跳回别的分支',
-    'aria-label': '会话树',
-    'aria-pressed': open ? 'true' : 'false',
     onClick: function () { controller.toggleTreeSidebar(sessionId); },
-  }, h(Icon, { name: 'branch', size: 15 }));
+  }, h(Icon, { name: 'branch', size: 16 }));
 }
 
 /** Guide glyph for the sidebar's own "what can I open here" page. */
@@ -3810,17 +3351,187 @@ function installRadarStyles() {
     updated = true;
     if (!style.hasAttribute('data-plugin')) style.setAttribute('data-plugin', id);
     if (!style.hasAttribute('data-plugin-css')) style.setAttribute('data-plugin-css', id);
-    if (style.textContent !== RADAR_CSS + QUICK_NAV_CSS) style.textContent = RADAR_CSS + QUICK_NAV_CSS;
+    if (style.textContent !== RADAR_CSS + WORKSPACE_CSS) style.textContent = RADAR_CSS + WORKSPACE_CSS;
   }
   if (updated) return;
   const style = document.createElement('style');
   style.dataset.plugin = id;
   style.dataset.pluginCss = id;
-  style.textContent = RADAR_CSS + QUICK_NAV_CSS;
+  style.textContent = RADAR_CSS + WORKSPACE_CSS;
   document.head.appendChild(style);
 }
 
 const inject = ['slots', 'sessions', 'workspaces', 'remote', 'remote.session', 'uiWorkspace', 'layout'];
+
+/**
+ * Keep one slot occupant registered for as long as its seat declaration lives.
+ *
+ * The slot core retires a registration permanently when it throws, and the throw
+ * this plugin actually meets is its own earlier incarnation still holding the
+ * seat: a client hot reload applies the new bundle before the old one unloads, so
+ * a keyed seat answers "an entry for key ... already exists" for a moment. One
+ * failed attempt would then leave the tree with no body, and the right Sidebar
+ * renders "nothing here can view this kind of content yet" until the page is
+ * reloaded. So the occupant is never registered over an incumbent, and a seat
+ * that is busy or not (yet) declared is retried on the seat's next change
+ * instead of being given up on.
+ *
+ * @param resolve - returns the slot service, read again on every attempt so the
+ *   effect a registration creates belongs to the calling plugin's fiber.
+ * @param seat - slot key.
+ * @param options - registration carrying the seat identity (`key` or `id`).
+ * @param component - slot occupant.
+ * @param injected - optional inject face of the occupant.
+ * @returns disposer that stops waiting and releases the occupant.
+ */
+function occupySeat(resolve, seat, options, component, injected) {
+  let own;
+  let busy = false;
+  let warned = false;
+  const slotsService = function () {
+    try { return resolve(); } catch (error) { return undefined; }
+  };
+  const incumbent = function () {
+    const slots = slotsService();
+    if (slots === undefined || typeof slots.entriesOfSlot !== 'function') return undefined;
+    let occupants = [];
+    try { occupants = slots.entriesOfSlot(seat) || []; } catch (error) { occupants = []; }
+    return occupants.find(function (occupant) {
+      const held = (occupant && occupant.options) || {};
+      if (options.key !== undefined) return held.key === options.key;
+      if (options.id !== undefined) return held.id === options.id;
+      return false;
+    });
+  };
+  const settle = function () {
+    if (busy || own !== undefined) return;
+    const slots = slotsService();
+    if (slots === undefined || typeof slots.register !== 'function') return;
+    // A collapsed declaration wipes its children's entries; the occupant comes
+    // back with the next declaration rather than against a seat that is gone.
+    if (typeof slots.spec === 'function' && slots.spec(seat) === undefined) return;
+    if (incumbent() !== undefined) return;
+    // The seat may announce the registration before register() returns, and that
+    // announcement re-enters settle: one attempt per change, never a nested one.
+    busy = true;
+    try {
+      const dispose = slots.register(injected ? { ...options, inject: injected } : options, component);
+      own = typeof dispose === 'function' ? dispose : function () {};
+    } catch (error) {
+      if (!warned) {
+        warned = true;
+        console.warn('[dsh-session-manager] slot registration deferred:', seat, error);
+      }
+    } finally {
+      busy = false;
+    }
+  };
+  let stopListening = function () {};
+  const slots = slotsService();
+  if (slots !== undefined && typeof slots.subscribe === 'function') {
+    try { stopListening = slots.subscribe(seat, settle) || function () {}; } catch (error) { stopListening = function () {}; }
+  }
+  settle();
+  return function () {
+    try { stopListening(); } catch (error) { /* a dying slot core has nothing left to unsubscribe from */ }
+    stopListening = function () {};
+    const dispose = own;
+    own = undefined;
+    if (dispose === undefined) return;
+    try { dispose(); } catch (error) { /* already released with its declaration */ }
+  };
+}
+
+/**
+ * Pinning a workspace is a contribution to the host's own workspace menu: a
+ * workspace row has no action slot, but every row already opens that menu, so
+ * that is the only door in. The pin writes the same set the quick bar reads, so
+ * "置顶工作区" means one thing everywhere — it shows up in its own section at the
+ * top of the workspace column and in the quick bar, and clicking it again
+ * unpins it.
+ */
+const WORKSPACE_PIN_MENU = 'dsh-session-manager.workspace.togglePin';
+
+function workspaceIsPinned(controller, workspaceId) {
+  const pins = controller === undefined || controller === null ? undefined : controller.workspacePins;
+  if (pins === undefined || pins === null || typeof pins.has !== 'function') return false;
+  return pins.has(workspaceId) === true;
+}
+
+/** A signal that ticks on every controller publish, so the menu item can relabel itself. */
+function controllerSignal(controller) {
+  const listeners = new Set();
+  let version = 0;
+  const stop = typeof controller.subscribe === 'function' ? controller.subscribe(function () {
+    version += 1;
+    for (const listener of [...listeners]) {
+      try {
+        listener();
+      } catch (error) {
+        /* a menu listener must never break the controller */
+      }
+    }
+  }) : null;
+  return {
+    getSnapshot: function () { return version; },
+    subscribe: function (listener) {
+      listeners.add(listener);
+      return function () { listeners.delete(listener); };
+    },
+    stop: function () { if (typeof stop === 'function') stop(); },
+  };
+}
+
+/** Contribute "置顶工作区 / 取消置顶工作区" to the host's workspace context menu. */
+function mountWorkspacePinMenu(ctx, controller) {
+  const menus = ctx.contextMenus === undefined && typeof ctx.get === 'function' ? ctx.get('contextMenus') : ctx.contextMenus;
+  if (menus === undefined || menus === null || typeof menus.register !== 'function') return;
+  if (controller === undefined || controller === null || typeof controller.toggleWorkspacePin !== 'function') return;
+  const signal = controllerSignal(controller);
+  const resolve = function (target) {
+    const workspaceId = target === undefined || target === null ? undefined : target.workspaceId;
+    if (typeof workspaceId !== 'string' || workspaceId === '') return [];
+    const pinned = workspaceIsPinned(controller, workspaceId);
+    return [{
+      id: 'toggleWorkspacePin',
+      label: pinned ? '取消置顶工作区' : '置顶工作区',
+      icon: { key: pinned ? 'workspace.unpin' : 'workspace.pin' },
+      run: function () { controller.toggleWorkspacePin(workspaceId); },
+    }];
+  };
+  ctx.effect(function () {
+    let dispose;
+    let timer;
+    let attempts = 0;
+    const attach = function () {
+      if (dispose !== undefined) return;
+      attempts += 1;
+      try {
+        dispose = menus.register({
+          id: WORKSPACE_PIN_MENU,
+          target: 'workspace',
+          order: 250,
+          observe: function () { return [signal]; },
+          resolve: resolve,
+        });
+      } catch (error) {
+        // A client hot reload applies the new bundle before the old one unloads, and
+        // the menu registry rejects a duplicate contribution: wait for the previous
+        // incarnation to release the id instead of dropping the item.
+        if (attempts < 20) timer = setTimeout(attach, 300);
+        else console.warn('[dsh-session-manager] workspace menu registration failed:', error);
+      }
+    };
+    attach();
+    return function () {
+      if (timer !== undefined) clearTimeout(timer);
+      signal.stop();
+      if (dispose !== undefined) {
+        try { dispose(); } catch (error) { /* already released */ }
+      }
+    };
+  }, 'session-manager: workspace pin menu');
+}
 
 function apply(ctx) {
   if (ctx.slots === undefined || ctx.sessions === undefined) return;
@@ -3830,7 +3541,7 @@ function apply(ctx) {
   const register = function (slot, options, component, injected) {
     try {
       const dispose = ctx.slots.inject(slot, function () {
-        return ctx.slots.register(injected ? { ...options, inject: injected } : options, component);
+        return occupySeat(function () { return ctx.slots; }, slot, options, component, injected);
       });
       disposers.push(dispose);
     } catch (error) {
@@ -3839,19 +3550,36 @@ function apply(ctx) {
   };
   register('sidebar.panellist', { name: 'sidebar.panellist', id: 'session-manager', order: 17, label: function () { return '会话雷达'; } }, RadarPanelIcon);
   register('main', { name: 'main', key: 'session-manager' }, function (props) { return h(RadarPage, { controller: controller }); });
+  // Declaring the host conversation slot as a child gives the split panel its
+  // own renderSlot/SessionProvider seats: every pane renders the real
+  // conversation behind an explicit session reference, not a telemetry copy.
+  register('main', {
+    name: 'main',
+    key: 'session-manager.split',
+    children: { 'main.conversation': { kind: 'single', scope: 'session-maybe' } },
+  }, function (props) {
+    // Keep the live seat object stable: a new one on every render would defeat
+    // the pane memo and re-render the conversations on each telemetry publish.
+    const live = useMemo(function () {
+      return { renderSlot: props.renderSlot, SessionProvider: props.SessionProvider };
+    }, [props.renderSlot, props.SessionProvider]);
+    return h(SplitWorkspace, { controller: controller, live: live });
+  });
   register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.dock' }, Dock, function () { return { controller: controller }; });
-  register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.quicknav' }, QuickNavigation, function () { return { controller: controller }; });
-  // The tree's entry seats are ordinary slot occupants: they need only the
-  // radar controller, so the button exists even on a host whose Sidebar service
-  // comes up late. Where it sits is a preference, not a registration.
+  // The browser chrome: a fixed tab strip, the right dock, its collapsed
+  // handle, and the rewind dialog. They are separate occupants so the tab bar
+  // can exist even when the dock is closed.
+  register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.sessiondock' }, SessionDock, function () { return { controller: controller }; });
+  register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.dockfab' }, DockFab, function () { return { controller: controller }; });
+  register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.tabs' }, WorkspaceTabs, function () { return { controller: controller }; });
+  register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.rollback' }, RollbackDialog, function () { return { controller: controller }; });
+  // The tree's entry is one slot occupant: it needs only the radar controller,
+  // so the button exists even on a host whose Sidebar service comes up late.
   register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.tree' }, TreeFab, function () { return { controller: controller }; });
-  register('conversation.input.right', { name: 'conversation.input.right', id: 'session-manager.tree', order: 40 }, TreeComposerButton, function () { return { controller: controller }; });
   // Recreate these registrations with the Sidebar services' own lifetime.
   const mountTreePanel = function (side) {
-    side.effect(function () {
-      const tabs = side.sidebarRightTabs;
-      if (typeof tabs.get === 'function' && tabs.get(TREE_TAB_KIND)?.id === TREE_TAB_ID) return;
-      return tabs.register({
+    const treeTabDefinition = function () {
+      return {
         id: TREE_TAB_ID,
         kind: TREE_TAB_KIND,
         multiple: false,
@@ -3862,21 +3590,66 @@ function apply(ctx) {
           description: function () { return '全部轮次、逐轮分叉和分支跳转'; },
           icon: TreeGuideIcon,
         }],
-      });
+      };
+    };
+    side.effect(function () {
+      const tabs = side.sidebarRightTabs;
+      if (tabs === undefined || typeof tabs.register !== 'function') return;
+      let own;
+      let busy = false;
+      let warned = false;
+      const settle = function () {
+        if (busy || own !== undefined) return;
+        const registry = side.sidebarRightTabs;
+        if (registry === undefined || typeof registry.register !== 'function') return;
+        // A type an earlier incarnation still holds is the one in force, and its
+        // own unload releases it: wait for that instead of colliding on the id or
+        // the kind, which would throw and leave both the tab and its body gone.
+        const inForce = typeof registry.get === 'function' ? registry.get(TREE_TAB_KIND) : undefined;
+        if (inForce !== undefined && inForce.id === TREE_TAB_ID) return;
+        busy = true;
+        try {
+          const dispose = registry.register(treeTabDefinition());
+          own = typeof dispose === 'function' ? dispose : function () {};
+        } catch (error) {
+          if (!warned) {
+            warned = true;
+            console.warn('[dsh-session-manager] tree tab type deferred:', error);
+          }
+        } finally {
+          busy = false;
+        }
+      };
+      let stopListening = function () {};
+      if (typeof tabs.subscribe === 'function') {
+        try { stopListening = tabs.subscribe(settle) || function () {}; } catch (error) { stopListening = function () {}; }
+      }
+      settle();
+      return function () {
+        try { stopListening(); } catch (error) { /* nothing left to unsubscribe from */ }
+        stopListening = function () {};
+        const dispose = own;
+        own = undefined;
+        if (dispose === undefined) return;
+        try { dispose(); } catch (error) { /* already released */ }
+      };
     }, 'session-manager: tree tab');
     side.effect(function () {
       return side.slots.inject('sidebar.right.pane.tab', function () {
-        return side.slots.register({
-          name: 'sidebar.right.pane.tab', key: TREE_TAB_ID,
-          inject: function () { return { controller: controller }; },
-        }, TreePanel);
+        return occupySeat(
+          function () { return side.slots; },
+          'sidebar.right.pane.tab',
+          { name: 'sidebar.right.pane.tab', key: TREE_TAB_ID },
+          TreePanel,
+          function () { return { controller: controller }; },
+        );
       });
     }, 'session-manager: tree panel');
   };
   ctx.inject(['sidebarRight', 'sidebarRightTabs'], mountTreePanel);
   const shortcuts = ctx.get ? ctx.get('shortcuts') : undefined;
   if (shortcuts && shortcuts.register !== undefined) {
-    controller.hasShortcut = true;
+    let allRegistered = true;
     try {
       const dispose = shortcuts.register({
         id: 'sessionRadar.toggle',
@@ -3896,7 +3669,7 @@ function apply(ctx) {
       disposers.push(dispose);
     } catch (error) {
       console.warn('[dsh-session-manager] shortcut registration failed:', error);
-      controller.hasShortcut = false;
+      allRegistered = false;
     }
     const pinShortcuts = [
       {
@@ -3916,31 +3689,120 @@ function apply(ctx) {
       },
     ];
     for (const spec of pinShortcuts) {
-      const defaults = {
-        'desktop:windows': { code: spec.code, modifiers: ['alt'] },
-        'desktop:macos': { code: spec.code, modifiers: ['alt'] },
-        'desktop:linux': { code: spec.code, modifiers: ['alt'] },
-        'web:windows': { code: spec.code, modifiers: ['alt'] },
-        'web:macos': { code: spec.code, modifiers: ['alt'] },
+      const declare = function (withWeb) {
+        const defaults = {
+          'desktop:windows': { code: spec.code, modifiers: ['alt'] },
+          'desktop:macos': { code: spec.code, modifiers: ['alt'] },
+          'desktop:linux': { code: spec.code, modifiers: ['alt'] },
+        };
+        // Alt alone is not a legal browser binding, and the host validates every declared
+        // runtime even when it runs the desktop one: an Alt-only web default makes
+        // register() throw on all hosts, so the command would vanish everywhere.
+        if (withWeb) {
+          defaults['web:windows'] = { code: spec.code, modifiers: ['primary', 'alt'] };
+          defaults['web:macos'] = { code: spec.code, modifiers: ['primary', 'alt'] };
+        }
+        return defaults;
       };
-      try {
-        const dispose = shortcuts.register({
+      const command = function (withWeb) {
+        return {
           id: spec.id,
           label: function () { return spec.label; },
           aliases: spec.aliases,
-          defaults: defaults,
+          defaults: declare(withWeb),
           regions: ['page', 'editable'],
           modals: [],
           resolve: function () { return { status: 'handled', run: spec.run }; },
-        });
-        disposers.push(dispose);
-        controller.hasShortcut = true;
+        };
+      };
+      let dispose;
+      try {
+        dispose = shortcuts.register(command(true));
       } catch (error) {
-        console.warn('[dsh-session-manager] pinned shortcut registration failed:', spec.id, error);
+        try {
+          dispose = shortcuts.register(command(false));
+        } catch (retryError) {
+          console.warn('[dsh-session-manager] pinned shortcut registration failed:', spec.id, error, retryError);
+          allRegistered = false;
+          continue;
+        }
       }
+      disposers.push(dispose);
     }
+    // Alt+1…6 jumps straight to the Nth split pane. The number is the pane's own
+    // position on the board, so the gesture matches what the board shows.
+    for (let slot = 1; slot <= 6; slot += 1) {
+      const index = slot - 1;
+      const command = function (withWeb) {
+        const defaults = {
+          'desktop:windows': { code: 'Digit' + slot, modifiers: ['alt'] },
+          'desktop:macos': { code: 'Digit' + slot, modifiers: ['alt'] },
+          'desktop:linux': { code: 'Digit' + slot, modifiers: ['alt'] },
+        };
+        if (withWeb) {
+          defaults['web:windows'] = { code: 'Digit' + slot, modifiers: ['primary', 'alt'] };
+          defaults['web:macos'] = { code: 'Digit' + slot, modifiers: ['primary', 'alt'] };
+        }
+        return {
+          id: 'sessionRadar.pane' + slot,
+          label: function () { return '聚焦第 ' + slot + ' 个分屏窗格'; },
+          aliases: ['focus split pane ' + slot],
+          defaults,
+          regions: ['page', 'editable'],
+          modals: [],
+          resolve: function () {
+            const id = controller.splitIds()[index];
+            if (id === undefined) return { status: 'ignored' };
+            return { status: 'handled', run: function () { controller.focusPane(id); } };
+          },
+        };
+      };
+      let dispose;
+      try {
+        dispose = shortcuts.register(command(true));
+      } catch (error) {
+        try {
+          dispose = shortcuts.register(command(false));
+        } catch (retryError) {
+          allRegistered = false;
+          continue;
+        }
+      }
+      disposers.push(dispose);
+    }
+    const splitCommand = {
+      id: 'sessionRadar.split',
+      label: function () { return '打开或收起分屏监控'; },
+      aliases: ['toggle split monitor', 'split sessions'],
+      defaults: {
+        'desktop:windows': { code: 'KeyS', modifiers: ['alt', 'shift'] },
+        'desktop:macos': { code: 'KeyS', modifiers: ['alt', 'shift'] },
+        'desktop:linux': { code: 'KeyS', modifiers: ['alt', 'shift'] },
+        'web:windows': { code: 'KeyS', modifiers: ['primary', 'alt', 'shift'] },
+        'web:macos': { code: 'KeyS', modifiers: ['primary', 'alt', 'shift'] },
+      },
+      regions: ['page', 'editable', 'terminal'],
+      modals: [],
+      resolve: function () { return { status: 'handled', run: function () { controller.toggleSplit(); } }; },
+    };
+    try {
+      disposers.push(shortcuts.register(splitCommand));
+    } catch (error) {
+      console.warn('[dsh-session-manager] split shortcut registration failed:', error);
+      allRegistered = false;
+    }
+    // Only claim host coverage when every command really registered: the in-page fallback
+    // in Dock must stay armed while any of them is missing.
+    controller.hasShortcut = allRegistered;
   } else {
     controller.hasShortcut = false;
+  }
+  // The workspace column lives in the host, so its ordering is a host contribution
+  // rather than a slot: wait for the menu service without blocking the rest.
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['contextMenus'], function (scope) { mountWorkspacePinMenu(scope, controller); });
+  } else {
+    mountWorkspacePinMenu(ctx, controller);
   }
   ctx.effect(function () {
     return function () {

@@ -228,13 +228,6 @@ export function formatRelative(timestamp, now = Date.now()) {
   return new Date(value).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' });
 }
 
-/** Local wall-clock time. */
-export function formatClock(timestamp) {
-  const value = Number(timestamp);
-  if (!Number.isFinite(value) || value <= 0) return '—';
-  return new Date(value).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
-}
-
 /** Sum every billable bucket reported by tokenUsage. */
 export function tokenTotal(tokens) {
   if (!isRecord(tokens)) return 0;
@@ -441,6 +434,7 @@ function openTurn(telemetry, index, at) {
     firstSeq: 0,
     lastSeq: 0,
     chain: [],
+    changes: [],
   };
   telemetry.turns.push(turn);
   if (telemetry.fullHistory !== true && telemetry.turns.length > MAX_TURNS) telemetry.turns = telemetry.turns.slice(-MAX_TURNS);
@@ -468,7 +462,7 @@ export function describeToolCall(name, argumentsText) {
     }
   } else if (tool === 'bash' || tool === 'pwsh' || tool === 'terminal') {
     detail = truncate(record.command || record.cmd || record.input || '', 110);
-  } else if (tool === 'read_file' || tool === 'write' || tool === 'edit' || tool === 'str_replace_editor') {
+  } else if (tool === 'read' || tool === 'read_file' || tool === 'write' || tool === 'edit' || tool === 'str_replace_editor') {
     path = String(record.path || record.file_path || record.filePath || '');
     detail = path;
   } else if (tool === 'apply_patch') {
@@ -656,17 +650,20 @@ export function reduceEvent(telemetry, input) {
       telemetry.toolsTotal += 1;
       const callTurn = ensureTurn(telemetry, time);
       callTurn.tools += 1;
+      const summaries = toolChangeSummaries(toolName, rawArguments);
+      for (const summary of summaries) pushTurnChange(callTurn, summary);
       if (callTurn.chain.length < MAX_TURN_CHAIN && !callTurn.chain.some(item => item.id === callId)) {
         callTurn.chain.push({
           id: callId,
           name: toolName,
           label: description.label,
           detail: description.detail,
-          path: description.path || '',
+          path: description.path || (summaries.length > 0 ? summaries[0].path : ''),
           category: toolCategory(toolName),
           status: 'running',
           durationMs: 0,
           at: time,
+          changes: summaries.length,
         });
       }
       telemetry.phase = 'tool';
@@ -685,6 +682,43 @@ export function reduceEvent(telemetry, input) {
           endedAt: time,
           durationMs: Math.max(0, time - action.startedAt),
           result: truncate(Array.isArray(message.content) ? message.content.map(part => part?.text || '').join(' ') : '', 220),
+          isError,
+        };
+        telemetry.actions = upsertAction(telemetry.actions, next);
+        delete telemetry.pendingCalls[callId];
+        if (!isError) {
+          const path = mutationPath(next);
+          if (path) upsertDeliverable(telemetry, { path, tool: next.name, at: time, kind: 'changed' });
+        }
+        const resultTurn = currentTurn(telemetry);
+        if (resultTurn !== null) {
+          const chainItem = resultTurn.chain.find(item => item.id === callId);
+          if (chainItem !== undefined) {
+            chainItem.status = isError ? 'error' : 'done';
+            chainItem.durationMs = next.durationMs;
+            if (next.path) chainItem.path = next.path;
+          }
+          if (isError) resultTurn.errors += 1;
+        }
+      }
+      if (Object.keys(telemetry.pendingCalls).length === 0) telemetry.phase = 'thinking';
+      break;
+    }
+    case 'tool/ptc-dispatch': {
+      // run_code fans a step out into nested tool dispatches. They never get a
+      // top-level tool/result, so this frame is their result: without it every
+      // nested read/write stayed "running" and the tree could not pair a file
+      // change with the content it replaced.
+      const callId = String(data.subCallId || data.callId || '');
+      const action = telemetry.pendingCalls[callId] || telemetry.actions.find(item => item.id === callId);
+      const isError = data.isError === true;
+      if (action !== undefined) {
+        const next = {
+          ...action,
+          status: isError ? 'error' : 'done',
+          endedAt: time,
+          durationMs: Math.max(0, time - action.startedAt),
+          result: truncate(Array.isArray(data.content) ? data.content.map(part => part?.text || '').join(' ') : '', 220),
           isError,
         };
         telemetry.actions = upsertAction(telemetry.actions, next);
@@ -771,6 +805,19 @@ export function reduceEvent(telemetry, input) {
     }
     case 'compaction/end': {
       telemetry.phase = 'thinking';
+      break;
+    }
+    case 'workspace/changes': {
+      // The host summarizes the files a finished turn changed (git snapshot plus
+      // whole-file captures), then announces only the turn number. Keep the
+      // announcement's seq so the tree can ask the host for the real summary and
+      // a line comparison without walking the repository itself.
+      const changedTurnIndex = Number(data.turn) || 0;
+      const changedTurn = telemetry.turns.find(item => Number(item.index) === changedTurnIndex);
+      if (changedTurn !== undefined && changedTurn !== null) {
+        changedTurn.workspaceSeq = Number(seq) || 0;
+        changedTurn.workspaceAt = time;
+      }
       break;
     }
     case 'turn/end': {
@@ -870,7 +917,22 @@ export function activeTool(telemetry) {
 export function buildTurnViews(telemetry, now = Date.now()) {
   const turns = Array.isArray(telemetry.turns) ? telemetry.turns : [];
   const deliverables = Array.isArray(telemetry.deliverables) ? telemetry.deliverables : [];
-  return turns.map(turn => {
+  // A snapshot build walks every session, and most of them changed nothing
+  // since the last one. The view array is rebuilt only when the log or the
+  // deliverable set moved; a live round still gets a fresh duration each time.
+  const stamp = [telemetry.lastSeq, turns.length, deliverables.length].join(':');
+  const cached = telemetry._turnViews;
+  if (cached !== undefined && cached.stamp === stamp && cached.views.length === turns.length) {
+    const views = cached.views;
+    const last = views.length > 0 ? views[views.length - 1] : null;
+    if (last === null || last.endedAt !== 0 || telemetry.running !== true) return views;
+    const durationMs = Math.max(0, now - last.startedAt);
+    if (durationMs === last.durationMs) return views;
+    const copy = views.slice();
+    copy[copy.length - 1] = { ...last, durationMs };
+    return copy;
+  }
+  const views = turns.map(turn => {
     const open = turn.endedAt === 0;
     const live = open && telemetry.running === true;
     const durationMs = open ? (live ? Math.max(0, now - turn.startedAt) : 0) : Math.max(0, turn.endedAt - turn.startedAt);
@@ -896,8 +958,13 @@ export function buildTurnViews(telemetry, now = Date.now()) {
       chain: turn.chain.slice(0, MAX_TURN_CHAIN),
       chainTotal: turn.chain.length,
       deliverables: deliverables.filter(item => Number(item.turn) === turn.index).slice(0, 24),
+      changes: Array.isArray(turn.changes) ? turn.changes.slice(0, MAX_ROUND_CHANGES) : [],
+      workspaceSeq: Number(turn.workspaceSeq) || 0,
+      diff: summarizeChanges(turn.changes),
     };
   });
+  Object.defineProperty(telemetry, '_turnViews', { value: { stamp, views }, writable: true, configurable: true, enumerable: false });
+  return views;
 }
 
 /** Derive the full presentation record for one row. */
@@ -1037,55 +1104,6 @@ export function sortEntries(entries, mode = 'live') {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     return b.updatedAt - a.updatedAt;
   });
-}
-
-/** How many sessions the left sidebar keeps pinned above the workspace tree. */
-export const SIDEBAR_PIN_MAX = 6;
-
-/** Statuses that count as "still working" for the sidebar pin strip. */
-const SIDEBAR_LIVE_STATUSES = new Set(['running', 'tool', 'approval', 'question']);
-
-/**
- * The sessions the left sidebar lifts above the workspace tree: pinned
- * sessions first (ordered like the live rail), then the ones still working,
- * capped so the workspace list keeps most of the column. The session the user
- * currently has open keeps its slot even when it would fall past the cap — the
- * same courtesy the right-edge quick bar gives it.
- */
-export function sidebarPinSessions(entries, options = {}) {
-  const list = Array.isArray(entries) ? entries : [];
-  const rawMax = Number(options.max);
-  const cap = Number.isFinite(rawMax) && rawMax > 0 ? Math.floor(rawMax) : SIDEBAR_PIN_MAX;
-  const currentId = typeof options.currentId === 'string' ? options.currentId : '';
-  const known = list.filter(entry => isRecord(entry) && typeof entry.id === 'string' && entry.id !== '');
-  const seen = new Set();
-  const ordered = [];
-  const take = entry => {
-    if (seen.has(entry.id) || entry.archived === true) return;
-    seen.add(entry.id);
-    ordered.push(entry);
-  };
-  sortEntries(known.filter(entry => entry.pinned === true), 'live').forEach(take);
-  const pinnedCount = ordered.length;
-  sortEntries(known.filter(entry => entry.pinned !== true && SIDEBAR_LIVE_STATUSES.has(entry.status)), 'live').forEach(take);
-  const liveCount = ordered.length - pinnedCount;
-  // The session the user is reading stays in the strip even when it is idle and
-  // unpinned; it drops out on its own as soon as they switch somewhere else.
-  const current = known.find(entry => entry.id === currentId) || null;
-  if (current !== null) take(current);
-  const currentCount = ordered.length - pinnedCount - liveCount;
-  let items = ordered.slice(0, cap);
-  const currentIndex = ordered.findIndex(entry => entry.id === currentId);
-  if (currentIndex >= cap) items = items.slice(0, Math.max(0, cap - 1)).concat(ordered[currentIndex]);
-  return {
-    items,
-    total: ordered.length,
-    hidden: Math.max(0, ordered.length - items.length),
-    pinnedCount,
-    liveCount,
-    currentCount,
-    hasCurrent: currentIndex >= 0,
-  };
 }
 
 /** Local YYYY-MM-DD key for a timestamp; activity rolls up by the user's calendar. */
@@ -1873,26 +1891,6 @@ export function filterOptions(entries, now = Date.now(), options = {}) {
   return { workspaces: list(workspaces), models: list(models), statuses };
 }
 
-/** Narrow deliverables to a local time window; default is one week in the UI. */
-export function filterDeliverables(items, range, now = Date.now()) {
-  const floor = timeFilterFloor(range, Number(now) || Date.now());
-  const list = Array.isArray(items) ? items : [];
-  if (floor <= 0) return list.slice();
-  return list.filter(item => (Number(item?.at) || 0) >= floor);
-}
-
-/** Flatten and dedupe deliverables across entries for the delivery board. */
-export function aggregateDeliverables(entries) {
-  const seen = new Map();
-  for (const entry of entries) {
-    for (const item of entry.deliverables || []) {
-      const key = entry.id + '\u0000' + item.path;
-      if (!seen.has(key)) seen.set(key, { ...item, sessionId: entry.id, sessionTitle: entry.title, workspace: entry.workspace });
-    }
-  }
-  return [...seen.values()].sort((a, b) => b.at - a.at).slice(0, 120);
-}
-
 /** Counters used by the rail, the dock header, and the overview. */
 export function computeCounts(entries) {
   let active = 0;
@@ -2012,25 +2010,6 @@ export function turnDigest(turn) {
   };
 }
 
-/** Parent session plus subagent branches of one session, resolved against the ledger. */
-export function sessionBranches(entries, id) {
-  const list = Array.isArray(entries) ? entries : [];
-  const self = list.find(entry => entry && entry.id === id) || null;
-  const parentId = self && self.parentId ? String(self.parentId) : '';
-  const parent = parentId ? list.find(entry => entry && entry.id === parentId) || null : null;
-  const children = list.filter(entry => entry && entry.id !== id && entry.parentId === id);
-  return { self, parentId, parent, children };
-}
-
-/** How a tree row came to exist, in the words the panel uses. */
-export const TREE_KIND_TEXT = { root: '根会话', fork: '分叉', subagent: '子代理' };
-
-/**
- * The lineage tree around one session: walk up to the topmost ancestor, then
- * depth-first through every fork and subagent child, pruning the branches the
- * caller has collapsed. Rows are what the panel draws; nothing here mutates the
- * entries or depends on their order in the ledger.
- */
 /** Session a row was forked from, from whichever field carries it. */
 function forkSourceOf(row) {
   if (!isRecord(row)) return '';
@@ -2040,69 +2019,6 @@ function forkSourceOf(row) {
   const lineage = values !== null && isRecord(values.forkLineage) ? values.forkLineage : null;
   const source = lineage !== null && typeof lineage.sourceSessionId === 'string' ? lineage.sourceSessionId : '';
   return source;
-}
-
-export function sessionTree(entries, id, options = {}) {
-  const list = (Array.isArray(entries) ? entries : []).filter(entry => isRecord(entry) && typeof entry.id === 'string' && entry.id !== '');
-  const byId = new Map();
-  for (const entry of list) if (!byId.has(entry.id)) byId.set(entry.id, entry);
-  const currentId = typeof id === 'string' ? id : '';
-  const parentOf = entry => {
-    const candidates = [entry.parentId, entry.forkSource, forkSourceOf(entry)];
-    for (const candidate of candidates) {
-      if (typeof candidate !== 'string' || candidate === '' || candidate === entry.id) continue;
-      if (byId.has(candidate)) return candidate;
-    }
-    return '';
-  };
-  if (!byId.has(currentId)) return { rootId: '', currentId, rows: [], total: 0 };
-  let rootId = currentId;
-  const climbed = new Set();
-  let cursor = byId.get(currentId);
-  while (cursor !== undefined) {
-    if (climbed.has(cursor.id)) break;
-    climbed.add(cursor.id);
-    const parent = parentOf(cursor);
-    if (parent === '') break;
-    rootId = parent;
-    cursor = byId.get(parent);
-  }
-  const children = new Map();
-  for (const entry of byId.values()) {
-    const parent = parentOf(entry);
-    if (parent === '') continue;
-    const bucket = children.get(parent);
-    if (bucket === undefined) children.set(parent, [entry]);
-    else bucket.push(entry);
-  }
-  for (const bucket of children.values()) {
-    bucket.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0) || String(a.id).localeCompare(String(b.id)));
-  }
-  const collapsed = new Set((Array.isArray(options.collapsed) ? options.collapsed : []).filter(item => typeof item === 'string'));
-  const rawDepth = Number(options.maxDepth);
-  const maxDepth = Number.isFinite(rawDepth) && rawDepth >= 0 ? Math.floor(rawDepth) : Number.POSITIVE_INFINITY;
-  const rows = [];
-  const seen = new Set();
-  const walk = (nodeId, depth) => {
-    const entry = byId.get(nodeId);
-    if (entry === undefined || seen.has(nodeId)) return;
-    seen.add(nodeId);
-    const kids = children.get(nodeId) || [];
-    const isCollapsed = kids.length > 0 && collapsed.has(nodeId);
-    rows.push({
-      id: nodeId,
-      entry,
-      depth,
-      kind: nodeId === rootId ? 'root' : entry.origin === 'subagent' ? 'subagent' : 'fork',
-      children: kids.length,
-      collapsed: isCollapsed,
-      current: nodeId === currentId,
-    });
-    if (isCollapsed || depth >= maxDepth) return;
-    for (const kid of kids) walk(kid.id, depth + 1);
-  };
-  walk(rootId, 0);
-  return { rootId, currentId, rows, total: rows.length, collapsed };
 }
 
 /**
@@ -2375,6 +2291,750 @@ export function shortPath(path) {
   const parts = normalized.split('/').filter(Boolean);
   if (parts.length <= 2) return normalized;
   return '…/' + parts.slice(-2).join('/');
+}
+
+/* ---- per-round changes, diffs, and rollback ------------------------------
+   A round's diff is derived from the tool calls it made, because the host's
+   event log carries no file-patch events of its own. The live telemetry only
+   keeps a cheap summary (path + line counts) so a hundred monitored sessions
+   cost nothing extra; the tree asks for the full change log when it reads a
+   session's rounds, and that is the only place a revert is planned from.
+   ------------------------------------------------------------------------ */
+
+/** Tools whose arguments name a file and the exact text they wrote. */
+const FILE_MUTATING_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor']);
+/** Tools that can change files without saying which: listed as unknown impact. */
+const SHELL_MUTATING_TOOLS = new Set(['run_code', 'bash', 'pwsh', 'terminal', 'computer_use']);
+
+/** Longest side of one recorded change text that is kept for a revert. */
+export const MAX_CHANGE_TEXT = 96 * 1024;
+/** Changes kept per round in the live summary. */
+export const MAX_ROUND_CHANGES = 24;
+/** Lines a rendered diff may carry before it is folded. */
+export const MAX_DIFF_LINES = 140;
+/** Inverse edits one revert may carry. */
+export const MAX_REVERT_OPS = 240;
+
+function textLineCount(text) {
+  if (typeof text !== 'string' || text === '') return 0;
+  return text.split('\n').length;
+}
+
+function capChangeText(text) {
+  const value = typeof text === 'string' ? text : '';
+  if (value.length <= MAX_CHANGE_TEXT) return { text: value, truncated: false };
+  return { text: value.slice(0, MAX_CHANGE_TEXT), truncated: true };
+}
+
+function asToolArgs(argsText) {
+  if (isRecord(argsText)) return argsText;
+  const parsed = safeParseJson(typeof argsText === 'string' ? argsText : '');
+  return isRecord(parsed) ? parsed : {};
+}
+
+/** Path a file tool named, tolerating every spelling the tools use. */
+function toolPath(args) {
+  return String(args?.path || args?.file_path || args?.filePath || args?.target_file || '').trim();
+}
+
+/**
+ * Parse an apply_patch body into one block per file. Each update hunk keeps the
+ * old and new text of that whole hunk, which is exactly the pair a reverse
+ * replacement needs; add-file blocks invert to a delete, delete-file blocks
+ * cannot be restored from the log.
+ */
+export function parsePatchBlocks(patch) {
+  const source = String(patch || '').replace(/\r\n/g, '\n');
+  const lines = source.split('\n');
+  const blocks = [];
+  let block = null;
+  let hunk = null;
+  for (const line of lines) {
+    const head = /^\*\*\* (Update|Add|Delete) File:\s*(.+?)\s*$/.exec(line);
+    if (head !== null) {
+      block = { path: head[2], kind: head[1].toLowerCase(), hunks: [], added: 0, removed: 0 };
+      blocks.push(block);
+      hunk = null;
+      continue;
+    }
+    if (block === null) continue;
+    if (line.startsWith('@@')) {
+      hunk = { oldText: '', newText: '', lines: [] };
+      block.hunks.push(hunk);
+      continue;
+    }
+    if (hunk === null) continue;
+    const prefix = line[0];
+    if (prefix !== '+' && prefix !== '-' && prefix !== ' ') continue;
+    const text = line.slice(1);
+    hunk.lines.push({ prefix, text });
+    if (prefix === '+') block.added += 1;
+    if (prefix === '-') block.removed += 1;
+  }
+  for (const item of blocks) {
+    for (const itemHunk of item.hunks) {
+      const oldLines = [];
+      const newLines = [];
+      for (const entry of itemHunk.lines) {
+        if (entry.prefix !== '+') oldLines.push(entry.text);
+        if (entry.prefix !== '-') newLines.push(entry.text);
+      }
+      itemHunk.oldText = oldLines.join('\n');
+      itemHunk.newText = newLines.join('\n');
+    }
+  }
+  return blocks;
+}
+
+
+/** One call's file changes as summaries (no text), for the live telemetry. */
+export function toolChangeSummaries(name, argsText) {
+  const tool = String(name || '');
+  if (!FILE_MUTATING_TOOLS.has(tool)) return [];
+  const args = asToolArgs(argsText);
+  const path = toolPath(args);
+  if (path === '') return [];
+  if (tool === 'write') {
+    const content = typeof args.content === 'string' ? args.content : typeof args.text === 'string' ? args.text : '';
+    if (content === '') return [];
+    return [{ tool, path, kind: 'write', added: textLineCount(content), removed: 0 }];
+  }
+  if (tool === 'edit') {
+    const before = String(args.old_string ?? args.oldText ?? args.old_str ?? '');
+    const after = String(args.new_string ?? args.newText ?? args.new_str ?? '');
+    return [{ tool, path, kind: 'edit', added: textLineCount(after), removed: textLineCount(before) }];
+  }
+  if (tool === 'str_replace_editor') {
+    const command = String(args.command || '');
+    if (command === 'view') return [];
+    if (command === 'create') {
+      const content = String(args.file_text ?? args.content ?? '');
+      return content === '' ? [] : [{ tool, path, kind: 'write', added: textLineCount(content), removed: 0 }];
+    }
+    if (command === 'str_replace') {
+      const before = String(args.old_str ?? args.old_string ?? '');
+      const after = String(args.new_str ?? args.new_string ?? '');
+      return [{ tool, path, kind: 'edit', added: textLineCount(after), removed: textLineCount(before) }];
+    }
+    if (command === 'insert') {
+      const after = String(args.new_str ?? args.insert_text ?? args.text ?? '');
+      return after === '' ? [] : [{ tool, path, kind: 'insert', added: textLineCount(after), removed: 0 }];
+    }
+    return [];
+  }
+  const patch = String(args.patch ?? args.diff ?? args.input ?? '');
+  return parsePatchBlocks(patch).map(item => ({
+    tool,
+    path: item.path,
+    kind: item.kind === 'add' ? 'add' : item.kind === 'delete' ? 'delete' : 'patch',
+    added: item.added,
+    removed: item.removed,
+  }));
+}
+
+/** Merge one summary into a turn's change list, keeping the list bounded. */
+export function pushTurnChange(turn, change) {
+  if (!isRecord(turn) || !isRecord(change) || typeof change.path !== 'string' || change.path === '') return;
+  const list = Array.isArray(turn.changes) ? turn.changes : (turn.changes = []);
+  const existing = list.find(item => item.path === change.path && item.kind === change.kind);
+  if (existing !== undefined) {
+    existing.added = Math.max(0, Number(existing.added) || 0) + Math.max(0, Number(change.added) || 0);
+    existing.removed = Math.max(0, Number(existing.removed) || 0) + Math.max(0, Number(change.removed) || 0);
+    existing.ops = (Number(existing.ops) || 1) + 1;
+    return;
+  }
+  if (list.length >= MAX_ROUND_CHANGES) {
+    turn.changesDropped = (Number(turn.changesDropped) || 0) + 1;
+    return;
+  }
+  list.push({
+    path: change.path,
+    kind: change.kind,
+    tool: change.tool || '',
+    added: Math.max(0, Number(change.added) || 0),
+    removed: Math.max(0, Number(change.removed) || 0),
+    ops: 1,
+  });
+}
+
+/** Whole-round totals over a summary list. */
+export function summarizeChanges(list) {
+  const items = Array.isArray(list) ? list : [];
+  const paths = [];
+  let added = 0;
+  let removed = 0;
+  for (const item of items) {
+    if (!isRecord(item)) continue;
+    if (typeof item.path === 'string' && item.path !== '' && !paths.includes(item.path)) paths.push(item.path);
+    added += Math.max(0, Number(item.added) || 0);
+    removed += Math.max(0, Number(item.removed) || 0);
+  }
+  return { files: paths.length, paths: paths.slice(0, 6), added, removed };
+}
+
+
+/**
+ * A line diff of two texts. Common prefix and suffix are trimmed first, then an
+ * LCS table is built for the remaining window; very large pairs fall back to a
+ * whole-block replacement so a pathological edit can never stall the panel.
+ * The result is folded to the changed neighbourhoods, not the whole file.
+ */
+export function lineDiff(oldText, newText, options = {}) {
+  const before = String(oldText ?? '').replace(/\r\n/g, '\n');
+  const after = String(newText ?? '').replace(/\r\n/g, '\n');
+  if (before === after) return { lines: [], added: 0, removed: 0, truncated: false };
+  const a = before.split('\n');
+  const b = after.split('\n');
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) { endA -= 1; endB -= 1; }
+  const left = a.slice(start, endA);
+  const right = b.slice(start, endB);
+  const rows = [];
+  let added = 0;
+  let removed = 0;
+  if (left.length > 0 && right.length > 0 && left.length * right.length <= 40000) {
+    const height = left.length;
+    const width = right.length;
+    const table = new Uint16Array((height + 1) * (width + 1));
+    for (let i = height - 1; i >= 0; i -= 1) {
+      for (let j = width - 1; j >= 0; j -= 1) {
+        table[i * (width + 1) + j] = left[i] === right[j]
+          ? table[(i + 1) * (width + 1) + j + 1] + 1
+          : Math.max(table[(i + 1) * (width + 1) + j], table[i * (width + 1) + j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < height && j < width) {
+      if (left[i] === right[j]) {
+        rows.push({ type: ' ', text: left[i], oldLine: start + i + 1, newLine: start + j + 1 });
+        i += 1;
+        j += 1;
+      } else if (table[(i + 1) * (width + 1) + j] >= table[i * (width + 1) + j + 1]) {
+        rows.push({ type: '-', text: left[i], oldLine: start + i + 1 });
+        removed += 1;
+        i += 1;
+      } else {
+        rows.push({ type: '+', text: right[j], newLine: start + j + 1 });
+        added += 1;
+        j += 1;
+      }
+    }
+    while (i < height) { rows.push({ type: '-', text: left[i], oldLine: start + i + 1 }); removed += 1; i += 1; }
+    while (j < width) { rows.push({ type: '+', text: right[j], newLine: start + j + 1 }); added += 1; j += 1; }
+  } else {
+    for (let i = 0; i < left.length; i += 1) { rows.push({ type: '-', text: left[i], oldLine: start + i + 1 }); removed += 1; }
+    for (let j = 0; j < right.length; j += 1) { rows.push({ type: '+', text: right[j], newLine: start + j + 1 }); added += 1; }
+  }
+  const context = Number(options.context) >= 0 ? Number(options.context) : 2;
+  const maxLines = Number(options.maxLines) > 0 ? Number(options.maxLines) : MAX_DIFF_LINES;
+  const keep = new Uint8Array(rows.length);
+  for (let index = 0; index < rows.length; index += 1) {
+    if (rows[index].type === ' ') continue;
+    for (let around = Math.max(0, index - context); around <= Math.min(rows.length - 1, index + context); around += 1) keep[around] = 1;
+  }
+  const compact = [];
+  let gap = false;
+  let truncated = false;
+  for (let index = 0; index < rows.length; index += 1) {
+    if (keep[index] === 1) {
+      compact.push(rows[index]);
+      gap = false;
+    } else if (!gap) {
+      compact.push({ type: '…', text: '' });
+      gap = true;
+    }
+  }
+  if (compact.length > maxLines) {
+    compact.length = maxLines;
+    truncated = true;
+  }
+  return { lines: compact, added, removed, truncated };
+}
+
+/** Reconstruct exact file text from a complete read result. */
+export function readContentFromResult(resultText) {
+  const source = String(resultText || '');
+  const open = source.indexOf('<content>');
+  const close = source.lastIndexOf('</content>');
+  if (open === -1 || close === -1 || close <= open) return null;
+  const body = source.slice(open + '<content>'.length, close).replace(/^\n/, '').replace(/\n$/, '');
+  const lines = body.split('\n');
+  const footer = lines.length > 0 ? lines[lines.length - 1] : '';
+  const total = /^\(End of file - total (\d+) lines?\)$/.exec(footer.trim());
+  if (total === null) return null;
+  const totalLines = Number(total[1]);
+  const content = [];
+  for (let index = 0; index < lines.length - 1; index += 1) {
+    const line = lines[index];
+    if (line === '') continue;
+    const match = /^(\d+): ?([\s\S]*)$/.exec(line);
+    if (match === null) return null;
+    if (Number(match[1]) !== content.length + 1) return null;
+    if (match[2].endsWith('... (line truncated to ')) return null;
+    content.push(match[2]);
+  }
+  if (content.length !== totalLines) return null;
+  if (content.length > 5000) return null;
+  return content.join('\n') + '\n';
+}
+
+/** Apply one edit to a known file body, or return null when it no longer matches. */
+function applyKnownEdit(known, before, after, all) {
+  if (typeof known !== 'string' || before === '' || !known.includes(before)) return null;
+  if (all) return known.split(before).join(after);
+  return known.replace(before, after);
+}
+
+
+/**
+ * Build the full change log of one session from its raw records: per file, the
+ * text pair that changed, a display diff, and the inverse operation a revert
+ * would apply. Calls whose effect is unknowable (shells, scripts) are reported
+ * separately so a rollback can say what it cannot undo.
+ */
+export function collectRoundChanges(records, options = {}) {
+  const changes = [];
+  const unknown = [];
+  const known = new Map();
+  const calls = new Map();
+  let turn = Math.max(1, Math.floor(Number(options.turn) || 1));
+  let anchoredTurn = false;
+  let userTurns = 0;
+  let seq = 0;
+  const list = Array.isArray(records) ? records.slice() : [];
+  list.sort((left, right) => {
+    const eventOf = record => (isRecord(record) && isRecord(record.event) ? record.event : record);
+    const aEvent = eventOf(left);
+    const bEvent = eventOf(right);
+    return (Number(aEvent?.seq) || 0) - (Number(bEvent?.seq) || 0);
+  });
+  for (const record of list) {
+    const event = isRecord(record) && isRecord(record.event) ? record.event : record;
+    if (!isRecord(event) || typeof event.type !== 'string') continue;
+    seq = Number(event.seq) || seq + 1;
+    const data = isRecord(event.data) ? event.data : {};
+    if (event.type === 'turn/start') {
+      turn = Number(data.turn) || turn + 1;
+      anchoredTurn = true;
+      continue;
+    }
+    if (event.type === 'user/message' && data.source?.kind === 'user') {
+      userTurns += 1;
+      const explicit = Number(data.turn);
+      if (explicit > 0) { turn = explicit; anchoredTurn = true; }
+      else if (!anchoredTurn) turn = userTurns;
+      continue;
+    }
+    if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') {
+      const name = String(data.name || 'tool');
+      const callId = String(data.callId || data.subCallId || 'call-' + seq);
+      const args = asToolArgs(data.arguments ?? data.input ?? '');
+      const path = toolPath(args);
+      // A nested dispatch has no turn of its own; it belongs to the run_code
+      // call that fanned it out. Prefer explicit turn data when the host has it.
+      const parent = calls.get(String(data.parentCallId || data.rootCallId || ''));
+      const explicitTurn = Number(data.turn);
+      const callTurn = explicitTurn > 0 ? explicitTurn : parent !== undefined ? parent.turn : turn;
+      if (explicitTurn > 0) { turn = explicitTurn; anchoredTurn = true; }
+      calls.set(callId, { id: callId, name, args, path, turn: callTurn, seq, running: true });
+      if (SHELL_MUTATING_TOOLS.has(name)) unknown.push({ name, turn: callTurn, seq, path });
+      continue;
+    }
+    const isPtcResult = event.type === 'tool/ptc-dispatch';
+    if (event.type !== 'tool/result' && !isPtcResult) continue;
+    let callId = '';
+    let isError = false;
+    let content = '';
+    if (isPtcResult) {
+      callId = String(data.subCallId || data.callId || '');
+      isError = data.isError === true;
+      content = Array.isArray(data.content)
+        ? data.content.map(part => (isRecord(part) && typeof part.text === 'string' ? part.text : '')).join('')
+        : '';
+    } else {
+      const message = isRecord(data.message) ? data.message : {};
+      const source = isRecord(message.source) ? message.source : {};
+      callId = String(data.callId || message.toolCallId || source.callId || '');
+      isError = message.isError === true || data.error !== undefined;
+      content = Array.isArray(message.content)
+        ? message.content.map(part => (isRecord(part) && typeof part.text === 'string' ? part.text : '')).join('')
+        : '';
+    }
+    const call = calls.get(callId);
+    if (call === undefined) continue;
+    call.running = false;
+    if (isError) continue;
+    if ((call.name === 'read_file' || call.name === 'read') && call.path !== '') {
+      const text = readContentFromResult(content);
+      if (text !== null) known.set(call.path, text);
+      continue;
+    }
+    if (!FILE_MUTATING_TOOLS.has(call.name) || call.path === '') continue;
+    const before = known.get(call.path);
+    const details = [];
+    if (call.name === 'write') {
+      const contentText = String(call.args.content ?? call.args.text ?? '');
+      details.push({
+        path: call.path,
+        kind: 'write',
+        oldText: typeof before === 'string' ? before : null,
+        newText: contentText,
+      });
+      known.set(call.path, contentText);
+    } else if (call.name === 'edit' || call.name === 'str_replace_editor') {
+      const command = String(call.args.command || '');
+      if (command === 'view') continue;
+      if (command === 'create') {
+        const contentText = String(call.args.file_text ?? call.args.content ?? '');
+        details.push({ path: call.path, kind: 'write', oldText: typeof before === 'string' ? before : null, newText: contentText });
+        known.set(call.path, contentText);
+      } else {
+        let oldStr = String(call.args.old_string ?? call.args.old_str ?? '');
+        let newStr = String(call.args.new_string ?? call.args.new_str ?? '');
+        let all = call.args.replace_all === true;
+        if (call.args.command !== undefined) all = false;
+        if (command === 'insert') { oldStr = ''; newStr = String(call.args.new_str ?? call.args.insert_text ?? ''); }
+        details.push({ path: call.path, kind: 'edit', oldText: oldStr, newText: newStr, all });
+        if (oldStr !== '') {
+          const next = applyKnownEdit(before, oldStr, newStr, all);
+          if (next !== null) known.set(call.path, next);
+          else known.delete(call.path);
+        } else {
+          known.delete(call.path);
+        }
+      }
+    } else if (call.name === 'apply_patch') {
+      const patch = String(call.args.patch ?? call.args.diff ?? call.args.input ?? '');
+      for (const block of parsePatchBlocks(patch)) {
+        if (block.kind === 'update') {
+          for (const hunk of block.hunks) {
+            details.push({ path: block.path, kind: 'patch', oldText: hunk.oldText, newText: hunk.newText });
+          }
+        } else if (block.kind === 'add') {
+          const contentText = block.hunks.flatMap(hunk => hunk.lines.filter(line => line.prefix === '+').map(line => line.text)).join('\n');
+          details.push({ path: block.path, kind: 'add', oldText: null, newText: contentText });
+        } else {
+          details.push({ path: block.path, kind: 'delete', oldText: null, newText: null, reason: '会话日志没有保存被删除文件的内容' });
+        }
+        known.delete(block.path);
+      }
+    }
+    for (const detail of details) {
+      const oldCapped = capChangeText(detail.oldText === null || detail.oldText === undefined ? '' : detail.oldText);
+      const newCapped = capChangeText(detail.newText === null || detail.newText === undefined ? '' : detail.newText);
+      const usable = !oldCapped.truncated && !newCapped.truncated;
+      const diff = lineDiff(oldCapped.text, newCapped.text);
+      let invert = null;
+      let reason = detail.reason || '';
+      if (detail.kind === 'edit') {
+        if (detail.newText === '') reason = '这一处改动删除了原文，无法安全反解';
+        else if (!usable) reason = '改动文本过长，未保留完整内容';
+        else invert = { kind: 'replace', path: detail.path, find: newCapped.text, replace: oldCapped.text, all: detail.all === true };
+      } else if (detail.kind === 'write' || detail.kind === 'add') {
+        if (detail.oldText === null) reason = '这一轮之前没有读到过这个文件的完整内容，无法还原原文件';
+        else if (!usable) reason = '改动文本过长，未保留完整内容';
+        else invert = { kind: 'write', path: detail.path, content: oldCapped.text };
+      } else if (detail.kind === 'patch') {
+        if (!usable) reason = '补丁文本过长，未保留完整内容';
+        else if (detail.newText === '') reason = '补丁只删除了内容，无法安全反解';
+        else invert = { kind: 'replace', path: detail.path, find: newCapped.text, replace: oldCapped.text, all: false };
+      } else if (detail.kind === 'delete') {
+        reason = detail.reason || '会话日志没有保存被删除文件的内容';
+      }
+      changes.push({
+        callId: call.id,
+        tool: call.name,
+        turn,
+        seq,
+        path: detail.path,
+        kind: detail.kind,
+        oldText: oldCapped.text,
+        newText: newCapped.text,
+        truncated: oldCapped.truncated || newCapped.truncated,
+        diff,
+        added: diff.added,
+        removed: diff.removed,
+        invert,
+        invertible: invert !== null,
+        reason,
+      });
+    }
+  }
+  const open = [...calls.values()].filter(call => call.running);
+  for (const call of open) {
+    if (SHELL_MUTATING_TOOLS.has(call.name)) unknown.push({ name: call.name, turn: call.turn, seq: call.seq, path: call.path });
+  }
+  return { changes, unknown, calls: [...calls.values()] };
+}
+
+
+/** Copy turn views with their own changes attached, ready for the tree. */
+export function attachRoundChanges(turns, changeLog) {
+  const list = Array.isArray(turns) ? turns : [];
+  const changes = Array.isArray(changeLog) ? changeLog : [];
+  const byTurn = new Map();
+  for (const change of changes) {
+    const bucket = byTurn.get(change.turn);
+    if (bucket === undefined) byTurn.set(change.turn, [change]);
+    else bucket.push(change);
+  }
+  return list.map(turn => {
+    const owned = (byTurn.get(turn.index) || []).map(change => ({
+      callId: change.callId,
+      path: change.path,
+      kind: change.kind,
+      tool: change.tool,
+      turn: change.turn,
+      seq: change.seq,
+      added: change.added,
+      removed: change.removed,
+      diff: change.diff,
+      truncated: change.truncated,
+      invert: change.invert,
+      invertible: change.invertible,
+      reason: change.reason,
+    }));
+    const summary = summarizeChanges(owned);
+    const chain = Array.isArray(turn.chain) ? turn.chain.map(step => {
+      const match = (byTurn.get(turn.index) || []).find(change => change.callId === step.id);
+      return match === undefined ? step : { ...step, change: { path: match.path, added: match.added, removed: match.removed, kind: match.kind } };
+    }) : [];
+    return { ...turn, chain, changes: owned, diff: summary };
+  });
+}
+
+/**
+ * Fold the host's per-turn workspace summaries into the tree rows. Those
+ * summaries are the authoritative file list: they cover git snapshot deltas and
+ * shell edits the tool-argument parser can never see. Tool changes that already
+ * carry an inverse operation keep it; observed-only files stay visible but are
+ * marked as not automatically revertible.
+ */
+export function attachWorkspaceSummaries(turns, summaries) {
+  const list = Array.isArray(turns) ? turns : [];
+  const lookup = summaries instanceof Map ? summaries : null;
+  return list.map(turn => {
+    const summary = lookup !== null ? lookup.get(turn.index) : (summaries && summaries[turn.index]);
+    if (!isRecord(summary)) return turn;
+    const files = Array.isArray(summary.files) ? summary.files : [];
+    const previous = Array.isArray(turn.changes) ? turn.changes : [];
+    const known = new Map(previous.map(change => [change.path, change]));
+    const changes = files.slice(0, MAX_ROUND_CHANGES).map((file, index) => {
+      const match = known.get(file.path);
+      return {
+        callId: match ? match.callId : '',
+        path: file.path,
+        display: typeof file.display === 'string' ? file.display : '',
+        kind: match ? match.kind : 'observed',
+        tool: match ? match.tool : 'workspace',
+        added: Math.max(0, Number(file.added) || 0),
+        removed: Math.max(0, Number(file.deleted) || 0),
+        diff: match ? match.diff : null,
+        truncated: false,
+        // Keep the inverse the tool call recorded: the host summary says which
+        // files changed, not how to walk them back, so dropping this would make
+        // every summarised round look read-only to the rewind planner.
+        invert: match ? match.invert : null,
+        turn: match ? match.turn : turn.index,
+        seq: match ? match.seq : (Number(summary.seq) || 0),
+        invertible: match ? match.invertible === true : false,
+        reason: match ? (match.reason || '') : (file.oversized === true ? '文件过大，未保留行级比较' : file.binary === true ? '二进制文件，未保留行级比较' : '这一处改动来自命令或脚本，只能查看差异，不能自动反解'),
+        workspaceSeq: Number(summary.seq) || 0,
+        index,
+      };
+    });
+    // A tool invocation can rewrite a file the host summary does not list (a path
+    // outside the watched workspace, for example). Keep those recorded inverse
+    // operations instead of silently dropping the only way to undo them.
+    const listed = new Set(changes.map(change => change.path));
+    for (const change of previous) {
+      if (changes.length >= MAX_ROUND_CHANGES) break;
+      if (listed.has(change.path)) continue;
+      listed.add(change.path);
+      changes.push({ ...change, workspaceSeq: Number(summary.seq) || 0, index: changes.length });
+    }
+    const totalAdded = Math.max(0, Number(summary.added) || 0);
+    const totalRemoved = Math.max(0, Number(summary.deleted) || 0);
+    const totalFiles = Math.max(changes.length, Number(summary.total) || 0);
+    return {
+      ...turn,
+      changes,
+      diff: {
+        added: totalAdded,
+        removed: totalRemoved,
+        files: totalFiles,
+        paths: files.slice(0, 6).map(file => file.path),
+      },
+      workspace: {
+        seq: Number(summary.seq) || 0,
+        total: totalFiles,
+        added: totalAdded,
+        removed: totalRemoved,
+        cwd: typeof summary.cwd === 'string' ? summary.cwd : '',
+      },
+    };
+  });
+}
+
+/**
+ * What a revert to the end of one round would do: every invertible change made
+ * after that round, newest first, plus the files involved and the calls whose
+ * effect cannot be known. Ordered so applying the ops in sequence walks the
+ * working tree backwards.
+ */
+export function planRevert(turns, changeLog, cutIndex, options = {}) {
+  const rounds = Array.isArray(turns) ? turns : [];
+  const changes = Array.isArray(changeLog) ? changeLog : [];
+  const index = Number(cutIndex) || 0;
+  const target = rounds.find(turn => Number(turn.index) === index) || null;
+  const cutSeq = target !== null ? Number(target.lastSeq) || 0 : 0;
+  const later = changes.filter(change => Number(change.turn) > index || (Number(change.turn) === index && Number(change.seq) > cutSeq));
+  const files = new Map();
+  const ops = [];
+  const skipped = [];
+  const blocked = new Set();
+  for (let position = later.length - 1; position >= 0; position -= 1) {
+    const change = later[position];
+    const entry = files.get(change.path) || { path: change.path, added: 0, removed: 0, ops: 0, revertible: true, reason: '' };
+    entry.added += Math.max(0, Number(change.added) || 0);
+    entry.removed += Math.max(0, Number(change.removed) || 0);
+    entry.ops += 1;
+    files.set(change.path, entry);
+    if (change.invert !== null && change.invert !== undefined) {
+      if (ops.length < MAX_REVERT_OPS) ops.push(change.invert);
+      else {
+        entry.revertible = false;
+        // The inverse chain for this file is incomplete, so applying the part
+        // that fit under the cap would restore a wrong intermediate state.
+        blocked.add(change.path);
+        skipped.push({ path: change.path, reason: '超出回退操作上限', turn: change.turn });
+      }
+    } else {
+      entry.revertible = false;
+      entry.reason = change.reason || '无法反解';
+      // A file with any unknown edit cannot be restored to the exact state of
+      // the chosen round. Applying only its known inverses would leave a
+      // plausible-looking but wrong file, so the whole path is left untouched.
+      blocked.add(change.path);
+      skipped.push({ path: change.path, reason: change.reason || '无法反解', turn: change.turn });
+    }
+  }
+  const safeOps = ops.filter(op => !blocked.has(op.path));
+  for (const path of blocked) {
+    const entry = files.get(path);
+    if (entry !== undefined) entry.revertible = false;
+  }
+  const unknown = (Array.isArray(options.unknown) ? options.unknown : []).filter(call => Number(call.turn) > index || (Number(call.turn) === index && Number(call.seq) > cutSeq));
+  const warnings = [];
+  if (unknown.length > 0) {
+    const names = [...new Set(unknown.map(call => call.name))];
+    warnings.push('这一轮之后还有 ' + unknown.length + ' 次命令 / 脚本调用（' + names.join('、') + '），它们也可能改过文件，无法自动回退。');
+  }
+  if (ops.length >= MAX_REVERT_OPS) warnings.push('回退操作超过 ' + MAX_REVERT_OPS + ' 个，只保留了最近的这些。');
+  for (const item of files.values()) {
+    if (!item.revertible && item.reason === '') item.reason = '部分改动无法反解';
+  }
+  return {
+    cutIndex: index,
+    cutSeq,
+    target,
+    ops: safeOps,
+    files: [...files.values()],
+    skipped,
+    unknown,
+    warnings,
+    revertible: safeOps.length > 0,
+  };
+}
+
+/** Column count for a split grid, honouring the user's fixed choice. */
+export function splitColumns(count, preference = 0) {
+  const total = Math.max(1, Math.min(6, Math.floor(Number(count) || 1)));
+  const fixed = Number(preference);
+  if (fixed === 2 || fixed === 3) return fixed;
+  if (total <= 1) return 1;
+  if (total === 2) return 2;
+  if (total === 3) return 3;
+  if (total === 4) return 2;
+  return 3;
+}
+
+/** Move one item to a new index, keeping the rest in order. */
+export function moveInList(list, id, toIndex) {
+  const items = Array.isArray(list) ? list.slice() : [];
+  const from = items.indexOf(id);
+  if (from === -1) return items;
+  const target = Math.max(0, Math.min(items.length - 1, Math.floor(Number(toIndex) || 0)));
+  if (from === target) return items;
+  items.splice(from, 1);
+  items.splice(target, 0, id);
+  return items;
+}
+
+/** Short mark for a session tab: two CJK characters or two Latin initials. */
+export function sessionMark(title) {
+  const words = String(title || '会话').match(/[\p{L}\p{N}]+/gu) || ['会话'];
+  const latin = words.filter(word => /^[a-z][a-z0-9]*$/i.test(word));
+  if (latin.length > 1 && /^[a-z]/i.test(String(title || ''))) return latin.slice(0, 2).map(word => word[0]).join('').toUpperCase();
+  return Array.from(words.join('')).slice(0, 2).join('');
+}
+
+function clampDays(value, fallback) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return fallback;
+  return Math.max(1, Math.min(3650, Math.round(number)));
+}
+
+/** Normalize the auto-archive policy; a month is the default both ways. */
+export function normalizeArchivePolicy(value) {
+  const source = isRecord(value) ? value : {};
+  return {
+    enabled: source.enabled !== false,
+    archiveAfterDays: clampDays(source.archiveAfterDays, 30),
+    deleteAfterDays: clampDays(source.deleteAfterDays, 30),
+    protectPinned: source.protectPinned !== false,
+  };
+}
+
+/** Sessions the policy would archive right now. */
+export function archiveCandidates(entries, policy, now = Date.now(), options = {}) {
+  const rules = normalizeArchivePolicy(policy);
+  const protectedIds = new Set(Array.isArray(options.protected) ? options.protected : []);
+  const cutoff = Number(now) - rules.archiveAfterDays * 24 * 60 * 60 * 1000;
+  return (Array.isArray(entries) ? entries : []).filter(entry => {
+    if (!isRecord(entry) || typeof entry.id !== 'string' || entry.id === '') return false;
+    if (entry.archived === true || entry.running === true || entry.blank === true) return false;
+    if (protectedIds.has(entry.id)) return false;
+    if (rules.protectPinned && entry.pinned === true) return false;
+    const updatedAt = Number(entry.updatedAt) || 0;
+    return updatedAt > 0 && updatedAt < cutoff;
+  });
+}
+
+/** Archived sessions whose retention window has run out. */
+export function deleteCandidates(entries, archivedAt, policy, now = Date.now(), options = {}) {
+  const rules = normalizeArchivePolicy(policy);
+  const protectedIds = new Set(Array.isArray(options.protected) ? options.protected : []);
+  const cutoff = Number(now) - rules.deleteAfterDays * 24 * 60 * 60 * 1000;
+  const stamps = isRecord(archivedAt) ? archivedAt : {};
+  return (Array.isArray(entries) ? entries : []).filter(entry => {
+    if (!isRecord(entry) || typeof entry.id !== 'string' || entry.id === '') return false;
+    if (protectedIds.has(entry.id)) return false;
+    if (rules.protectPinned && entry.pinned === true) return false;
+    const stamp = Number(stamps[entry.id]) || 0;
+    return stamp > 0 && stamp < cutoff;
+  });
+}
+
+/** Days between two timestamps, rounded down, for the policy labels. */
+export function daysBetween(from, to = Date.now()) {
+  const start = Number(from) || 0;
+  if (start <= 0) return null;
+  return Math.max(0, Math.floor((Number(to) - start) / (24 * 60 * 60 * 1000)));
 }
 
 /** Safe JSON read from a Web Storage-like object. */

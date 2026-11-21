@@ -14,11 +14,18 @@ const STORAGE_KEYS = {
   prefs: 'dsh.sessionRadar.v1.prefs',
   activity: 'dsh.sessionRadar.v1.activity',
   branches: 'dsh.sessionRadar.v1.branches',
+  archive: 'dsh.sessionRadar.v1.archive',
+  split: 'dsh.sessionRadar.v1.split',
 };
 
 const CARD_TEXTURE_VALUES = new Set(['none', 'paper', 'dots', 'glass']);
-/** Where the tree's entry button lives: floating, beside the composer, both, or nowhere. */
-const TREE_ENTRY_VALUES = new Set(['float', 'composer', 'both', 'none']);
+/** Most panes one split may carry; six is the widest grid that still reads. */
+const SPLIT_MAX = 6;
+/** Tree reads kept warm at once; the sidebar follows the current branch. */
+const TREE_ROUNDS_MAX = 6;
+/** Change records kept per session read, and the text budget behind them. */
+const CHANGE_LOG_MAX = 3000;
+const CHANGE_LOG_BYTES = 2 * 1024 * 1024;
 const ACTIVITY_MODE_VALUES = new Set(['today', 'day', 'week', 'month', 'custom']);
 const ACTIVITY_GRAIN_VALUES = new Set(['hour', 'day', 'week', 'month']);
 const DAY_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
@@ -31,7 +38,6 @@ const TREE_TAB_ID = 'dsh-session-manager.tree';
 const ROUND_PAGE_SIZE = 400;
 
 const DEFAULT_PREFS = {
-  ...QUICK_NAV_DEFAULTS,
   showRail: true,
   includeSubagents: true,
   compact: false,
@@ -40,14 +46,19 @@ const DEFAULT_PREFS = {
   defaultRange: '7d',
   cardTint: 'sand',
   cardTexture: 'paper',
-  showQuickBar: true,
-  showSidebarPins: true,
-  sidebarPinsOpen: true,
-  quickBarPos: null,
   railPos: null,
-  treeEntry: 'float',
-  treeFabYield: true,
-  treeFabPos: null,
+  /** Top tab strip: shown once a session is pinned unless the user hides it. */
+  tabBar: true,
+  /** The right-hand session dock (fixed sessions, split and archive controls). */
+  dockOpen: false,
+  dockWidth: 352,
+  /** Split grid columns: 0 follows the pane count, 2 and 3 are fixed. */
+  splitColumns: 0,
+  /** Auto archive: an inactive month, then an archived month, both adjustable. */
+  autoArchive: true,
+  archiveAfterDays: 30,
+  archiveDeleteDays: 30,
+  protectPinned: true,
   activityRange: { mode: 'today', from: '', to: '', grain: 'day', timeMode: 'busy' },
   activityScope: { workspaces: [], sessions: [] },
 };
@@ -116,12 +127,72 @@ function loadPrefs() {
   const value = readStoredJson(globalThis.localStorage, STORAGE_KEYS.prefs, {});
   const prefs = { ...DEFAULT_PREFS, ...(isRecord(value) ? value : {}) };
   if (!CARD_TEXTURE_VALUES.has(prefs.cardTexture)) prefs.cardTexture = DEFAULT_PREFS.cardTexture;
-  if (!TREE_ENTRY_VALUES.has(prefs.treeEntry)) prefs.treeEntry = DEFAULT_PREFS.treeEntry;
-  for (const key of Object.keys(QUICK_NAV_DEFAULTS)) prefs[key] = normalizeQuickNavPref(key, prefs[key]);
   prefs.activityRange = normalizeActivityRange(prefs.activityRange);
   prefs.activityScope = normalizeActivityScope(prefs.activityScope);
   prefs.stallMinutes = normalizeStallMinutes(prefs.stallMinutes);
+  prefs.tabBar = prefs.tabBar !== false;
+  prefs.dockOpen = prefs.dockOpen === true;
+  prefs.dockWidth = Math.max(300, Math.min(520, Math.round(Number(prefs.dockWidth) || DEFAULT_PREFS.dockWidth)));
+  const columns = Number(prefs.splitColumns);
+  prefs.splitColumns = columns === 2 || columns === 3 ? columns : 0;
+  prefs.autoArchive = prefs.autoArchive !== false;
+  prefs.protectPinned = prefs.protectPinned !== false;
+  const archivePolicy = normalizeArchivePolicy({
+    enabled: prefs.autoArchive,
+    archiveAfterDays: prefs.archiveAfterDays,
+    deleteAfterDays: prefs.archiveDeleteDays,
+    protectPinned: prefs.protectPinned,
+  });
+  prefs.archiveAfterDays = archivePolicy.archiveAfterDays;
+  prefs.archiveDeleteDays = archivePolicy.deleteAfterDays;
   return prefs;
+}
+
+/** Pin order is the tab order; the set is only a fast membership test. */
+function loadPinOrder() {
+  const value = readStoredJson(globalThis.localStorage, STORAGE_KEYS.pins, []);
+  const seen = new Set();
+  const order = [];
+  for (const id of Array.isArray(value) ? value : []) {
+    if (typeof id !== 'string' || id === '' || seen.has(id)) continue;
+    seen.add(id);
+    order.push(id);
+  }
+  return order;
+}
+
+/** Local archive bookkeeping: when each session was archived, and who is protected. */
+function loadArchiveState() {
+  const value = readStoredJson(globalThis.localStorage, STORAGE_KEYS.archive, {});
+  const source = isRecord(value) ? value : {};
+  const archivedAt = {};
+  if (isRecord(source.archivedAt)) {
+    for (const [id, at] of Object.entries(source.archivedAt).slice(0, 5000)) {
+      if (typeof id !== 'string' || id === '') continue;
+      const time = Number(at);
+      if (Number.isFinite(time) && time > 0) archivedAt[id] = time;
+    }
+  }
+  const protectedIds = Array.isArray(source.protected)
+    ? [...new Set(source.protected.filter(id => typeof id === 'string' && id !== ''))].slice(0, 1000)
+    : [];
+  return { archivedAt, protected: protectedIds, lastRun: isRecord(source.lastRun) ? source.lastRun : null };
+}
+
+/** The split workspace survives a reload; ids that vanished are dropped at sync. */
+function loadSplitState() {
+  const value = readStoredJson(globalThis.localStorage, STORAGE_KEYS.split, {});
+  const source = isRecord(value) ? value : {};
+  const seen = new Set();
+  const ids = [];
+  for (const id of Array.isArray(source.ids) ? source.ids : []) {
+    if (typeof id !== 'string' || id === '' || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+    if (ids.length >= SPLIT_MAX) break;
+  }
+  const focusId = typeof source.focusId === 'string' && ids.includes(source.focusId) ? source.focusId : (ids[0] || '');
+  return { open: source.open === true && ids.length > 0, view: false, ids, focusId, solo: typeof source.solo === 'string' && ids.includes(source.solo) ? source.solo : '' };
 }
 
 function loadUnread() {
@@ -285,14 +356,24 @@ export class RadarController {
     this.watches = new Map();
     this.workspaceItems = [];
     this.workspaceArchived = new Set();
-    this.pins = loadSet(STORAGE_KEYS.pins);
+    this.pinOrder = loadPinOrder();
+    this.pins = new Set(this.pinOrder);
     this.workspacePins = loadSet(STORAGE_KEYS.workspacePins);
     this.unread = loadUnread();
     this.prefs = loadPrefs();
     this.activity = loadActivity();
     this.branches = loadBranches();
+    this.archiveState = loadArchiveState();
+    this.protected = new Set(this.archiveState.protected);
+    this.split = loadSplitState();
+    this.archiveRunning = false;
+    this.rollbackPlan = null;
     this.treeRounds = new Map();
     this.treeLoading = new Map();
+    // Host workspace summaries keyed session:seq; the tree reads them lazily.
+    this.workspaceSummaryCache = new Map();
+    this.workspaceDiffCache = new Map();
+    this.workspaceSummaryPending = new Map();
     this.treeBusy = false;
     this.treeNotice = null;
     this.activityLastPersist = 0;
@@ -323,6 +404,7 @@ export class RadarController {
       fork: { status: 'idle', sessionId: '', atSeq: 0, childId: '', error: '' },
       tree: { sessionId: '', waiting: [] },
       bulk: { status: 'idle', action: null, message: '', error: '', ids: [] },
+      rollback: { status: 'idle', sessionId: '', turnIndex: 0, revertFiles: false, childId: '', error: '', report: null, summary: null },
     };
     this.lastRunning = new Map();
     this.metaAt = new Map();
@@ -355,6 +437,10 @@ export class RadarController {
     this.snapshot = this.buildSnapshot();
     this.pollTimer = setInterval(() => this.poll(), 3000);
     this.pruneTimer = setInterval(() => this.pruneUnread(), 60 * 60 * 1000);
+    // Archive maintenance is local and cheap; a half-hour beat is plenty, and
+    // tickAutoArchive itself refuses to run twice inside the same half hour.
+    this.archiveTimer = setInterval(() => this.tickAutoArchive(), 30 * 60 * 1000);
+    this.archiveBootTimer = setTimeout(() => this.tickAutoArchive(), 25000);
     if (this.sessions.list.getSnapshot().phase === 'pending') {
       Promise.resolve(this.sessions.refresh()).catch(error => {
         this.error = '会话目录加载失败：' + (error instanceof Error ? error.message : String(error));
@@ -378,6 +464,8 @@ export class RadarController {
     this.lifetime.abort();
     clearInterval(this.pollTimer);
     clearInterval(this.pruneTimer);
+    clearInterval(this.archiveTimer);
+    clearTimeout(this.archiveBootTimer);
     clearTimeout(this.publishTimer);
     this.unsubscribeSessions?.();
     this.unsubscribeWorkspaces?.();
@@ -501,6 +589,10 @@ export class RadarController {
       }
       this.lastRunning.set(id, row.running === true);
     }
+    this.pinOrder = this.pinOrder.filter(id => nextRows.has(id) && !this.workspaceArchived.has(id));
+    this.pins = new Set(this.pinOrder);
+    this.ensureSplitSessions();
+    this.reconcileArchiveStamps();
     this.ensureRecentMetadata();
     this.pruneBranches();
     this.publishSoon();
@@ -524,7 +616,66 @@ export class RadarController {
   }
 
   persistPins() {
-    writeStoredJson(globalThis.localStorage, STORAGE_KEYS.pins, [...this.pins]);
+    writeStoredJson(globalThis.localStorage, STORAGE_KEYS.pins, this.pinOrder);
+  }
+
+  persistArchive() {
+    writeStoredJson(globalThis.localStorage, STORAGE_KEYS.archive, {
+      archivedAt: this.archiveState.archivedAt,
+      protected: [...this.protected],
+      lastRun: this.archiveState.lastRun,
+    });
+  }
+
+  persistSplit() {
+    writeStoredJson(globalThis.localStorage, STORAGE_KEYS.split, {
+      open: this.split.open,
+      ids: this.split.ids,
+      focusId: this.split.focusId,
+      solo: this.split.solo,
+    });
+  }
+
+  /** Stamp sessions archived elsewhere, and forget stamps for ones brought back. */
+  reconcileArchiveStamps() {
+    let changed = false;
+    const now = Date.now();
+    for (const id of this.workspaceArchived) {
+      if (this.archiveState.archivedAt[id] === undefined) {
+        this.archiveState.archivedAt[id] = now;
+        changed = true;
+      }
+    }
+    for (const id of Object.keys(this.archiveState.archivedAt)) {
+      if (!this.workspaceArchived.has(id) && this.rows.has(id)) {
+        delete this.archiveState.archivedAt[id];
+        changed = true;
+      }
+    }
+    if (changed) this.persistArchive();
+  }
+
+  /** Ensure a session a pane watches has its metadata and one page of rounds queued. */
+  prepareSession(id) {
+    const row = this.rows.get(id);
+    if (row === undefined) return;
+    this.ensureTelemetry(row);
+    if (row.running === true) this.ensureWatch(id);
+    else this.queueMeta(id);
+    if (!this.historyLoaded.has(id) && !this.historyLoading.has(id)) this.queueHistory(id);
+  }
+
+  /** Drop panes whose session disappeared and warm the ones that remain. */
+  ensureSplitSessions() {
+    const ids = this.split.ids.filter(id => this.rows.has(id) && !this.workspaceArchived.has(id));
+    if (ids.length !== this.split.ids.length) this.split.ids = ids;
+    if (!ids.includes(this.split.focusId)) this.split.focusId = ids[0] || '';
+    if (this.split.solo !== '' && !ids.includes(this.split.solo)) this.split.solo = '';
+    if (ids.length === 0) {
+      this.split.open = false;
+      this.split.view = false;
+    }
+    if (this.split.open) for (const id of ids) this.prepareSession(id);
   }
 
   persistWorkspacePins() {
@@ -863,30 +1014,51 @@ export class RadarController {
     this.publish();
   }
 
+  /** Pin or unpin a session; the pin order is the tab order. */
   togglePin(id) {
-    if (typeof id !== 'string' || id === '') return;
-    if (this.pins.has(id)) this.pins.delete(id);
-    else this.pins.add(id);
+    if (typeof id !== 'string' || id === '') return false;
+    const row = this.rows.get(id);
+    if (row === undefined || this.workspaceArchived.has(id)) return false;
+    if (this.pins.has(id)) {
+      this.pins.delete(id);
+      this.pinOrder = this.pinOrder.filter(item => item !== id);
+    } else {
+      this.pins.add(id);
+      if (!this.pinOrder.includes(id)) this.pinOrder.push(id);
+      this.queueMeta(id);
+    }
     this.persistPins();
-    if (this.pins.has(id)) this.queueMeta(id);
     this.publish();
+    return this.pins.has(id);
   }
 
+  pinSession(id, on = true) {
+    if (typeof id !== 'string' || id === '') return false;
+    if (on === this.pins.has(id)) return this.pins.has(id);
+    return this.togglePin(id);
+  }
+
+  /** Move a tab within the pin order, from a drag or a keyboard nudge. */
+  reorderPin(id, toIndex) {
+    if (!this.pins.has(id)) return false;
+    const next = moveInList(this.pinOrder, id, toIndex);
+    if (next.join('\u0000') === this.pinOrder.join('\u0000')) return false;
+    this.pinOrder = next;
+    this.persistPins();
+    this.publish();
+    return true;
+  }
+
+  /** Space bar cycles focus: panes while split, pinned sessions otherwise. */
   cyclePinned(direction) {
-    const snapshot = this.snapshot || this.getSnapshot();
-    const ordered = (Array.isArray(snapshot.entries) ? snapshot.entries : [])
-      .filter(entry => entry.pinned === true && entry.archived !== true)
-      .slice()
-      .sort((a, b) => {
-        const rank = { tool: 0, running: 0, approval: 1, question: 1, done: 2, migration: 2, idle: 3 };
-        return ((rank[a.status] ?? 9) - (rank[b.status] ?? 9)) || ((b.updatedAt || 0) - (a.updatedAt || 0));
-      });
+    if (this.split.view === true) return this.cyclePane(direction);
+    const ordered = this.pinOrder.filter(id => this.rows.has(id) && !this.workspaceArchived.has(id));
     if (ordered.length === 0) return false;
     const currentId = this.currentMainId();
-    const currentIndex = ordered.findIndex(entry => entry.id === currentId);
+    const currentIndex = ordered.indexOf(currentId);
     const step = Number(direction) < 0 ? -1 : 1;
     const nextIndex = currentIndex < 0 ? (step < 0 ? ordered.length - 1 : 0) : (currentIndex + step + ordered.length) % ordered.length;
-    const nextId = ordered[nextIndex].id;
+    const nextId = ordered[nextIndex];
     if (nextId === currentId) return false;
     this.openSession(nextId);
     return true;
@@ -897,6 +1069,171 @@ export class RadarController {
     if (!id) return false;
     this.togglePin(id);
     return true;
+  }
+
+  /* ---- split workspace -------------------------------------------------- */
+
+  splitIds() {
+    return this.split.ids.filter(id => this.rows.has(id) && !this.workspaceArchived.has(id));
+  }
+
+  openSplit(ids) {
+    const wanted = Array.isArray(ids)
+      ? [...new Set(ids.filter(id => typeof id === 'string' && this.rows.has(id) && !this.workspaceArchived.has(id)))]
+      : [];
+    let list = wanted;
+    if (list.length === 0) list = this.pinOrder.filter(id => this.rows.has(id) && !this.workspaceArchived.has(id)).slice(0, 3);
+    if (list.length === 0) {
+      const current = this.currentMainId();
+      if (current !== undefined) list = [current];
+    }
+    if (list.length === 0) return false;
+    this.split.ids = list.slice(0, SPLIT_MAX);
+    this.split.open = true;
+    this.split.solo = '';
+    const current = this.currentMainId();
+    this.split.focusId = current !== undefined && this.split.ids.includes(current) ? current : this.split.ids[0];
+    this.persistSplit();
+    for (const id of this.split.ids) this.prepareSession(id);
+    this.publish();
+    return true;
+  }
+
+  /** Leave the split board without dropping the panes it was showing. */
+  hideSplit() {
+    if (this.split.view !== true) return false;
+    this.split.view = false;
+    this.publish();
+    try { this.ctx.layout.selectPanel(null); } catch (error) { /* the host may not have a main slot */ }
+    return true;
+  }
+
+  /** Bring the split board into the center column, opening it if needed. */
+  showSplit(ids) {
+    if (this.split.open !== true && this.openSplit(ids) !== true) return false;
+    this.split.view = true;
+    this.persistSplit();
+    this.publish();
+    try {
+      this.ctx.layout.selectPanel('session-manager.split');
+    } catch (error) {
+      this.split.view = false;
+      this.error = error instanceof Error ? error.message : String(error);
+      this.publish();
+      return false;
+    }
+    return true;
+  }
+
+  closeSplit() {
+    const hadView = this.split.view === true;
+    if (!this.split.open && !hadView) return false;
+    this.split.open = false;
+    this.split.view = false;
+    this.split.solo = '';
+    this.persistSplit();
+    this.publish();
+    if (hadView) {
+      try { this.ctx.layout.selectPanel(null); } catch (error) { /* already back on the conversation */ }
+    }
+    return true;
+  }
+
+  toggleSplit() {
+    return this.split.view === true ? this.hideSplit() : this.showSplit();
+  }
+
+  /**
+   * The board is the only thing that knows whether it is on screen: the host can
+   * swap the center panel without going through showSplit/hideSplit, so the
+   * chrome would otherwise keep claiming a view nobody is looking at.
+   */
+  noteSplitView(visible) {
+    const next = visible === true && this.split.open === true && this.split.ids.length > 0;
+    if (this.split.view === next) return;
+    this.split.view = next;
+    this.publish();
+  }
+
+  addToSplit(id) {
+    if (typeof id !== 'string' || !this.rows.has(id) || this.workspaceArchived.has(id)) return false;
+    if (this.split.ids.includes(id)) {
+      this.focusPane(id);
+      return true;
+    }
+    if (this.split.ids.length >= SPLIT_MAX) return false;
+    this.split.ids.push(id);
+    this.split.open = true;
+    this.split.focusId = id;
+    this.split.solo = '';
+    this.persistSplit();
+    this.prepareSession(id);
+    this.publish();
+    return true;
+  }
+
+  removeFromSplit(id) {
+    const index = this.split.ids.indexOf(id);
+    if (index === -1) return false;
+    this.split.ids.splice(index, 1);
+    if (this.split.solo === id) this.split.solo = '';
+    if (this.split.focusId === id) this.split.focusId = this.split.ids[Math.min(index, this.split.ids.length - 1)] || '';
+    if (this.split.ids.length === 0) { this.split.open = false; this.split.view = false; }
+    this.persistSplit();
+    this.publish();
+    return true;
+  }
+
+  focusPane(id) {
+    if (!this.split.ids.includes(id)) return false;
+    this.split.open = true;
+    this.split.focusId = id;
+    if (this.split.solo !== '' && this.split.solo !== id) this.split.solo = '';
+    this.persistSplit();
+    this.prepareSession(id);
+    this.publish();
+    return true;
+  }
+
+  cyclePane(direction) {
+    const ids = this.split.ids;
+    if (ids.length === 0) return false;
+    const index = Math.max(0, ids.indexOf(this.split.focusId));
+    const step = Number(direction) < 0 ? -1 : 1;
+    return this.focusPane(ids[(index + step + ids.length) % ids.length]);
+  }
+
+  toggleSolo(id) {
+    if (!this.split.ids.includes(id)) return false;
+    this.split.solo = this.split.solo === id ? '' : id;
+    this.split.focusId = id;
+    this.split.open = true;
+    this.persistSplit();
+    this.publish();
+    return true;
+  }
+
+  setSplitColumns(value) {
+    const columns = Number(value);
+    this.prefs.splitColumns = columns === 2 || columns === 3 ? columns : 0;
+    this.persistPrefs();
+    this.publish();
+  }
+
+  setDockOpen(open) {
+    this.prefs.dockOpen = open === true;
+    this.persistPrefs();
+    this.publish();
+  }
+
+  toggleDock() {
+    this.setDockOpen(!this.prefs.dockOpen);
+  }
+
+  setDockWidth(width) {
+    this.prefs.dockWidth = Math.max(300, Math.min(520, Math.round(Number(width) || 352)));
+    this.persistPrefs();
+    this.publishSoon();
   }
 
   toggleWorkspacePin(id) {
@@ -950,15 +1287,26 @@ export class RadarController {
       this.publish();
       return false;
     }
-    this.ui.bulk = { status: 'busy', action: 'archive', message: '正在归档 ' + unique.length + ' 个会话…', error: '', ids: unique };
-    this.publishSoon();
+    const quiet = options.quiet === true;
+    if (!quiet) {
+      this.ui.bulk = { status: 'busy', action: 'archive', message: '正在归档 ' + unique.length + ' 个会话…', error: '', ids: unique };
+      this.publishSoon();
+    }
     let done = 0;
     const failures = [];
+    const archived = [];
     for (const id of unique) {
       try {
         await this.workspaces.archiveSession(id, { stopActivity: options.stopActivity === true });
         done += 1;
+        archived.push(id);
+        this.archiveState.archivedAt[id] = Date.now();
         this.pins.delete(id);
+        this.pinOrder = this.pinOrder.filter(item => item !== id);
+        this.split.ids = this.split.ids.filter(item => item !== id);
+        if (this.split.focusId === id) this.split.focusId = this.split.ids[0] || '';
+        if (this.split.solo === id) this.split.solo = '';
+        if (this.split.ids.length === 0) { this.split.open = false; this.split.view = false; }
         const telemetry = this.telemetry.get(id);
         if (telemetry) telemetry.unread = false;
         delete this.unread[id];
@@ -967,17 +1315,23 @@ export class RadarController {
         failures.push((error instanceof Error ? error.message : String(error)));
       }
     }
+    if (archived.length > 0) {
+      this.persistArchive();
+      this.persistSplit();
+    }
     this.persistPins();
     this.persistUnread();
     this.syncWorkspaces();
-    this.ui.bulk = {
-      status: failures.length === 0 ? 'done' : done > 0 ? 'partial' : 'error',
-      action: 'archive',
-      message: done > 0 ? '已归档 ' + done + ' 个会话' + (failures.length > 0 ? '，' + failures.length + ' 个失败' : '') : '',
-      error: failures.length > 0 ? failures[0] : '',
-      ids: unique,
-    };
-    this.publish();
+    if (!quiet) {
+      this.ui.bulk = {
+        status: failures.length === 0 ? 'done' : done > 0 ? 'partial' : 'error',
+        action: 'archive',
+        message: done > 0 ? '已归档 ' + done + ' 个会话' + (failures.length > 0 ? '，' + failures.length + ' 个失败' : '') : '',
+        error: failures.length > 0 ? failures[0] : '',
+        ids: unique,
+      };
+      this.publish();
+    }
     Promise.resolve(this.sessions.refresh?.()).catch(() => {});
     return failures.length === 0;
   }
@@ -998,10 +1352,12 @@ export class RadarController {
       try {
         await this.workspaces.unarchiveSession(id);
         done += 1;
+        delete this.archiveState.archivedAt[id];
       } catch (error) {
         failures.push((error instanceof Error ? error.message : String(error)));
       }
     }
+    this.persistArchive();
     this.syncWorkspaces();
     this.ui.bulk = {
       status: failures.length === 0 ? 'done' : done > 0 ? 'partial' : 'error',
@@ -1013,6 +1369,268 @@ export class RadarController {
     this.publish();
     Promise.resolve(this.sessions.refresh?.()).catch(() => {});
     return failures.length === 0;
+  }
+
+  /* ---- auto archive ------------------------------------------------------ */
+
+  archivePolicy() {
+    return normalizeArchivePolicy({
+      enabled: this.prefs.autoArchive,
+      archiveAfterDays: this.prefs.archiveAfterDays,
+      deleteAfterDays: this.prefs.archiveDeleteDays,
+      protectPinned: this.prefs.protectPinned,
+    });
+  }
+
+  isProtected(id) {
+    return this.protected.has(id);
+  }
+
+  /** Protected sessions are skipped by auto archive and by the purge. */
+  toggleProtected(id) {
+    if (typeof id !== 'string' || id === '') return false;
+    if (this.protected.has(id)) this.protected.delete(id);
+    else this.protected.add(id);
+    this.persistArchive();
+    this.publish();
+    return this.protected.has(id);
+  }
+
+  setArchivePolicy(patch) {
+    const next = normalizeArchivePolicy({ ...this.archivePolicy(), ...(isRecord(patch) ? patch : {}) });
+    this.prefs.autoArchive = next.enabled;
+    this.prefs.archiveAfterDays = next.archiveAfterDays;
+    this.prefs.archiveDeleteDays = next.deleteAfterDays;
+    this.prefs.protectPinned = next.protectPinned;
+    this.persistPrefs();
+    this.publish();
+  }
+
+  /** What the current policy would archive and purge, without doing it. */
+  archivePreview(now = Date.now()) {
+    const policy = this.archivePolicy();
+    const entries = Array.isArray(this.snapshot?.entries) ? this.snapshot.entries : [];
+    const archived = Array.isArray(this.snapshot?.archivedEntries) ? this.snapshot.archivedEntries : [];
+    const protectedIds = [...this.protected];
+    return {
+      policy,
+      archive: archiveCandidates(entries, policy, now, { protected: protectedIds }),
+      delete: deleteCandidates(archived, this.archiveState.archivedAt, policy, now, { protected: protectedIds }),
+      archivedTotal: archived.length,
+      now,
+    };
+  }
+
+  /** Archive the sessions whose inactivity window elapsed, then purge old archives. */
+  async runAutoArchive(options = {}) {
+    if (this.archiveRunning) return null;
+    if (options.force !== true && this.prefs.autoArchive !== true) return null;
+    const preview = this.archivePreview();
+    const limit = Math.max(1, Math.min(100, Number(options.limit) || 40));
+    const archiveIds = preview.archive.map(entry => entry.id).slice(0, limit);
+    const deleteIds = preview.delete.map(entry => entry.id).slice(0, limit);
+    const reason = typeof options.reason === 'string' && options.reason !== '' ? options.reason : 'timer';
+    if (archiveIds.length === 0 && deleteIds.length === 0) {
+      this.archiveState.lastRun = { at: Date.now(), archived: 0, deleted: 0, reason };
+      this.persistArchive();
+      if (options.force === true) this.publish();
+      return { archived: 0, deleted: 0 };
+    }
+    this.archiveRunning = true;
+    this.publish();
+    let failure = '';
+    try {
+      if (archiveIds.length > 0) await this.archiveSessions(archiveIds, { quiet: true });
+      if (deleteIds.length > 0) await this.deleteArchivedSessions(deleteIds, { quiet: true });
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
+      this.error = '自动归档失败：' + failure;
+    } finally {
+      this.archiveRunning = false;
+      const archived = archiveIds.filter(id => this.workspaceArchived.has(id)).length;
+      const deleted = deleteIds.filter(id => !this.workspaceArchived.has(id)).length;
+      this.archiveState.lastRun = { at: Date.now(), archived, deleted, reason, error: failure };
+      this.persistArchive();
+      this.publish();
+    }
+    return { archived: archiveIds.length, deleted: deleteIds.length, error: failure };
+  }
+
+  /** A quiet beat: only while visible, at most once per 30 minutes. */
+  tickAutoArchive() {
+    if (this.disposed || this.prefs.autoArchive !== true) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const last = Number(this.archiveState.lastRun?.at) || 0;
+    if (last > 0 && Date.now() - last < 30 * 60 * 1000) return;
+    void this.runAutoArchive({ reason: 'timer' });
+  }
+
+  /* ---- rewind to a round -------------------------------------------------- */
+
+  /** A compact copy of a revert plan that is safe to hand to the dialog. */
+  rollbackSummary(plan) {
+    return {
+      cutIndex: plan.cutIndex,
+      cutSeq: plan.cutSeq,
+      opCount: plan.ops.length,
+      revertible: plan.revertible,
+      files: plan.files.slice(0, 60),
+      skipped: plan.skipped.slice(0, 20),
+      warnings: plan.warnings,
+      observed: Array.isArray(plan.observed) ? plan.observed.slice(0, 20) : [],
+      unknown: plan.unknown.length,
+    };
+  }
+
+  /**
+   * Build the plan first and show it: what would be cut, which files would be
+   * written back, and which calls are too opaque to undo. Nothing is forked or
+   * written until the dialog is confirmed.
+   */
+  async previewRollback(sessionId, turnIndex) {
+    if (typeof sessionId !== 'string' || sessionId === '' || this.ui.rollback.status === 'running') return null;
+    const index = Math.max(1, Math.floor(Number(turnIndex) || 0));
+    // Re-read the complete log before planning: the tree's cached view may only
+    // carry a tail refresh, and an inverse edit needs the full text baseline of
+    // every file touched after the chosen round.
+    let view = null;
+    try { view = await this.readRounds(sessionId); } catch { view = this.treeRounds.get(sessionId) || null; }
+    if (view !== null && view.status === 'ready') {
+      // The plan needs the host's file list to name what cannot be undone.
+      try { await this.hydrateWorkspaceChanges(sessionId, view); } catch { /* fall back to tool changes */ }
+    }
+    if (view === null || view.status !== 'ready') {
+      this.ui.rollback = { status: 'error', sessionId, turnIndex: index, revertFiles: false, childId: '', error: '还没有读到这一轮的记录，等会话树展开后再试。', report: null, summary: null };
+      this.publish();
+      return null;
+    }
+    const plan = planRevert(view.turns, view.changes || [], index, { unknown: view.unknown || [] });
+    if (view.changeTruncated === true || view.truncated === true) plan.warnings.push('改动记录超过缓存上限，较早的文件内容没有全部保留；这次回退可能漏掉更早的改动。');
+    this.annotateObservedPlan(view, plan, index);
+    if (plan.target === null || plan.cutSeq <= 0) {
+      this.ui.rollback = { status: 'error', sessionId, turnIndex: index, revertFiles: false, childId: '', error: '这一轮还没有可用的日志位置，等它结束后再回退。', report: null, summary: null };
+      this.publish();
+      return null;
+    }
+    this.rollbackPlan = plan;
+    const summary = this.rollbackSummary(plan);
+    this.ui.rollback = {
+      status: 'confirm', sessionId, turnIndex: index, revertFiles: false,
+      childId: '', error: '', report: null, summary,
+    };
+    this.publish();
+    return summary;
+  }
+
+  async rollbackToRound(sessionId, turnIndex, options = {}) {
+    if (typeof sessionId !== 'string' || sessionId === '' || this.ui.rollback.status === 'running') return null;
+    const index = Math.max(1, Math.floor(Number(turnIndex) || 0));
+    let view = null;
+    try { view = await this.readRounds(sessionId); } catch { view = this.treeRounds.get(sessionId) || null; }
+    if (view !== null && view.status === 'ready') {
+      // The plan needs the host's file list to name what cannot be undone.
+      try { await this.hydrateWorkspaceChanges(sessionId, view); } catch { /* fall back to tool changes */ }
+    }
+    if (view === null || view.status !== 'ready') {
+      this.ui.rollback = { status: 'error', sessionId, turnIndex: index, revertFiles: false, childId: '', error: '还没有读到这一轮的记录，等会话树展开后再试。', report: null, summary: null };
+      this.publish();
+      return null;
+    }
+    const plan = planRevert(view.turns, view.changes || [], index, { unknown: view.unknown || [] });
+    if (view.changeTruncated === true || view.truncated === true) plan.warnings.push('改动记录超过缓存上限，较早的文件内容没有全部保留；这次回退可能漏掉更早的改动。');
+    this.annotateObservedPlan(view, plan, index);
+    if (plan.target === null || plan.cutSeq <= 0) {
+      this.ui.rollback = { status: 'error', sessionId, turnIndex: index, revertFiles: false, childId: '', error: '这一轮还没有可用的日志位置。', report: null, summary: null };
+      this.publish();
+      return null;
+    }
+    const revertFiles = options.revertFiles === true;
+    this.rollbackPlan = plan;
+    this.ui.rollback = {
+      status: 'running', sessionId, turnIndex: index, revertFiles, childId: '', error: '',
+      report: null, summary: this.rollbackSummary(plan),
+    };
+    this.publish();
+    try {
+      const childId = await this.sessions.fork({ sessionId, atSeq: plan.cutSeq, increaseTitle: true });
+      if (typeof childId !== 'string' || childId === '') throw new Error('宿主没有返回分叉会话');
+      this.noteBranch(childId, sessionId, plan.cutSeq, index);
+      let report = null;
+      if (revertFiles) {
+        if (plan.ops.length === 0) report = { ok: true, results: [], note: '这一轮之后没有可以自动回退的文件改动。', backupDir: '' };
+        else report = await this.requestRevert({ sessionId, ops: plan.ops });
+      }
+      const failed = report !== null && report.ok !== true;
+      this.ui.rollback = {
+        status: failed ? 'error' : 'done', sessionId, turnIndex: index, revertFiles, childId,
+        error: failed ? (report.error || '文件回退失败') : '', report, summary: this.rollbackSummary(plan),
+      };
+      this.publish();
+      Promise.resolve(this.sessions.refresh?.()).catch(() => {});
+      this.openSession(childId);
+      return { childId, report };
+    } catch (error) {
+      this.ui.rollback = {
+        status: 'error', sessionId, turnIndex: index, revertFiles, childId: '', error: error instanceof Error ? error.message : String(error),
+        report: null, summary: this.rollbackSummary(plan),
+      };
+      this.publish();
+      return null;
+    }
+  }
+
+  /**
+   * The host's workspace summaries see files changed by shells and scripts the
+   * inverse planner cannot rewrite. Name them in the confirmation so "同时回退
+   * 文件" is never mistaken for a complete restore.
+   */
+  annotateObservedPlan(view, plan, index) {
+    const planned = new Set((Array.isArray(plan.files) ? plan.files : []).map(file => file.path));
+    const observed = [];
+    for (const turn of Array.isArray(view.turns) ? view.turns : []) {
+      if (Number(turn.index) <= index) continue;
+      for (const change of Array.isArray(turn.changes) ? turn.changes : []) {
+        if (change.kind !== 'observed' || planned.has(change.path)) continue;
+        if (!observed.some(item => item.path === change.path)) observed.push({ path: change.path, turn: turn.index });
+      }
+    }
+    plan.observed = observed;
+    if (observed.length > 0) {
+      plan.warnings.push('另有 ' + observed.length + ' 个文件由命令或脚本改动，能显示差异但不能自动反解；需要你手动处理。');
+    }
+  }
+
+  clearRollback() {
+    this.rollbackPlan = null;
+    this.ui.rollback = { status: 'idle', sessionId: '', turnIndex: 0, revertFiles: false, childId: '', error: '', report: null, summary: null };
+    this.publish();
+  }
+
+  /** Ask the host half to apply the inverse edits, newest first. */
+  async requestRevert({ sessionId, ops }) {
+    if (typeof globalThis.fetch !== 'function') throw new Error('当前环境没有可用的网络接口');
+    const row = this.rows.get(sessionId);
+    const response = await globalThis.fetch('/api/session-manager.revert', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId,
+        cwd: typeof row?.cwd === 'string' ? row.cwd : '',
+        ops: Array.isArray(ops) ? ops : [],
+      }),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload && typeof payload.error === 'string' ? payload.error : '文件回退失败（HTTP ' + response.status + '）');
+    const results = Array.isArray(payload.results) ? payload.results : [];
+    const failed = results.find(item => item && item.ok === false) || null;
+    return {
+      ok: payload.ok !== false && failed === null,
+      results,
+      backupDir: typeof payload.backupDir === 'string' ? payload.backupDir : '',
+      note: typeof payload.note === 'string' ? payload.note : '',
+      error: failed !== null && typeof failed.reason === 'string' ? failed.reason : '',
+    };
   }
 
   persistActivity() {
@@ -1275,7 +1893,7 @@ export class RadarController {
     }
   }
 
-  async deleteArchivedSessions(ids) {
+  async deleteArchivedSessions(ids, options = {}) {
     const unique = [...new Set((Array.isArray(ids) ? ids : []).filter(id => typeof id === 'string' && id !== ''))];
     if (unique.length === 0) return false;
     const archived = new Set(this.workspaceArchived);
@@ -1290,41 +1908,58 @@ export class RadarController {
       this.publish();
       return false;
     }
-    this.ui.bulk = { status: 'busy', action: 'delete', message: '正在永久删除 ' + targets.length + ' 个归档会话…', error: '', ids: targets };
-    this.publishSoon();
+    const quiet = options.quiet === true;
+    if (!quiet) {
+      this.ui.bulk = { status: 'busy', action: 'delete', message: '正在永久删除 ' + targets.length + ' 个归档会话…', error: '', ids: targets };
+      this.publishSoon();
+    }
     try {
       const { deleted, failed } = await this.requestDelete(targets);
       for (const id of deleted) {
         this.workspaceArchived.delete(id);
         this.pins.delete(id);
+        this.pinOrder = this.pinOrder.filter(item => item !== id);
+        this.split.ids = this.split.ids.filter(item => item !== id);
+        if (this.split.focusId === id) this.split.focusId = this.split.ids[0] || '';
+        if (this.split.solo === id) this.split.solo = '';
+        if (this.split.ids.length === 0) { this.split.open = false; this.split.view = false; }
+        delete this.archiveState.archivedAt[id];
+        this.protected.delete(id);
         delete this.unread[id];
         this.stopWatch(id);
         this.telemetry.delete(id);
         this.metaAt.delete(id);
         this.metaInFlight.delete(id);
+        this.treeRounds.delete(id);
         if (this.ui.selectedId === id) this.ui.selectedId = null;
       }
       this.persistPins();
+      this.persistSplit();
+      this.persistArchive();
       this.persistUnread();
       this.removeActivityFor(deleted);
       this.syncWorkspaces();
       await Promise.resolve(this.sessions.refresh?.()).catch(() => {});
       const failureText = failed.length > 0 ? failed.map(item => item && item.error ? item.error : '未知错误').slice(0, 2).join('；') : '';
-      this.ui.bulk = {
-        status: failed.length === 0 ? 'done' : deleted.length > 0 ? 'partial' : 'error',
-        action: 'delete',
-        message: deleted.length > 0 ? '已永久删除 ' + deleted.length + ' 个归档会话' + (failed.length > 0 ? '，' + failed.length + ' 个失败' : '') : '',
-        error: failureText,
-        ids: deleted,
-      };
-      this.publish();
+      if (!quiet) {
+        this.ui.bulk = {
+          status: failed.length === 0 ? 'done' : deleted.length > 0 ? 'partial' : 'error',
+          action: 'delete',
+          message: deleted.length > 0 ? '已永久删除 ' + deleted.length + ' 个归档会话' + (failed.length > 0 ? '，' + failed.length + ' 个失败' : '') : '',
+          error: failureText,
+          ids: deleted,
+        };
+        this.publish();
+      }
       return failed.length === 0 && deleted.length === targets.length;
     } catch (error) {
-      this.ui.bulk = {
-        status: 'error', action: 'delete', message: '', ids: targets,
-        error: error instanceof Error ? error.message : String(error),
-      };
-      this.publish();
+      if (!quiet) {
+        this.ui.bulk = {
+          status: 'error', action: 'delete', message: '', ids: targets,
+          error: error instanceof Error ? error.message : String(error),
+        };
+        this.publish();
+      }
       return false;
     }
   }
@@ -1343,17 +1978,26 @@ export class RadarController {
     if (!Object.hasOwn(DEFAULT_PREFS, key)) return;
     if (key === 'defaultRange' && !['today', '7d', '30d', 'all'].includes(String(value))) return;
     if (key === 'cardTexture' && !CARD_TEXTURE_VALUES.has(String(value))) return;
-    if (key === 'treeEntry' && !TREE_ENTRY_VALUES.has(String(value))) return;
-    if (Object.hasOwn(QUICK_NAV_DEFAULTS, key)) value = normalizeQuickNavPref(key, value);
     if (key === 'stallMinutes') value = normalizeStallMinutes(value);
     if (key === 'activityRange') value = normalizeActivityRange(value);
     if (key === 'activityScope') value = normalizeActivityScope(value);
-    if (key === 'quickBarPos' || key === 'railPos' || key === 'treeFabPos' || key === 'quickNavIconPos') {
+    if (key === 'railPos') {
       const pos = isRecord(value) ? value : null;
       value = pos && Number.isFinite(Number(pos.x)) && Number.isFinite(Number(pos.y))
         ? { x: Math.round(Number(pos.x)), y: Math.round(Number(pos.y)) }
         : null;
     }
+    if (key === 'archiveAfterDays') {
+      value = normalizeArchivePolicy({ archiveAfterDays: value, enabled: true, protectPinned: true }).archiveAfterDays;
+    }
+    if (key === 'archiveDeleteDays') {
+      // The preference is named archiveDeleteDays; the policy key is
+      // deleteAfterDays. Mapping them explicitly keeps the retention input honest.
+      value = normalizeArchivePolicy({ deleteAfterDays: value, enabled: true, protectPinned: true }).deleteAfterDays;
+    }
+    if (key === 'dockWidth') value = Math.max(300, Math.min(520, Math.round(Number(value) || 352)));
+    if (key === 'splitColumns') value = [0, 2, 3].includes(Number(value)) ? Number(value) : 0;
+    if (key === 'tabBar' || key === 'dockOpen' || key === 'autoArchive' || key === 'protectPinned') value = value === true;
     this.prefs = { ...this.prefs, [key]: value };
     if (key === 'defaultRange') {
       const range = String(value);
@@ -1385,6 +2029,8 @@ export class RadarController {
   openSession(id) {
     this.markRead(id);
     this.ui.open = false;
+    this.split.view = false;
+    if (this.split.open && this.split.ids.includes(id)) this.split.focusId = id;
     this.publish();
     try {
       this.ctx.uiWorkspace.openSession(id);
@@ -1402,6 +2048,7 @@ export class RadarController {
 
   openOverview() {
     this.ui.open = false;
+    this.split.view = false;
     this.publish();
     try { this.ctx.layout.selectPanel('session-manager'); } catch (error) {
       this.error = error instanceof Error ? error.message : String(error);
@@ -1553,11 +2200,15 @@ export class RadarController {
    * new session's tab layout is adopted once it is on screen, so the open is
    * retried briefly instead of racing that adoption.
    */
-  openTreeIn(sessionId) {
+  openTreeIn(sessionId, options = {}) {
     const target = typeof sessionId === 'string' ? sessionId : '';
     if (target === '') return false;
     const sidebar = this.treeSidebar();
-    this.openSession(target);
+    // From a split pane the tree opens beside the board; switching the main
+    // column to the conversation there would collapse the very panes the user
+    // is monitoring, so only a plain entry may navigate.
+    if (options.keepView === true) this.markRead(target);
+    else this.openSession(target);
     if (sidebar === undefined) return false;
     let tries = 0;
     const attempt = () => {
@@ -1717,16 +2368,177 @@ export class RadarController {
     const telemetry = createTelemetry(row);
     telemetry.fullHistory = true;
     reduceEvents(telemetry, records);
+    const collected = collectRoundChanges(records);
+    const trimmed = this.trimChangeLog(collected.changes);
     const view = {
       status: 'ready',
-      turns: buildTurnViews(telemetry, Date.now()),
+      turns: attachRoundChanges(buildTurnViews(telemetry, Date.now()), trimmed.changes),
+      changes: trimmed.changes,
+      unknown: collected.unknown,
+      changeTruncated: trimmed.truncated,
       error: '',
       telemetry,
       at: Date.now(),
       truncated: false,
     };
     this.treeRounds.set(id, view);
+    this.trimTreeRounds([id, this.ui.tree.sessionId]);
+    // The host's workspace summary is the authoritative diff: it sees shell
+    // edits and repository state the tool-call parser cannot. Fetch it after
+    // the tree is usable so a slow repository never blocks the panel.
+    this.hydrateWorkspaceChanges(id, view).catch(() => {});
     return view;
+  }
+
+  /**
+   * Ask the host for the real per-turn change summaries. The route belongs to
+   * the deliverables plugin and may be absent in a trimmed build, in which case
+   * the tool-argument diffs already attached to the rows stay in place.
+   */
+  async hydrateWorkspaceChanges(id, view) {
+    if (this.disposed || view === null || view === undefined || !Array.isArray(view.turns)) return;
+    const misses = new Set(Array.isArray(view.workspaceMiss) ? view.workspaceMiss : []);
+    const candidates = view.turns
+      .filter(turn => Number(turn.workspaceSeq) > 0 && turn.workspace === undefined && !misses.has(turn.index))
+      .slice(-48);
+    if (candidates.length === 0) return;
+    const summaries = new Map();
+    const failed = [];
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < candidates.length && !this.disposed) {
+        const turn = candidates[cursor];
+        cursor += 1;
+        const summary = await this.fetchWorkspaceSummary(id, turn.workspaceSeq);
+        if (summary === null) failed.push(turn.index);
+        else summaries.set(turn.index, summary);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, worker));
+    if (this.disposed || summaries.size === 0) {
+      if (failed.length > 0) view.workspaceMiss = [...new Set([...misses, ...failed])];
+      return;
+    }
+    const current = this.treeRounds.get(id);
+    if (current !== view) return;
+    view.turns = attachWorkspaceSummaries(view.turns, summaries);
+    view.workspaceMiss = [...new Set([...misses, ...failed])];
+    view.workspaceAt = Date.now();
+    this.publishSoon();
+  }
+
+  /**
+   * One changed file's line comparison, fetched only when a file row unfolds.
+   * The host keeps the snapshots; this client keeps the last few results.
+   */
+  async readWorkspaceDiff(id, seq, index) {
+    if (typeof fetch !== 'function' || typeof document === 'undefined') return null;
+    const key = id + ':' + String(seq) + ':' + String(index);
+    if (this.workspaceDiffCache.has(key)) return this.workspaceDiffCache.get(key);
+    try {
+      const url = new URL('api/changes.diff', document.baseURI);
+      url.searchParams.set('sessionId', id);
+      url.searchParams.set('seq', String(seq));
+      url.searchParams.set('index', String(index));
+      const response = await fetch(url, {
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+        signal: this.lifetime.signal,
+      });
+      if (!response.ok) return null;
+      const body = await response.json();
+      if (body === null || typeof body !== 'object') return null;
+      this.workspaceDiffCache.set(key, body);
+      if (this.workspaceDiffCache.size > 120) {
+        const first = this.workspaceDiffCache.keys().next();
+        if (!first.done) this.workspaceDiffCache.delete(first.value);
+      }
+      return body;
+    } catch {
+      return null;
+    }
+  }
+
+  /** One summary fetch with a small LRU so reopening the tree stays instant. */
+  async fetchWorkspaceSummary(id, seq) {
+    if (typeof fetch !== 'function' || typeof document === 'undefined') return null;
+    const key = id + ':' + String(seq);
+    if (this.workspaceSummaryCache.has(key)) return this.workspaceSummaryCache.get(key);
+    const pending = this.workspaceSummaryPending.get(key);
+    if (pending !== undefined) return pending;
+    const job = this.loadWorkspaceSummary(id, seq, key);
+    this.workspaceSummaryPending.set(key, job);
+    try { return await job; } finally { this.workspaceSummaryPending.delete(key); }
+  }
+
+  async loadWorkspaceSummary(id, seq, key) {
+    try {
+      const url = new URL('api/changes.summary', document.baseURI);
+      url.searchParams.set('sessionId', id);
+      url.searchParams.set('seq', String(seq));
+      const response = await fetch(url, {
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+        signal: this.lifetime.signal,
+      });
+      if (!response.ok) {
+        this.workspaceSummaryCache.set(key, null);
+        return null;
+      }
+      const body = await response.json();
+      if (body === null || typeof body !== 'object' || !Array.isArray(body.files)) return null;
+      const summary = { ...body, seq: Number(seq) };
+      this.workspaceSummaryCache.set(key, summary);
+      if (this.workspaceSummaryCache.size > 160) {
+        const first = this.workspaceSummaryCache.keys().next();
+        if (!first.done) this.workspaceSummaryCache.delete(first.value);
+      }
+      return summary;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Keep the full change texts of a few sessions at most; rounds themselves stay. */
+  trimChangeLog(changes) {
+    const list = Array.isArray(changes) ? changes : [];
+    let total = 0;
+    const kept = [];
+    let truncated = false;
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      const change = list[index];
+      const size = (typeof change.oldText === 'string' ? change.oldText.length : 0)
+        + (typeof change.newText === 'string' ? change.newText.length : 0);
+      if (kept.length >= CHANGE_LOG_MAX || total + size > CHANGE_LOG_BYTES) { truncated = true; break; }
+      kept.push(change);
+      total += size;
+    }
+    kept.reverse();
+    return { changes: kept, truncated };
+  }
+
+  mergeChangeLog(existing, incoming) {
+    const merged = Array.isArray(existing) ? existing.slice() : [];
+    const seen = new Set(merged.map(change => change.callId + '|' + change.seq + '|' + change.path + '|' + change.kind));
+    for (const change of Array.isArray(incoming) ? incoming : []) {
+      const key = change.callId + '|' + change.seq + '|' + change.path + '|' + change.kind;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(change);
+    }
+    return merged;
+  }
+
+  /** LRU bound on full round reads: the focused tree and its neighbors stay warm. */
+  trimTreeRounds(keepIds) {
+    if (this.treeRounds.size <= TREE_ROUNDS_MAX) return;
+    const keep = new Set((Array.isArray(keepIds) ? keepIds : []).filter(id => typeof id === 'string' && id !== ''));
+    const oldestFirst = [...this.treeRounds.entries()].sort((a, b) => (Number(a[1].at) || 0) - (Number(b[1].at) || 0));
+    for (const [id] of oldestFirst) {
+      if (this.treeRounds.size <= TREE_ROUNDS_MAX) break;
+      if (keep.has(id)) continue;
+      this.treeRounds.delete(id);
+    }
   }
 
   /**
@@ -1755,16 +2567,25 @@ export class RadarController {
         return this.ensureRounds(id, { force: true });
       }
       cached.telemetry.running = this.rows.get(id)?.running === true;
+      const knownTurns = cached.telemetry.turns.length;
       reduceEvents(cached.telemetry, records);
+      const collected = collectRoundChanges(records, { turn: knownTurns || 1 });
+      const merged = this.trimChangeLog(this.mergeChangeLog(cached.changes, collected.changes));
+      const unseen = collected.unknown.filter(call => !(Array.isArray(cached.unknown) ? cached.unknown : []).some(old => old.name === call.name && old.seq === call.seq));
       const next = {
         status: 'ready',
-        turns: buildTurnViews(cached.telemetry, Date.now()),
+        turns: attachRoundChanges(buildTurnViews(cached.telemetry, Date.now()), merged.changes),
+        changes: merged.changes,
+        unknown: [...(Array.isArray(cached.unknown) ? cached.unknown : []), ...unseen],
+        changeTruncated: cached.changeTruncated === true || merged.truncated,
         error: '',
         telemetry: cached.telemetry,
         at: Date.now(),
         truncated: cached.truncated === true,
       };
       this.treeRounds.set(id, next);
+      this.trimTreeRounds([id, this.ui.tree.sessionId]);
+      this.hydrateWorkspaceChanges(id, next).catch(() => {});
       this.publishSoon();
       return next;
     } catch {
@@ -1825,11 +2646,18 @@ export class RadarController {
         this.treeRounds.delete(key);
         this.treeLoading.delete(key);
         this.pins.delete(key);
+        this.pinOrder = this.pinOrder.filter(item => item !== key);
+        this.split.ids = this.split.ids.filter(item => item !== key);
+        if (this.split.focusId === key) this.split.focusId = this.split.ids[0] || '';
+        delete this.archiveState.archivedAt[key];
+        this.protected.delete(key);
         delete this.unread[key];
         if (this.ui.selectedId === key) this.ui.selectedId = null;
       }
       this.forgetBranches(result.deleted);
       this.persistPins();
+      this.persistSplit();
+      this.persistArchive();
       this.persistUnread();
       this.removeActivityFor(result.deleted);
       this.syncWorkspaces();
@@ -1957,6 +2785,9 @@ export class RadarController {
       entry.pinned = this.pins.has(row.id);
       entry.unread = telemetry.unread === true;
       entry.archived = this.workspaceArchived.has(row.id);
+      entry.archivedAt = Number(this.archiveState.archivedAt[row.id]) || 0;
+      entry.protected = this.protected.has(row.id);
+      entry.split = this.split.ids.includes(row.id);
       allEntries.push(entry);
       if (entry.archived === true) continue;
       if (row.origin === 'subagent' && !this.prefs.includeSubagents && entry.status !== 'running' && entry.status !== 'tool') continue;
@@ -2047,11 +2878,38 @@ export class RadarController {
     counts.workspaces = workspaceGroups.length;
     counts.workspacePinned = workspaceGroups.filter(workspace => workspace.pinned === true).length;
     counts.archived = archivedEntries.length;
+    const archivePolicy = this.archivePolicy();
+    const protectedIds = [...this.protected];
+    const archiveDue = archiveCandidates(entries, archivePolicy, now, { protected: protectedIds }).length;
+    const deleteDue = deleteCandidates(archivedEntries, this.archiveState.archivedAt, archivePolicy, now, { protected: protectedIds }).length;
     this.recordActivity(allEntries);
+    const pinnedIds = this.pinOrder.filter(id => {
+      const entry = byId.get(id);
+      return entry !== undefined && entry.archived !== true;
+    });
     return {
       entries,
       workspaces: workspaceGroups,
       archivedEntries,
+      pinnedIds,
+      split: {
+        open: this.split.open === true && this.split.ids.length > 0,
+        view: this.split.view === true && this.split.open === true && this.split.ids.length > 0,
+        ids: this.split.ids.slice(),
+        focusId: this.split.focusId,
+        solo: this.split.solo,
+        columns: this.prefs.splitColumns,
+      },
+      archive: {
+        policy: archivePolicy,
+        protectedIds,
+        archivedAt: this.archiveState.archivedAt,
+        lastRun: this.archiveState.lastRun,
+        running: this.archiveRunning === true,
+        archiveDue,
+        deleteDue,
+        archivedTotal: archivedEntries.length,
+      },
       counts,
       activity: this.activity.days,
       activityTurns: this.activity.turns,

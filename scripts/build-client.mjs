@@ -16,12 +16,11 @@ function stripExports(source) {
 }
 
 const core = stripExports(readFileSync(join(root, 'src', 'core.mjs'), 'utf8'));
-const quicknav = stripExports(readFileSync(join(root, 'src', 'quicknav.mjs'), 'utf8'));
-const quicknavUi = readFileSync(join(root, 'src', 'quicknav-ui.js'), 'utf8');
-const quicknavStyles = stripExports(readFileSync(join(root, 'src', 'quicknav-styles.mjs'), 'utf8'));
+const workspaceStyles = stripExports(readFileSync(join(root, 'src', 'workspace-css.mjs'), 'utf8'));
 const styles = stripExports(readFileSync(join(root, 'src', 'styles.mjs'), 'utf8'));
 const controller = stripExports(readFileSync(join(root, 'src', 'controller.mjs'), 'utf8'));
 const ui = readFileSync(join(root, 'src', 'ui.js'), 'utf8');
+const workspaceUi = readFileSync(join(root, 'src', 'workspace-ui.js'), 'utf8');
 
 const bundle = [
   'window.__ModuleLoader__.load({',
@@ -37,27 +36,26 @@ const bundle = [
   '    // The left sidebar strip portals into the host workspace column; a host',
   '    // without the react-dom seed simply keeps the strip unrendered.',
   '    let ReactDOM = null;',
-  '    try { ReactDOM = require(\'react-dom\'); } catch (error) { ReactDOM = null; }',
-  '    const createPortal = ReactDOM && typeof ReactDOM.createPortal === \'function\' ? ReactDOM.createPortal : null;',
+  "    try { ReactDOM = require('react-dom'); } catch (error) { ReactDOM = null; }",
+  "    const createPortal = ReactDOM && typeof ReactDOM.createPortal === 'function' ? ReactDOM.createPortal : null;",
   '',
   '    // ---- core -------------------------------------------------------------',
   core,
-  quicknav,
-  quicknavStyles,
   '',
   '    // ---- styles -----------------------------------------------------------',
   styles,
+  workspaceStyles,
   '',
   '    // ---- controller -------------------------------------------------------',
   controller,
   '',
   '    // ---- React surfaces ---------------------------------------------------',
   ui,
-  quicknavUi,
+  workspaceUi,
   '',
   '    exports.apply = apply;',
   '    exports.inject = inject;',
-  '    if (globalThis.__DSR_TEST__ === true) exports.__components = { Dock, SidebarPins, SidebarPinRow, QuickBar, QuickNavigation, QuickNavOptions, RadarPage, DetailPanel, SessionRow, PrefsMenu, EmptyRadar, UsageView, ActivityView, PageSearchView, SearchResultsPanel, SessionCard, WorkspaceBoard, HistorySessionCard, BulkBar, SessionTreeSection, SessionTree, TreeSessionNode, TreeRoundRow, TreePanel, TreeFab, TreeComposerButton, PrefsSidebar, RadarController };',
+  "    if (globalThis.__DSR_TEST__ === true) exports.__components = { Dock, RadarPage, DetailPanel, SessionRow, PrefsMenu, EmptyRadar, UsageView, ActivityView, PageSearchView, SearchResultsPanel, SessionCard, WorkspaceBoard, HistorySessionCard, BulkBar, SessionTreeSection, SessionTree, TreeSessionNode, TreeRoundRow, TreePanel, TreeFab, PrefsSidebar, WorkspaceTabs, SessionDock, DockFab, SplitWorkspace, SplitPane, RollbackDialog, SplitSettings, ArchiveSettings, WsRoundDiff, WsDiffFiles, RadarController };",
   '    return module.exports;',
   '  },',
   '});',

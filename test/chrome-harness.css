@@ -1,0 +1,37 @@
+/* Frame for the chrome harness: a fake app shell so the fixed tab strip, the
+   right dock and the split board can be judged in place. */
+.chrome { display: grid; grid-template-columns: 244px minmax(0, 1fr) 320px; height: 100vh; background: var(--dsr-bg); color: var(--dsr-text); font-family: var(--dsw-font-family); }
+.chrome__sidebar { display: flex; flex-direction: column; gap: 8px; padding: 14px 12px; border-right: 1px solid var(--dsr-line-soft); background: color-mix(in srgb, var(--dsr-bg) 96%, var(--dsr-text)); }
+.chrome__brand { padding: 2px 6px 10px; color: var(--dsr-text); font: 600 13px/18px var(--dsw-font-family); }
+.chrome__nav { display: flex; flex-direction: column; gap: 2px; margin-bottom: 6px; }
+.chrome__nav span { padding: 6px 8px; border-radius: 7px; color: var(--dsr-muted); font: 12px/16px var(--dsw-font-family); }
+.chrome__nav span.is-active { background: color-mix(in srgb, var(--dsr-accent) 10%, transparent); color: var(--dsr-accent); font-weight: 600; }
+.chrome__ghost { height: 22px; border-radius: 6px; background: color-mix(in srgb, var(--dsr-text) 4%, transparent); }
+.chrome__ghost.is-short { width: 60%; }
+.chrome__center { min-width: 0; display: flex; flex-direction: column; padding-top: 40px; }
+.chrome__body { flex: 1; min-height: 0; }
+.chrome__right { display: flex; flex-direction: column; border-left: 1px solid var(--dsr-line-soft); background: var(--dsr-bg); padding-top: 40px; }
+.chrome__righthead { padding: 10px 12px; color: var(--dsr-muted); font: 11px/16px var(--dsw-font-family); }
+.chrome__rightbody { flex: 1; min-height: 0; overflow: hidden; }
+
+.chrome-fake-session { height: 100%; display: flex; flex-direction: column; }
+.chrome-fake-conv { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; padding: 12px 13px; overflow: auto; }
+.chrome-fake-conv__line { max-width: 94%; padding: 8px 11px; border: 1px solid var(--dsr-line-soft); border-radius: 10px; color: var(--dsr-secondary); font: 12px/18px var(--dsw-font-family); }
+.chrome-fake-conv__line.is-user { align-self: flex-end; background: color-mix(in srgb, var(--dsr-accent) 9%, transparent); border-color: transparent; color: var(--dsr-text); }
+.chrome-fake-conv__line.is-agent { background: color-mix(in srgb, var(--dsr-text) 3%, transparent); }
+.chrome-fake-conv__tool { display: flex; align-items: center; gap: 6px; padding: 7px 10px; border: 1px dashed var(--dsr-line); border-radius: 8px; color: var(--dsr-muted); font: 11px/16px var(--dsw-font-family); }
+.chrome-fake-conv__tooldot { width: 6px; height: 6px; border-radius: 50%; background: var(--dsr-accent); }
+.chrome-fake-conv__diff { display: flex; align-items: center; gap: 8px; align-self: flex-start; padding: 5px 9px; border-radius: 6px; background: color-mix(in srgb, var(--dsr-text) 3%, transparent); font: 11px/16px var(--dsw-font-family); }
+.chrome-fake-conv__plus { color: var(--dsr-green); }
+.chrome-fake-conv__minus { color: var(--dsr-red); }
+.chrome-fake-conv__files { color: var(--dsr-muted); font-family: var(--ds-font-family-code, ui-monospace, monospace); }
+.chrome-fake-conv__composer { margin-top: auto; min-height: 54px; display: flex; align-items: flex-start; padding: 11px 13px; border: 1px solid var(--dsr-line); border-radius: 12px; color: var(--dsr-muted); font: 12px/18px var(--dsw-font-family); }
+.chrome-fake-slot { display: none; }
+
+.chrome--noRight { grid-template-columns: 244px minmax(0, 1fr); }
+.chrome--noRight .chrome__right { display: none; }
+
+@media (max-width: 1180px) {
+  .chrome { grid-template-columns: 208px minmax(0, 1fr); }
+  .chrome__right { display: none; }
+}

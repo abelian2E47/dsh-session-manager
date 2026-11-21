@@ -11,7 +11,6 @@ import {
   activityRangeBounds,
   activityRangeGrain,
   activityWall,
-  aggregateDeliverables,
   basename,
   computeCounts,
   contextRatio,
@@ -20,7 +19,6 @@ import {
   deriveStatus,
   describeToolCall,
   fileAddress,
-  filterDeliverables,
   filterEntries,
   filterOptions,
   formatDuration,
@@ -30,13 +28,11 @@ import {
   matchesStatus,
   normalizeStallMinutes,
   normalizeStallMs,
-  sidebarPinSessions,
-  SIDEBAR_PIN_MAX,
   STALL_MINUTES_DEFAULT,
   sessionReportMarkdown,
-  sessionBranches,
-  sessionTree,
-  TREE_KIND_TEXT,
+  branchForest,
+  branchFindNode,
+  branchSubtreeIds,
   MAX_TURNS,
   MAX_TURN_PROMPT,
   MAX_TURN_TEXT,
@@ -52,6 +48,14 @@ import {
   toolCategory,
   truncate,
   upsertDeliverable,
+  planRevert,
+  splitColumns,
+  moveInList,
+  sessionMark,
+  normalizeArchivePolicy,
+  archiveCandidates,
+  deleteCandidates,
+  daysBetween,
 } from '../src/core.mjs';
 
 function row(patch = {}) {
@@ -231,17 +235,6 @@ test('filters and sorts without mutating input', () => {
   assert.equal(entries[0].title, 'Alpha');
 });
 
-test('counts and aggregate deliverables are stable', () => {
-  const entries = [
-    { id: 'a', title: 'A', workspace: 'w', status: 'running', unread: false, pinned: true, tokenTotal: 10, deliverableCount: 1, stats: { steps: 2 }, deliverables: [{ path: 'x', at: 1 }] },
-    { id: 'b', title: 'B', workspace: 'w', status: 'approval', unread: true, pinned: false, tokenTotal: 20, deliverableCount: 0, stats: { steps: 3 }, deliverables: [] },
-  ];
-  assert.deepEqual(computeCounts(entries), { active: 1, waiting: 1, unread: 1, pinned: 1, stalled: 0, tokenSum: 30, steps: 5, deliverables: 1, total: 2 });
-  const flat = aggregateDeliverables(entries);
-  assert.equal(flat.length, 1);
-  assert.equal(flat[0].sessionId, 'a');
-  assert.equal(flat[0].workspace, 'w');
-});
 
 test('describes tool calls and builds file addresses', () => {
   assert.deepEqual(describeToolCall('run_code', JSON.stringify({ description: '生成报表' })), { label: '执行代码', detail: '生成报表', path: '' });
@@ -320,18 +313,6 @@ test('filters sessions by time window, workspace and model', () => {
   assert.deepEqual(filterEntries(entries, '', { workspace: 'alpha', model: 'm-two', range: '7d', now }).map(entry => entry.id), ['c']);
 });
 
-test('limits deliverables to the selected local time window', () => {
-  const now = new Date(2026, 10, 7, 12, 0, 0, 0).getTime();
-  const day = 24 * 60 * 60 * 1000;
-  const items = [
-    { name: 'today', at: now - 2 * 60 * 60 * 1000 },
-    { name: 'fresh', at: now - 2 * day },
-    { name: 'stale', at: now - 8 * day },
-  ];
-  assert.deepEqual(filterDeliverables(items, '7d', now).map(item => item.name), ['today', 'fresh']);
-  assert.deepEqual(filterDeliverables(items, 'today', now).map(item => item.name), ['today']);
-  assert.deepEqual(filterDeliverables(items, 'all', now).map(item => item.name), ['today', 'fresh', 'stale']);
-});
 
 test('collects filter options for workspaces and models', () => {
   const options = filterOptions([
@@ -572,41 +553,6 @@ test('the safety window clamps, and silence still reports once it runs out', () 
   assert.equal(isStalledEntry({ status: 'tool', stalled: true }, 0), true);
 });
 
-test('the left sidebar pins running and pinned sessions above the workspace tree', () => {
-  const entries = [
-    { id: 'p1', status: 'done', pinned: true, updatedAt: 10 },
-    { id: 'r1', status: 'running', updatedAt: 20 },
-    { id: 'w1', status: 'approval', updatedAt: 30 },
-    { id: 'i1', status: 'idle', updatedAt: 40 },
-    { id: 'a1', status: 'running', updatedAt: 50, archived: true },
-  ];
-  const group = sidebarPinSessions(entries, { max: 10 });
-  assert.deepEqual(group.items.map(entry => entry.id), ['p1', 'r1', 'w1']);
-  assert.equal(group.total, 3);
-  assert.equal(group.hidden, 0);
-  assert.equal(group.pinnedCount, 1);
-  assert.equal(group.liveCount, 2);
-  assert.equal(SIDEBAR_PIN_MAX, 6);
-  const many = entries.concat(Array.from({ length: 8 }, (_, index) => ({ id: 'x' + index, status: 'running', updatedAt: 60 + index })));
-  const capped = sidebarPinSessions(many, { max: 3 });
-  assert.equal(capped.items.length, 3);
-  assert.equal(capped.hidden, capped.total - 3);
-  const kept = sidebarPinSessions(many, { max: 3, currentId: 'x0' });
-  assert.equal(kept.items.length, 3);
-  assert.ok(kept.items.some(entry => entry.id === 'x0'));
-  assert.equal(sidebarPinSessions([], {}).items.length, 0);
-  assert.deepEqual(sidebarPinSessions([null, {}, { id: '' }], {}).items, []);
-  // the session the user is reading survives even when idle and unpinned
-  const browsing = sidebarPinSessions([...entries, { id: 'idle9', status: 'idle', updatedAt: 5 }], { currentId: 'idle9' });
-  assert.deepEqual(browsing.items.map(entry => entry.id), ['p1', 'r1', 'w1', 'idle9']);
-  assert.equal(browsing.hasCurrent, true);
-  assert.equal(browsing.currentCount, 1);
-  assert.equal(browsing.pinnedCount, 1);
-  assert.equal(browsing.liveCount, 2);
-  const moved = sidebarPinSessions([...entries, { id: 'idle9', status: 'idle', updatedAt: 5 }], { currentId: 'elsewhere' });
-  assert.ok(!moved.items.some(entry => entry.id === 'idle9'));
-  assert.equal(moved.hasCurrent, false);
-});
 
 test('status filters and sort orders narrow the board', () => {
   const entries = [
@@ -674,30 +620,32 @@ test('a long session keeps every round it needs, with the round text intact', ()
   assert.match(entry.turns[0].reasoning, /^think 1/);
 });
 
-test('the lineage tree nests forks and subagents and folds on demand', () => {
+test('the branch forest nests forks and subagents under their rounds', () => {
   const entries = [
     { id: 'a', title: '根', updatedAt: 10 },
-    { id: 'b', title: '分叉一', updatedAt: 30, parentId: 'a' },
+    { id: 'b', title: '分叉一', updatedAt: 30 },
     { id: 'c', title: '子代理', updatedAt: 20, parentId: 'a', origin: 'subagent' },
-    { id: 'd', title: '再分叉', updatedAt: 40, parentId: 'b' },
+    { id: 'd', title: '再分叉', updatedAt: 40 },
     { id: 'e', title: '无关会话', updatedAt: 5 },
   ];
-  const tree = sessionTree(entries, 'd');
-  assert.equal(tree.rootId, 'a');
-  assert.deepEqual(tree.rows.map(item => item.id), ['a', 'b', 'd', 'c']);
-  assert.deepEqual(tree.rows.map(item => item.depth), [0, 1, 2, 1]);
-  assert.deepEqual(tree.rows.map(item => item.kind), ['root', 'fork', 'fork', 'subagent']);
-  assert.equal(tree.rows[2].current, true);
-  assert.equal(tree.rows[0].children, 2);
-  assert.equal(TREE_KIND_TEXT.fork, '分叉');
-  const folded = sessionTree(entries, 'd', { collapsed: ['b'] });
-  assert.deepEqual(folded.rows.map(item => item.id), ['a', 'b', 'c']);
-  assert.equal(folded.rows[1].collapsed, true);
-  assert.equal(sessionTree(entries, 'e').rows.map(item => item.id).join(','), 'e');
-  assert.equal(sessionTree(entries, 'missing').rows.length, 0);
+  const branches = {
+    b: { parentId: 'a', atSeq: 10, turnIndex: 1 },
+    d: { parentId: 'b', atSeq: 20, turnIndex: 2 },
+  };
+  const forest = branchForest(entries, branches, 'd');
+  assert.equal(forest.rootId, 'a');
+  assert.deepEqual(forest.path, ['a', 'b', 'd']);
+  assert.deepEqual(forest.root.children.map(node => node.id), ['b', 'c']);
+  assert.equal(branchFindNode(forest.root, 'd').depth, 2);
+  assert.equal(branchFindNode(forest.root, 'c').kind, 'subagent');
+  assert.deepEqual(branchSubtreeIds(forest.root), ['a', 'b', 'd', 'c']);
+  assert.equal(forest.forks, 2);
+  assert.equal(forest.subagents, 1);
+  assert.equal(branchForest(entries, branches, 'e').rootId, 'e');
+  assert.equal(branchForest(entries, branches, 'missing').root, null);
   // cycles degrade to a walkable chain instead of looping forever
-  const cyclic = sessionTree([{ id: 'x', parentId: 'y' }, { id: 'y', parentId: 'x' }], 'x');
-  assert.deepEqual(cyclic.rows.map(item => item.id), ['x', 'y']);
+  const cyclic = branchForest([{ id: 'x', updatedAt: 1 }, { id: 'y', updatedAt: 2 }], { x: { parentId: 'y' }, y: { parentId: 'x' } }, 'x');
+  assert.deepEqual(branchSubtreeIds(cyclic.root), ['x', 'y']);
 });
 
 test('tool breakdown and the markdown report describe a whole turn', () => {
@@ -824,24 +772,21 @@ test('turnDigest summarises a round without exposing the tool chain', () => {
   assert.equal(turnDigest(null).summary, '');
 });
 
-test('sessionBranches resolves parent and subagent children', () => {
+test('branchSubtreeIds walks the branch a delete would take', () => {
   const entries = [
     { id: 'p', title: 'root' },
-    { id: 'c1', title: 'child one', parentId: 'p' },
-    { id: 'c2', title: 'child two', parentId: 'p' },
-    { id: 'g', title: 'grandchild', parentId: 'c1' },
+    { id: 'c1', title: 'child one', updatedAt: 2, parentId: 'p' },
+    { id: 'c2', title: 'child two', updatedAt: 1, parentId: 'p' },
   ];
-  const root = sessionBranches(entries, 'p');
-  assert.equal(root.parent, null);
-  assert.deepEqual(root.children.map(entry => entry.id), ['c1', 'c2']);
-  const child = sessionBranches(entries, 'c1');
-  assert.equal(child.parent.id, 'p');
-  assert.deepEqual(child.children.map(entry => entry.id), ['g']);
-  const leaf = sessionBranches(entries, 'c2');
-  assert.equal(leaf.children.length, 0);
-  assert.equal(sessionBranches(entries, 'missing').parent, null);
-  assert.deepEqual(sessionBranches(null, 'p').children, []);
-});test('activity tokens are clipped to the picked window instead of the session total', () => {
+  const forest = branchForest(entries, { c1: { parentId: 'p' } }, 'p');
+  assert.equal(forest.root.children.length, 2);
+  const c1 = branchFindNode(forest.root, 'c1');
+  assert.deepEqual(branchSubtreeIds(c1), ['c1']);
+  assert.deepEqual(branchSubtreeIds(forest.root), ['p', 'c1', 'c2']);
+  assert.deepEqual(branchSubtreeIds(null), []);
+});
+
+test('activity tokens are clipped to the picked window instead of the session total', () => {
   const started = new Date(2026, 10, 7, 22, 0, 0, 0).getTime();
   const turn = { sessionId: 'a', title: '会话A', startedAt: started, durationMs: 4 * 60 * 60 * 1000, tokens: 1000, modelTokens: { 'model-x': 1000 }, day: '2026-11-07' };
   const turns = {};
@@ -904,22 +849,22 @@ test('links ordinary forks through the forkLineage projection, not parentId', ()
   const child = row({ id: 'c', title: '子代理', origin: 'subagent', parentId: 'a', updatedAt: 1_000 });
   const entries = [root, fork, child];
 
-  const tree = sessionTree(entries, 'a', {});
-  assert.equal(tree.rootId, 'a');
+  const forest = branchForest(entries, {}, 'a');
+  assert.equal(forest.rootId, 'a');
   // Children of the root are ordered newest first: the fork, then the subagent.
-  assert.deepEqual(tree.rows.map(item => item.id), ['a', 'b', 'c']);
-  assert.deepEqual(tree.rows.map(item => item.kind), ['root', 'fork', 'subagent']);
+  assert.deepEqual(branchSubtreeIds(forest.root), ['a', 'b', 'c']);
+  assert.equal(branchFindNode(forest.root, 'b').kind, 'fork');
+  assert.equal(branchFindNode(forest.root, 'c').kind, 'subagent');
 
-  const fromFork = sessionTree(entries, 'b', {});
+  const fromFork = branchForest(entries, {}, 'b');
   assert.equal(fromFork.rootId, 'a');
-  assert.equal(fromFork.rows.find(item => item.id === 'b').depth, 1);
-  assert.equal(fromFork.rows.find(item => item.id === 'b').current, true);
+  assert.equal(branchFindNode(fromFork.root, 'b').depth, 1);
+  assert.equal(branchFindNode(fromFork.root, 'b').current, true);
 
-  const lone = sessionTree(entries, 'a', {});
-  const standalone = sessionTree([row({ id: 'solo' })], 'solo', {});
-  assert.equal(standalone.rows.length, 1);
-  assert.equal(standalone.rows[0].kind, 'root');
-  assert.equal(lone.rows.length, 3);
+  const standalone = branchForest([row({ id: 'solo' })], {}, 'solo');
+  assert.equal(standalone.total, 1);
+  assert.equal(standalone.root.kind, 'root');
+  assert.equal(forest.total, 3);
 });
 
 test('a derived entry carries the session its fork was cut from', () => {
@@ -934,4 +879,77 @@ test('a derived entry carries the session its fork was cut from', () => {
   }), createTelemetry(), { now: Date.now() });
   assert.equal(forked.forkSource, 'p');
   assert.equal(forked.origin, 'fork');
+});
+
+
+test('split grids choose a readable column count and can be fixed', () => {
+  assert.equal(splitColumns(1), 1);
+  assert.equal(splitColumns(2), 2);
+  assert.equal(splitColumns(3), 3);
+  assert.equal(splitColumns(4), 2);
+  assert.equal(splitColumns(5), 3);
+  assert.equal(splitColumns(6, 2), 2);
+  assert.equal(splitColumns(6, 3), 3);
+  assert.equal(splitColumns(0), 1);
+});
+
+test('pinned order moves one item without disturbing the rest', () => {
+  assert.deepEqual(moveInList(['a', 'b', 'c'], 'c', 0), ['c', 'a', 'b']);
+  assert.deepEqual(moveInList(['a', 'b', 'c'], 'b', 2), ['a', 'c', 'b']);
+  assert.deepEqual(moveInList(['a', 'b'], 'x', 1), ['a', 'b']);
+});
+
+test('session marks use two CJK characters or two Latin initials', () => {
+  assert.equal(sessionMark('登录页改造'), '登录');
+  assert.equal(sessionMark('Payment retries'), 'PR');
+  assert.equal(sessionMark(''), '会话');
+});
+
+test('archive policy defaults to a protected month both ways and clamps bad input', () => {
+  assert.deepEqual(normalizeArchivePolicy(undefined), { enabled: true, archiveAfterDays: 30, deleteAfterDays: 30, protectPinned: true });
+  assert.deepEqual(normalizeArchivePolicy({ archiveAfterDays: 0, deleteAfterDays: 9999, enabled: false, protectPinned: false }), {
+    enabled: false, archiveAfterDays: 30, deleteAfterDays: 3650, protectPinned: false,
+  });
+  assert.equal(normalizeArchivePolicy({ archiveAfterDays: 2.6 }).archiveAfterDays, 3);
+});
+
+test('archive candidates skip running, blank, archived, protected and pinned sessions', () => {
+  const now = 90 * 24 * 60 * 60 * 1000;
+  const old = now - 40 * 24 * 60 * 60 * 1000;
+  const entries = [
+    { id: 'old', updatedAt: old },
+    { id: 'fresh', updatedAt: now - 1000 },
+    { id: 'running', updatedAt: old, running: true },
+    { id: 'blank', updatedAt: old, blank: true },
+    { id: 'archived', updatedAt: old, archived: true },
+    { id: 'protected', updatedAt: old },
+    { id: 'pinned', updatedAt: old, pinned: true },
+  ];
+  assert.deepEqual(archiveCandidates(entries, { archiveAfterDays: 30 }, now, { protected: ['protected'] }).map(entry => entry.id), ['old']);
+  assert.deepEqual(archiveCandidates(entries, { archiveAfterDays: 30, protectPinned: false }, now, { protected: ['protected'] }).map(entry => entry.id), ['old', 'pinned']);
+});
+
+test('delete candidates need an archive stamp older than the retention window', () => {
+  const now = 90 * 24 * 60 * 60 * 1000;
+  const old = now - 40 * 24 * 60 * 60 * 1000;
+  const entries = [{ id: 'old' }, { id: 'new' }, { id: 'protected' }];
+  const stamps = { old, new: now - 1000, protected: old };
+  assert.deepEqual(deleteCandidates(entries, stamps, { deleteAfterDays: 30 }, now, { protected: ['protected'] }).map(entry => entry.id), ['old']);
+});
+
+test('a rewind plan inverts only changes after the chosen round, newest first', () => {
+  const turns = [{ index: 1, lastSeq: 10 }, { index: 2, lastSeq: 20 }, { index: 3, lastSeq: 30 }];
+  const change = (turn, seq, path, invert) => ({ turn, seq, path, added: 2, removed: 1, invert, reason: '' });
+  const changes = [
+    change(2, 11, 'a.txt', { kind: 'write', path: 'a.txt', content: 'old-a' }),
+    change(2, 12, 'b.txt', null),
+    change(3, 21, 'c.txt', { kind: 'replace', path: 'c.txt', find: 'new', replace: 'old' }),
+  ];
+  const plan = planRevert(turns, changes, 1, { unknown: [{ turn: 3, seq: 22, name: 'run_code' }] });
+  assert.equal(plan.cutSeq, 10);
+  assert.deepEqual(plan.ops.map(op => op.path), ['c.txt', 'a.txt']);
+  assert.deepEqual(plan.files.map(file => file.path).sort(), ['a.txt', 'b.txt', 'c.txt']);
+  assert.equal(plan.files.find(file => file.path === 'b.txt').revertible, false);
+  assert.equal(plan.warnings.some(line => line.includes('命令 / 脚本')), true);
+  assert.equal(planRevert(turns, changes, 3).ops.length, 0);
 });

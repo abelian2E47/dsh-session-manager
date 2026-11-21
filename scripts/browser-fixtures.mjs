@@ -49,8 +49,6 @@ export async function runShots(file, shots) {
         return { rounds: document.querySelectorAll('.dsr-cv__round').length,
           words: document.querySelectorAll('.dsr-cv__said').length,
           sessions: document.querySelectorAll('.dsr-cv__node').length,
-          fab: document.querySelectorAll('.dsr-treefab').length,
-          composer: document.querySelectorAll('.dsr-treetoggle').length,
           confirm: document.querySelectorAll('.dsr-cv__confirm').length };
       })));
     }

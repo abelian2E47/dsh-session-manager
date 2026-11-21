@@ -52,7 +52,15 @@ function boot() {
   new Function(source)();
   if (factory === null) throw new Error('bundle did not register a factory');
   const React = {
-    createElement: function (type, props) { return { type: type, props: props }; },
+    // Children matter to the strip tests: fold them in the way React does, so a
+    // component tree can be walked without a renderer.
+    createElement: function (type, props) {
+      const children = Array.prototype.slice.call(arguments, 2);
+      const shaped = Object.assign({}, props);
+      if (children.length === 1) shaped.children = children[0];
+      else if (children.length > 1) shaped.children = children;
+      return { type: type, props: shaped };
+    },
     Fragment: 'Fragment',
     useState: function (value) { return [value, noop]; },
     useEffect: noop,
@@ -63,6 +71,10 @@ function boot() {
     useSyncExternalStore: function (subscribe, get) { return get(); },
     createContext: function (value) { return { value: value }; },
     useContext: function (context) { return context && context.value; },
+    Component: class Component {
+      constructor(props) { this.props = props; this.state = {}; }
+      setState(patch) { this.state = Object.assign({}, this.state, typeof patch === 'function' ? patch(this.state) : patch); }
+    },
     memo: function (fn) { return fn; },
     Children: { map: function (children) { return children; }, toArray: function (children) { return [children]; } },
   };
@@ -78,7 +90,7 @@ function host(options = {}) {
   const registrations = [];
   const cleanups = [];
   const services = options.services || {};
-  const slots = {
+  const slots = options.slots || {
     inject: function (name, callback) { return callback(); },
     register: function (registration, component) {
       registrations.push({ name: registration.name, key: registration.id || registration.key, component: component });
@@ -108,13 +120,84 @@ function host(options = {}) {
   return { ctx: ctx, registrations: registrations, slots: slots, dispose: function () { cleanups.reverse().forEach(function (cleanup) { cleanup(); }); } };
 }
 
+/** A slot host that behaves like the real core where this plugin can trip: one
+    entry per cell, and a colliding registration throws (the core then retires that
+    attempt for good, which is what left the tree with no body at all). */
+function seatHost(seed = [], options = {}) {
+  const entries = seed.slice();
+  const listeners = new Set();
+  const attempts = [];
+  const notify = function () { for (const listener of [...listeners]) listener(); };
+  const cellOf = function (registration) { return registration.key !== undefined ? registration.key : registration.id; };
+  const slots = {
+    inject: function (name, callback) { return callback(); },
+    spec: function () { return { kind: 'keyed', scope: 'session' }; },
+    subscribe: function (name, listener) { listeners.add(listener); return function () { listeners.delete(listener); }; },
+    register: function (registration, component) {
+      attempts.push(cellOf(registration));
+      if (entries.some(function (entry) { return entry.name === registration.name && entry.cell === cellOf(registration); })) {
+        throw new Error('slot "' + registration.name + '" already has an entry for "' + cellOf(registration) + '"');
+      }
+      const entry = { name: registration.name, cell: cellOf(registration), key: registration.key, options: { key: registration.key, id: registration.id }, component: component };
+      entries.push(entry);
+      notify();
+      return function () {
+        const index = entries.indexOf(entry);
+        if (index >= 0) { entries.splice(index, 1); notify(); }
+      };
+    },
+  };
+  // A real core answer to "who holds this cell"; a blind host answers nothing and
+  // leaves the collision to the register() throw.
+  if (options.blind !== true) {
+    slots.entriesOfSlot = function (name) { return entries.filter(function (entry) { return entry.name === name; }); };
+  }
+  return {
+    slots: slots,
+    entries: entries,
+    attempts: attempts,
+    release: function (entry) {
+      const index = entries.indexOf(entry);
+      if (index >= 0) { entries.splice(index, 1); notify(); }
+    },
+  };
+}
+
+/** The tab-type registry of a host whose right Sidebar is up. */
+function tabHost(seed = []) {
+  const types = seed.slice();
+  const listeners = new Set();
+  const notify = function () { for (const listener of [...listeners]) listener(); };
+  return {
+    types: types,
+    tabs: {
+      get: function (kind) { return types.find(function (type) { return type.kind === kind; }); },
+      register: function (definition) {
+        if (types.some(function (type) { return type.id === definition.id; })) {
+          throw new Error('sidebarRight: tab type id "' + definition.id + '" is already registered');
+        }
+        types.push(definition);
+        notify();
+        return function () { const index = types.indexOf(definition); if (index >= 0) { types.splice(index, 1); notify(); } };
+      },
+      subscribe: function (listener) { listeners.add(listener); return function () { listeners.delete(listener); }; },
+    },
+    release: function (type) { const index = types.indexOf(type); if (index >= 0) { types.splice(index, 1); notify(); } },
+  };
+}
+
+const TREE_BODY_ID = 'dsh-session-manager.tree';
+const treeBodies = function (seat) {
+  return seat.entries.filter(function (entry) { return entry.name === 'sidebar.right.pane.tab' && entry.key === TREE_BODY_ID; });
+};
+
 const seats = function (registrations) {
   return registrations.map(function (item) { return item.name + '#' + item.key; }).sort();
 };
 
 test('the built bundle exposes the tree components', { skip: !built && 'lib/client.js is not built' }, function () {
   const components = boot().__components;
-  for (const name of ['SessionTree', 'SessionTreeSection', 'TreePanel', 'TreeFab', 'TreeComposerButton', 'PrefsSidebar']) {
+  for (const name of ['SessionTree', 'SessionTreeSection', 'TreePanel', 'TreeFab', 'SplitWorkspace', 'PrefsSidebar']) {
     assert.equal(typeof components[name], 'function', name + ' should be exported for the tests');
   }
 });
@@ -124,10 +207,13 @@ test('apply() seats both tree entries without the right Sidebar', { skip: !built
   const scope = host();
   try { mod.apply(scope.ctx); } finally { scope.dispose(); }
   assert.deepEqual(seats(scope.registrations), [
-    'conversation.input.right#session-manager.tree',
-    'main#session-manager',
+      'main#session-manager',
+    'main#session-manager.split',
     'shell.overlay#session-manager.dock',
-    'shell.overlay#session-manager.quicknav',
+    'shell.overlay#session-manager.dockfab',
+    'shell.overlay#session-manager.rollback',
+    'shell.overlay#session-manager.sessiondock',
+    'shell.overlay#session-manager.tabs',
     'shell.overlay#session-manager.tree',
     'sidebar.panellist#session-manager',
   ]);
@@ -150,6 +236,93 @@ test('apply() adds the tree tab to the right Sidebar when it is already there', 
   assert.equal(typeof tabTypes[0].title, 'function');
 });
 
+
+/** The host's shortcut registry, reduced to the rules this plugin can trip: it
+    validates every declared runtime (desktop *and* web) on any host, and a Web
+    binding must pair `primary` with another modifier. An Alt-only web default
+    therefore rejects the whole command everywhere — the way Alt+P once stopped
+    pinning anything at all. */
+function shortcutHost(options = {}) {
+  const registered = [];
+  const platform = 'windows';
+  const webAllowed = function (binding) {
+    const modifiers = binding.modifiers.map(function (modifier) { return modifier === 'primary' ? 'control' : modifier; });
+    if (modifiers.length >= 3) return true;
+    return modifiers.includes('control') && (modifiers.includes('alt') || modifiers.includes('shift'));
+  };
+  return {
+    registered: registered,
+    shortcuts: {
+      register: function (command) {
+        for (const runtime of ['desktop', 'web']) {
+          const candidate = command.defaults[runtime + ':' + platform];
+          if (candidate === undefined) continue;
+          if (runtime === 'web' && (options.refuseWeb === true || !webAllowed(candidate))) {
+            throw new Error('Unsupported Web shortcut: ' + command.id);
+          }
+        }
+        registered.push(command);
+        return function () { const index = registered.indexOf(command); if (index >= 0) registered.splice(index, 1); };
+      },
+    },
+  };
+}
+
+test('apply() declares a browser-legal binding for every shortcut', { skip: !built && 'lib/client.js is not built' }, function () {
+  const mod = boot();
+  const shortcuts = shortcutHost();
+  const scope = host({ services: { shortcuts: shortcuts.shortcuts } });
+  try {
+    mod.apply(scope.ctx);
+    // Assert while the commands are live: disposing the scope unregisters them.
+    assert.deepEqual(shortcuts.registered.map(function (command) { return command.id; }).sort(), [
+      'sessionRadar.pane1',
+      'sessionRadar.pane2',
+      'sessionRadar.pane3',
+      'sessionRadar.pane4',
+      'sessionRadar.pane5',
+      'sessionRadar.pane6',
+      'sessionRadar.pinCurrent',
+      'sessionRadar.pinnedNext',
+      'sessionRadar.pinnedPrev',
+      'sessionRadar.split',
+      'sessionRadar.toggle',
+    ]);
+    for (const command of shortcuts.registered) {
+      const web = command.defaults['web:windows'];
+      assert.ok(web !== undefined, command.id + ' should keep a browser binding');
+      assert.ok(web.modifiers.includes('primary'), command.id + ' browser binding needs primary');
+      assert.ok(web.modifiers.length > 1, command.id + ' browser binding needs a second modifier');
+    }
+    const pin = shortcuts.registered.find(function (command) { return command.id === 'sessionRadar.pinCurrent'; });
+    assert.deepEqual(pin.defaults['desktop:windows'], { code: 'KeyP', modifiers: ['alt'] });
+    assert.deepEqual(pin.regions, ['page', 'editable']);
+  } finally { scope.dispose(); }
+});
+
+test('a host that refuses the browser binding still keeps the desktop shortcuts', { skip: !built && 'lib/client.js is not built' }, function () {
+  const mod = boot();
+  const shortcuts = shortcutHost({ refuseWeb: true });
+  const scope = host({ services: { shortcuts: shortcuts.shortcuts } });
+  try {
+    mod.apply(scope.ctx);
+    assert.deepEqual(shortcuts.registered.map(function (command) { return command.id; }).sort(), [
+      'sessionRadar.pane1',
+      'sessionRadar.pane2',
+      'sessionRadar.pane3',
+      'sessionRadar.pane4',
+      'sessionRadar.pane5',
+      'sessionRadar.pane6',
+      'sessionRadar.pinCurrent',
+      'sessionRadar.pinnedNext',
+      'sessionRadar.pinnedPrev',
+    ]);
+    for (const command of shortcuts.registered) {
+      assert.equal(command.defaults['web:windows'], undefined);
+      assert.deepEqual(command.defaults['desktop:windows'].modifiers, ['alt']);
+    }
+  } finally { scope.dispose(); }
+});
 
 test('full history reads every page and preserves old rounds and long text', async function () {
   const Controller = boot().__components.RadarController;
@@ -214,20 +387,22 @@ test('failed branch deletions retain their recorded parent relationship', async 
   } finally { controller.dispose(); }
 });
 
-test('tree preferences persist, reject invalid modes and reset the position', function () {
+test('live preferences persist and clamp their values', function () {
   const Controller = boot().__components.RadarController;
   const controller = new Controller(host().ctx);
   try {
-    controller.setPref('treeEntry', 'both');
-    controller.setPref('treeEntry', 'invalid');
-    controller.setPref('treeFabPos', { x: 120.2, y: 140.8 });
+    controller.setPref('splitColumns', 2);
+    controller.setPref('dockWidth', 9999);
+    controller.setPref('archiveAfterDays', 45);
     const second = new Controller(host().ctx);
     try {
-      assert.equal(second.prefs.treeEntry, 'both');
-      assert.deepEqual(second.prefs.treeFabPos, { x: 120, y: 141 });
+      assert.equal(second.prefs.splitColumns, 2);
+      assert.equal(second.prefs.dockWidth, 520);
+      assert.equal(second.prefs.archiveAfterDays, 45);
     } finally { second.dispose(); }
-    controller.setPref('treeFabPos', null);
-    assert.equal(controller.prefs.treeFabPos, null);
+    // An unsupported column count resets to automatic instead of persisting.
+    controller.setPref('splitColumns', 9);
+    assert.equal(controller.prefs.splitColumns, 0);
   } finally { controller.dispose(); }
 });
 
@@ -243,6 +418,80 @@ test('an existing tab type from an earlier reload does not block the tree body',
   } });
   try { mod.apply(scope.ctx); } finally { scope.dispose(); }
   assert.ok(seats(scope.registrations).includes('sidebar.right.pane.tab#dsh-session-manager.tree'));
+});
+
+/* A client hot reload applies the new bundle before the old one unloads, so for a
+   moment the earlier incarnation still holds the tab type and the tab body. The
+   slot core retires a registration that throws, so one collision used to leave the
+   tree with no body: the tab stayed, and the right Sidebar showed "nothing here can
+   view this kind of content yet" until the page was reloaded. */
+
+test('a tree body left by an earlier reload is taken over instead of colliding', function () {
+  const mod = boot();
+  const stale = { name: 'sidebar.right.pane.tab', key: TREE_BODY_ID, cell: TREE_BODY_ID, options: { key: TREE_BODY_ID }, component: noop };
+  const seat = seatHost([stale]);
+  const tabs = tabHost([{ id: TREE_BODY_ID, kind: 'session-tree' }]);
+  const scope = host({ slots: seat.slots, services: { sidebarRight: {}, sidebarRightTabs: tabs.tabs } });
+  try {
+    mod.apply(scope.ctx);
+    assert.equal(treeBodies(seat).length, 1);
+    assert.equal(treeBodies(seat)[0], stale, 'the earlier incarnation keeps the seat while it is alive');
+    seat.release(stale);
+    assert.equal(treeBodies(seat).length, 1, 'the new copy takes the freed seat over');
+    assert.notEqual(treeBodies(seat)[0], stale);
+    assert.equal(seat.attempts.filter(function (cell) { return cell === TREE_BODY_ID; }).length, 1, 'the seat is taken over on the change, without a retry loop');
+  } finally { scope.dispose(); }
+  assert.equal(treeBodies(seat).length, 0, 'unload releases the adopted seat');
+});
+
+test('the tree body comes back when its seat was busy and later freed', function () {
+  const mod = boot();
+  const stale = { name: 'sidebar.right.pane.tab', key: TREE_BODY_ID, cell: TREE_BODY_ID, options: { key: TREE_BODY_ID }, component: noop };
+  const seat = seatHost([stale], { blind: true });   // the collision is only visible as a throw
+  const tabs = tabHost([{ id: TREE_BODY_ID, kind: 'session-tree' }]);
+  const scope = host({ slots: seat.slots, services: { sidebarRight: {}, sidebarRightTabs: tabs.tabs } });
+  try {
+    mod.apply(scope.ctx);
+    assert.equal(treeBodies(seat).length, 1);
+    seat.release(stale);
+    assert.equal(treeBodies(seat).length, 1, 'the deferred registration lands on the next seat change');
+    assert.notEqual(treeBodies(seat)[0], stale);
+  } finally { scope.dispose(); }
+});
+
+test('the tree tab type comes back after the earlier reload releases it', function () {
+  const mod = boot();
+  const staleType = { id: TREE_BODY_ID, kind: 'session-tree' };
+  const seat = seatHost();
+  const tabs = tabHost([staleType]);
+  const scope = host({ slots: seat.slots, services: { sidebarRight: {}, sidebarRightTabs: tabs.tabs } });
+  try {
+    mod.apply(scope.ctx);
+    assert.equal(tabs.types.length, 1);
+    assert.equal(tabs.types[0], staleType, 'the earlier incarnation keeps the type while it is alive');
+    tabs.release(staleType);
+    assert.equal(tabs.types.length, 1, 'the new copy registers the type once the earlier one is gone');
+    assert.notEqual(tabs.types[0], staleType);
+    assert.equal(tabs.types[0].kind, 'session-tree');
+    assert.equal(treeBodies(seat).length, 1, 'and the body with it');
+  } finally { scope.dispose(); }
+  assert.equal(tabs.types.length, 0, 'unload releases the type');
+  assert.equal(treeBodies(seat).length, 0);
+});
+
+test('a healthy host seats the tree once, without collisions', function () {
+  const mod = boot();
+  const seat = seatHost();
+  const tabs = tabHost();
+  const scope = host({ slots: seat.slots, services: { sidebarRight: {}, sidebarRightTabs: tabs.tabs } });
+  try {
+    mod.apply(scope.ctx);
+    assert.equal(tabs.types.length, 1);
+    assert.equal(treeBodies(seat).length, 1);
+    assert.equal(seat.attempts.length, 10, 'nine entry seats plus the tab body, each registered once');
+    assert.equal(seat.entries.length, 10);
+  } finally { scope.dispose(); }
+  assert.equal(seat.entries.length, 0, 'unload releases every seat');
 });
 
 
@@ -277,26 +526,124 @@ test('tail refresh fills a burst larger than its page instead of skipping rounds
 });
 
 
-test('navigation preferences persist through the real controller and distinguish workspace paths', function () {
+test('workspace chrome and archive policy persist through the real controller', function () {
   const Controller = boot().__components.RadarController;
   const controller = new Controller(host().ctx);
   try {
-    assert.equal(controller.prefs.quickNavMode, 'mini');
-    controller.setPref('quickNavMode', 'icons');
-    controller.setPref('quickNavIconLimit', 50);
-    controller.setPref('quickNavIconPos', { x: 120.2, y: 140.8 });
-    controller.setPref('quickNavLabels', { one: '前端界面' });
-    controller.setPref('quickNavCollapsed', { 'w:E:/one/repo': true });
+    assert.equal(controller.prefs.tabBar, true);
+    assert.equal(controller.prefs.autoArchive, true);
+    assert.equal(controller.prefs.archiveAfterDays, 30);
+    controller.setPref('tabBar', false);
+    controller.setPref('dockOpen', true);
+    controller.setPref('dockWidth', 9);
+    controller.setPref('splitColumns', 3);
+    controller.setPref('archiveAfterDays', 0);
+    controller.setPref('archiveDeleteDays', 12);
+    controller.setPref('protectPinned', false);
     const second = new Controller(host().ctx);
     try {
-      assert.equal(second.prefs.quickNavMode, 'icons');
-      assert.equal(second.prefs.quickNavIconLimit, 20);
-      assert.deepEqual(second.prefs.quickNavIconPos, { x: 120, y: 141 });
-      assert.equal(second.prefs.quickNavLabels.one, '前端');
-      assert.equal(second.prefs.quickNavCollapsed['w:E:/one/repo'], true);
+      assert.equal(second.prefs.tabBar, false);
+      assert.equal(second.prefs.dockOpen, true);
+      assert.equal(second.prefs.dockWidth, 300);
+      assert.equal(second.prefs.splitColumns, 3);
+      assert.equal(second.prefs.archiveAfterDays, 30);
+      assert.equal(second.prefs.archiveDeleteDays, 12);
+      assert.equal(second.prefs.protectPinned, false);
     } finally { second.dispose(); }
+    controller.setPref('splitColumns', 5);
+    assert.equal(controller.prefs.splitColumns, 0);
     assert.notEqual(controller.workspaceKeyFor({ id: 'a', cwd: 'E:/one/repo' }), controller.workspaceKeyFor({ id: 'b', cwd: 'E:/two/repo' }));
-    controller.setPref('quickNavMode', 'invalid');
-    assert.equal(controller.prefs.quickNavMode, 'mini');
   } finally { controller.dispose(); }
 });
+
+/** The host's workspace context menu, reduced to the rules this plugin touches:
+    one contribution per (target, id) pair — a duplicate throws, which is what a
+    hot reload meets — and items resolved on demand. */
+function menuHost() {
+  const contributions = [];
+  const contextMenus = {
+    register: function (input) {
+      if (contributions.some(function (entry) { return entry.target === input.target && entry.id === input.id; })) {
+        throw new Error('Duplicate menu contribution: ' + input.target + '/' + input.id);
+      }
+      const contribution = { target: input.target, id: input.id, order: input.order, observe: input.observe, resolve: input.resolve };
+      contributions.push(contribution);
+      return function () {
+        const index = contributions.indexOf(contribution);
+        if (index >= 0) contributions.splice(index, 1);
+      };
+    },
+  };
+  return {
+    contextMenus: contextMenus,
+    contributions: contributions,
+    item: function () { return contributions.find(function (entry) { return entry.id === 'dsh-session-manager.workspace.togglePin'; }); },
+    labels: function (target) {
+      const contribution = this.item();
+      return contribution === undefined ? [] : contribution.resolve(target).map(function (entry) { return entry.label; });
+    },
+  };
+}
+
+test('apply() offers 置顶工作区 on the host workspace menu and flips to 取消置顶', { skip: !built && 'lib/client.js is not built' }, function () {
+  const mod = boot();
+  const menu = menuHost();
+  const scope = host({ services: { contextMenus: menu.contextMenus } });
+  try {
+    mod.apply(scope.ctx);
+    const contribution = menu.item();
+    assert.ok(contribution !== undefined, 'the workspace menu should carry the pin toggle');
+    assert.equal(contribution.target, 'workspace');
+    assert.deepEqual(menu.labels({ workspaceId: 'ws-a', displayTitle: 'ws-a' }), ['置顶工作区']);
+    contribution.resolve({ workspaceId: 'ws-a' })[0].run();
+    // The same pin the quick bar reads: once set, the item offers the way back.
+    assert.deepEqual(menu.labels({ workspaceId: 'ws-a' }), ['取消置顶工作区']);
+    contribution.resolve({ workspaceId: 'ws-a' })[0].run();
+    assert.deepEqual(menu.labels({ workspaceId: 'ws-a' }), ['置顶工作区']);
+    // Nothing to pin means nothing to offer.
+    assert.deepEqual(contribution.resolve({}), []);
+    assert.deepEqual(contribution.resolve(undefined), []);
+  } finally { scope.dispose(); }
+});
+
+test('a workspace menu held by the previous incarnation is retried, not dropped', { skip: !built && 'lib/client.js is not built' }, async function () {
+  const mod = boot();
+  const menu = menuHost();
+  const held = { value: true };
+  const busy = {
+    register: function (input) {
+      if (held.value) throw new Error('Duplicate menu contribution: workspace/' + input.id);
+      return menu.contextMenus.register(input);
+    },
+  };
+  const scope = host({ services: { contextMenus: busy } });
+  try {
+    mod.apply(scope.ctx);
+    assert.equal(menu.item(), undefined);
+    held.value = false;
+    await new Promise(function (resolve) { setTimeout(resolve, 500); });
+    assert.ok(menu.item() !== undefined, 'the action lands once the old incarnation releases the id');
+  } finally { scope.dispose(); }
+});
+
+test('a host without the workspace menu service still gets every other surface', { skip: !built && 'lib/client.js is not built' }, function () {
+  const mod = boot();
+  const menu = menuHost();
+  const scope = host();
+  try {
+    mod.apply(scope.ctx);
+    assert.equal(menu.contributions.length, 0);
+    assert.deepEqual(seats(scope.registrations), [
+          'main#session-manager',
+      'main#session-manager.split',
+      'shell.overlay#session-manager.dock',
+      'shell.overlay#session-manager.dockfab',
+      'shell.overlay#session-manager.rollback',
+      'shell.overlay#session-manager.sessiondock',
+      'shell.overlay#session-manager.tabs',
+      'shell.overlay#session-manager.tree',
+      'sidebar.panellist#session-manager',
+    ]);
+  } finally { scope.dispose(); }
+});
+

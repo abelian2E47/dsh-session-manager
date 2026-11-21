@@ -8,4 +8,7 @@ test/*.png
 *.db
 test/demo.html
 test/quicknav-harness.html
+test/*-harness.html
 outputs/
+.local/
+.local-session.jsonl
