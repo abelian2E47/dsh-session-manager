@@ -73,13 +73,42 @@
 
 ### 安装
 
-打开你实际使用的 DSH 实例，在 **插件 → + 添加插件** 中粘贴插件发布包地址：
+三种方式，任选一种。发布包已上传到 GitHub Release，`latest` 指向上表版本。
+
+**1. 在 DSH 里添加（推荐）**
+
+打开你实际使用的 DSH 实例，在 **插件 → + 添加插件** 中粘贴发布包地址：
 
 ~~~text
 https://github.com/abelian2E47/dsh-session-manager/releases/latest/download/dsh-session-manager-1.4.0.tgz
 ~~~
 
 安装完成后重启 DSH，或等插件配置热重载生效。打开 Web GUI 后：左侧导航出现「会话雷达」，右侧边缘出现竖向雷达入口，顶部出现标签栏（固定会话后才有内容）。
+
+**2. 用 npm / pnpm 安装到项目里**
+
+~~~bash
+# pnpm（DSH 的 profile 就是 pnpm 管理的，直接可用）
+pnpm add https://github.com/abelian2E47/dsh-session-manager/releases/download/v1.4.0/dsh-session-manager-1.4.0.tgz
+pnpm add github:abelian2E47/dsh-session-manager#v1.4.0
+
+# npm 12 默认禁止 remote / git 依赖，需要显式放行
+npm install --allow-remote=all https://github.com/abelian2E47/dsh-session-manager/releases/download/v1.4.0/dsh-session-manager-1.4.0.tgz
+npm install --allow-git=all github:abelian2E47/dsh-session-manager#v1.4.0
+~~~
+
+装好后包本身导出宿主半边（`lib/index.js`，`name = 'session-manager'`）和浏览器半边（`lib/client.js`），随包带 `cordis.patch.yml`，不需要再构建。
+
+**3. 本地打包**
+
+~~~bash
+npm pack            # 生成 dsh-session-manager-1.4.0.tgz
+pnpm add ./dsh-session-manager-1.4.0.tgz
+~~~
+
+> **别直接 `npm i dsh-session-manager`**：npm 仓库里的同名包 `dsh-session-manager@0.7.11` 是另一个作者的另一个插件（`hkkz9522/dsh-session-manager`），装下来不会得到这个插件。本插件目前只通过 GitHub Release 分发；上面的地址都锁定了版本与 tag。
+
+校验和（SHA-256）：`285d28fa13c97803e51ce3582003adf455ebed81dd952f2abd81a8b763e0660e`
 
 ### 目录
 
@@ -122,11 +151,32 @@ A browser-like window system for parallel DSH sessions. A top tab strip pins the
 
 ### Install
 
-Add the release package in **Plugins → + Add plugin**:
+Three routes; the package is on GitHub Releases and `latest` points at that build.
+
+**1. Inside DSH (recommended)** — **Plugins → + Add plugin**, then paste:
 
 ~~~text
 https://github.com/abelian2E47/dsh-session-manager/releases/latest/download/dsh-session-manager-1.4.0.tgz
 ~~~
+
+**2. npm / pnpm** (DSH profiles are pnpm-managed, so pnpm needs no flags):
+
+~~~bash
+pnpm add https://github.com/abelian2E47/dsh-session-manager/releases/download/v1.4.0/dsh-session-manager-1.4.0.tgz
+pnpm add github:abelian2E47/dsh-session-manager#v1.4.0
+
+# npm 12 blocks remote/git deps by default: opt in explicitly
+npm install --allow-remote=all https://github.com/abelian2E47/dsh-session-manager/releases/download/v1.4.0/dsh-session-manager-1.4.0.tgz
+npm install --allow-git=all github:abelian2E47/dsh-session-manager#v1.4.0
+~~~
+
+The tarball ships both halves (`lib/index.js`, `lib/client.js`) and `cordis.patch.yml`; nothing is built on install.
+
+**3. Local build** — `npm pack` then `pnpm add ./dsh-session-manager-1.4.0.tgz`.
+
+> Do **not** run `npm i dsh-session-manager`: the registry package of that name (`0.7.11`) is a different plugin by another author (`hkkz9522/dsh-session-manager`). This plugin is distributed through GitHub Releases only; every URL above pins a version and tag.
+
+SHA-256: `285d28fa13c97803e51ce3582003adf455ebed81dd952f2abd81a8b763e0660e`
 
 Everything is stored in the browser's `localStorage` under `dsh.sessionRadar.v1.`.
 
