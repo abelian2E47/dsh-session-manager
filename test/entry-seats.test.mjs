@@ -138,7 +138,7 @@ function seatHost(seed = [], options = {}) {
       if (entries.some(function (entry) { return entry.name === registration.name && entry.cell === cellOf(registration); })) {
         throw new Error('slot "' + registration.name + '" already has an entry for "' + cellOf(registration) + '"');
       }
-      const entry = { name: registration.name, cell: cellOf(registration), key: registration.key, options: { key: registration.key, id: registration.id }, component: component };
+      const entry = { name: registration.name, cell: cellOf(registration), key: registration.key, options: { key: registration.key, id: registration.id }, children: registration.children, component: component };
       entries.push(entry);
       notify();
       return function () {
@@ -197,7 +197,7 @@ const seats = function (registrations) {
 
 test('the built bundle exposes the tree components', { skip: !built && 'lib/client.js is not built' }, function () {
   const components = boot().__components;
-  for (const name of ['SessionTree', 'SessionTreeSection', 'TreePanel', 'TreeFab', 'SplitWorkspace', 'PrefsSidebar']) {
+  for (const name of ['SessionTree', 'SessionTreeSection', 'TreePanel', 'SplitWorkspace', 'PrefsSidebar']) {
     assert.equal(typeof components[name], 'function', name + ' should be exported for the tests');
   }
 });
@@ -207,14 +207,16 @@ test('apply() seats both tree entries without the right Sidebar', { skip: !built
   const scope = host();
   try { mod.apply(scope.ctx); } finally { scope.dispose(); }
   assert.deepEqual(seats(scope.registrations), [
+      'conversation.session.header.utilities#session-manager.split',
       'main#session-manager',
     'main#session-manager.split',
     'shell.overlay#session-manager.dock',
     'shell.overlay#session-manager.dockfab',
+    'shell.overlay#session-manager.relay',
     'shell.overlay#session-manager.rollback',
     'shell.overlay#session-manager.sessiondock',
+    'shell.overlay#session-manager.switcher',
     'shell.overlay#session-manager.tabs',
-    'shell.overlay#session-manager.tree',
     'sidebar.panellist#session-manager',
   ]);
 });
@@ -286,6 +288,7 @@ test('apply() declares a browser-legal binding for every shortcut', { skip: !bui
       'sessionRadar.pinnedNext',
       'sessionRadar.pinnedPrev',
       'sessionRadar.split',
+      'sessionRadar.switcher',
       'sessionRadar.toggle',
     ]);
     for (const command of shortcuts.registered) {
@@ -293,6 +296,10 @@ test('apply() declares a browser-legal binding for every shortcut', { skip: !bui
       assert.ok(web !== undefined, command.id + ' should keep a browser binding');
       assert.ok(web.modifiers.includes('primary'), command.id + ' browser binding needs primary');
       assert.ok(web.modifiers.length > 1, command.id + ' browser binding needs a second modifier');
+      const desktop = command.defaults['desktop:windows'];
+      assert.ok(desktop !== undefined && desktop.modifiers.length >= 1, command.id + ' needs a desktop binding');
+      assert.ok(desktop.code === 'Tab' ? desktop.modifiers.includes('ctrl') : desktop.modifiers.includes('alt'),
+        command.id + ' desktop binding uses a single held modifier');
     }
     const pin = shortcuts.registered.find(function (command) { return command.id === 'sessionRadar.pinCurrent'; });
     assert.deepEqual(pin.defaults['desktop:windows'], { code: 'KeyP', modifiers: ['alt'] });
@@ -316,10 +323,12 @@ test('a host that refuses the browser binding still keeps the desktop shortcuts'
       'sessionRadar.pinCurrent',
       'sessionRadar.pinnedNext',
       'sessionRadar.pinnedPrev',
+      'sessionRadar.switcher',
     ]);
     for (const command of shortcuts.registered) {
       assert.equal(command.defaults['web:windows'], undefined);
-      assert.deepEqual(command.defaults['desktop:windows'].modifiers, ['alt']);
+      const modifiers = command.defaults['desktop:windows'].modifiers;
+      assert.deepEqual(modifiers, command.id === 'sessionRadar.switcher' ? ['ctrl'] : ['alt']);
     }
   } finally { scope.dispose(); }
 });
@@ -488,8 +497,13 @@ test('a healthy host seats the tree once, without collisions', function () {
     mod.apply(scope.ctx);
     assert.equal(tabs.types.length, 1);
     assert.equal(treeBodies(seat).length, 1);
-    assert.equal(seat.attempts.length, 10, 'nine entry seats plus the tab body, each registered once');
-    assert.equal(seat.entries.length, 10);
+    assert.equal(seat.attempts.length, 12, 'eleven entry seats plus the tab body, each registered once');
+    assert.equal(seat.entries.length, 12);
+    // Each pane mounts the host's own conversation component, so the board
+    // declares no child scope of its own any more.
+    const split = seat.entries.find(function (entry) { return entry.name === 'main' && entry.cell === 'session-manager.split'; });
+    assert.ok(split, 'the split panel is registered in main');
+    assert.deepEqual(Object.keys(split.children || {}), [], 'no child scope to bridge a shared input');
   } finally { scope.dispose(); }
   assert.equal(seat.entries.length, 0, 'unload releases every seat');
 });
@@ -525,6 +539,78 @@ test('tail refresh fills a burst larger than its page instead of skipping rounds
   } finally { controller.dispose(); }
 });
 
+
+test('the switcher floats what is running first, then the pinned sessions', function () {
+  const Controller = boot().__components.RadarController;
+  const controller = new Controller(host().ctx);
+  const now = Date.now();
+  const hour = 60 * 60 * 1000;
+  // Pinned (even if old), recently active, and one left alone for two days.
+  const rows = [
+    { id: 'pinB', running: false, title: '固定 B', updatedAt: now - 40 * hour },
+    { id: 'pinA', running: false, title: '固定 A', updatedAt: now - 50 * hour },
+    { id: 'fresh', running: false, title: '今天的', updatedAt: now - 2 * hour },
+    { id: 'run', running: true, title: '跑着的', updatedAt: now - 90 * hour },
+    { id: 'stale', running: false, title: '两天没动的', updatedAt: now - 48 * hour },
+  ];
+  for (const row of rows) {
+    controller.rows.set(row.id, row);
+    controller.ensureTelemetry(row);
+  }
+  controller.pinOrder = ['pinA', 'pinB'];
+  controller.pins = new Set(controller.pinOrder);
+  let opened = 0;
+  controller.openSession = function (id) { opened += 1; this.ui.selectedId = id; };
+  try {
+    controller.publish();
+    assert.equal(controller.switcher.open, false);
+    assert.equal(controller.stepSwitcher(1), true);
+    assert.deepEqual(controller.switcher.cards.map(function (card) { return card.id; }), ['run', 'pinA', 'pinB']);
+    assert.deepEqual(controller.switcher.cards.map(function (card) { return card.section; }), ['active', 'pinned', 'pinned']);
+    // A session that is not running and not pinned stays out of the quick
+    // switcher entirely, however recently it was touched.
+    assert.equal(controller.switcher.cards.some(function (card) { return card.id === 'stale'; }), false);
+    assert.equal(controller.switcher.cards.some(function (card) { return card.id === 'fresh'; }), false);
+    // Stepping walks the running session first, then crosses into the pinned ones.
+    assert.equal(controller.switcher.index, 0);
+    controller.advanceSwitcher(1);
+    assert.equal(controller.switcher.cards[controller.switcher.index].id, 'pinA');
+    assert.equal(controller.switcher.cards[controller.switcher.index].section, 'pinned');
+    controller.advanceSwitcher(1);
+    controller.advanceSwitcher(1);
+    assert.equal(controller.switcher.index, 0, 'wraps back to the running session');
+    assert.equal(controller.selectSwitcher('pinB'), true);
+    assert.equal(controller.commitSwitcher(), true);
+    assert.equal(opened, 1);
+    assert.equal(controller.ui.selectedId, 'pinB');
+    controller.stepSwitcher(1);
+    assert.equal(controller.cancelSwitcher(), true);
+    assert.equal(controller.switcher.open, false);
+    assert.equal(opened, 1);
+  } finally { controller.dispose(); }
+});
+
+test('a pane can be re-pointed at another session, which swaps instead of duplicating', function () {
+  const Controller = boot().__components.RadarController;
+  const controller = new Controller(host().ctx);
+  for (const id of ['a', 'b', 'c', 'd']) controller.rows.set(id, { id: id, running: false, title: id, updatedAt: 1 });
+  controller.prepareSession = function () {};
+  try {
+    controller.openSplit(['a', 'b', 'c']);
+    assert.deepEqual(controller.split.ids, ['a', 'b', 'c']);
+    // A fresh session takes the pane's place.
+    assert.equal(controller.setPaneSession('b', 'd'), true);
+    assert.deepEqual(controller.split.ids, ['a', 'd', 'c']);
+    // A session already on the board swaps with the target pane.
+    assert.equal(controller.setPaneSession('a', 'c'), true);
+    assert.deepEqual(controller.split.ids, ['c', 'd', 'a']);
+    // Reorder moves the pane, keeping the set.
+    assert.equal(controller.reorderPane('a', 'c'), true);
+    assert.deepEqual(controller.split.ids, ['a', 'c', 'd']);
+    assert.equal(controller.setPaneSession('missing', 'b'), false);
+    assert.equal(controller.reorderPane('a', 'nope'), false);
+  } finally { controller.dispose(); }
+});
 
 test('workspace chrome and archive policy persist through the real controller', function () {
   const Controller = boot().__components.RadarController;
@@ -634,16 +720,483 @@ test('a host without the workspace menu service still gets every other surface',
     mod.apply(scope.ctx);
     assert.equal(menu.contributions.length, 0);
     assert.deepEqual(seats(scope.registrations), [
-          'main#session-manager',
+          'conversation.session.header.utilities#session-manager.split',
+      'main#session-manager',
       'main#session-manager.split',
       'shell.overlay#session-manager.dock',
       'shell.overlay#session-manager.dockfab',
+      'shell.overlay#session-manager.relay',
       'shell.overlay#session-manager.rollback',
       'shell.overlay#session-manager.sessiondock',
+    'shell.overlay#session-manager.switcher',
       'shell.overlay#session-manager.tabs',
-      'shell.overlay#session-manager.tree',
-      'sidebar.panellist#session-manager',
+        'sidebar.panellist#session-manager',
     ]);
   } finally { scope.dispose(); }
 });
 
+
+
+/* ---- workspace chrome: card switcher, rings, dock pages, relay editor ---- */
+
+/** Every element whose class list contains the given class token. */
+function byClass(node, token) {
+  return collect(node, function (item) {
+    const name = item.props && item.props.className;
+    return typeof name === 'string' && name.split(/\s+/).indexOf(token) >= 0;
+  });
+}
+
+/** A snapshot the workspace components can render without a live controller. */
+function chromeSnapshot(over) {
+  return Object.assign({
+    entries: [], archivedEntries: [], pinnedIds: [], tabIds: [], autoTabIds: [],
+    relays: [], relayJournal: [], relayCatalog: [], ringStallMs: 600000,
+    prefs: {}, counts: {}, currentId: null,
+    split: { open: false, view: false, ids: [], focusId: '', colRatios: [], rowRatios: [] },
+    switcher: { open: false, cards: [], index: 0 },
+    ui: { dockTab: 'active', relayEditor: { open: false, seed: null } },
+    tree: { sessionId: '', rounds: {} },
+  }, over || {});
+}
+
+function chromeController(snapshot, extra) {
+  return Object.assign({
+    subscribe: function () { return noop; },
+    getSnapshot: function () { return snapshot; },
+    openSession: noop, togglePin: noop, setDockTab: noop, setDockOpen: noop,
+    openOverview: noop, openTreeIn: noop, showSplit: noop, hideSplit: noop,
+    addToSplit: noop, focusPane: noop, toggleDock: noop, reorderPin: noop,
+    closeRelayEditor: noop, upsertRelay: noop, removeRelay: noop, runRelayNow: noop,
+    toggleRelay: noop, loadRelayCatalog: noop, openRelayEditor: noop,
+  }, extra || {});
+}
+
+
+test('the switcher floats a veil of cards that say run, stalled and review', function () {
+  const parts = boot().__components;
+  const capturedAt = Date.now();
+  const cards = [
+    { id: 'a', title: '跑着的', section: 'active', active: true, ring: 'run', running: true, turnTimeMs: 65000, tokens: 1200, turns: 3, capturedAt: capturedAt },
+    { id: 'b', title: '卡住的', section: 'active', active: true, ring: 'stalled', running: true, turnTimeMs: 900000, tokens: 900, turns: 2, capturedAt: capturedAt },
+    { id: 'c', title: '等你验收', section: 'pinned', pinned: true, ring: 'review', running: false, turnTimeMs: 30000, tokens: 400, turns: 1, capturedAt: capturedAt },
+  ];
+  const controller = chromeController(chromeSnapshot({ switcher: { open: true, cards: cards, index: 0 } }));
+  const view = parts.SessionSwitcher({ controller: controller });
+  assert.equal(byClass(view, 'dsr-switcher__veil').length, 1);
+  const rendered = byClass(view, 'dsr-scard');
+  assert.equal(rendered.length, 3);
+  assert.deepEqual(rendered.map(function (card) { return card.props['data-ring']; }), ['run', 'stalled', 'review']);
+  assert.deepEqual(byClass(view, 'dsr-scard__lamp').map(function (lamp) { return lamp.props['data-ring']; }), ['run', 'stalled', 'review']);
+  assert.deepEqual(byClass(view, 'dsr-scard__section').map(treeText), ['正在活跃运行中 / 等你处理 / 等你验收', '已固定按标签栏顺序']);
+  assert.match(rendered[0].props.className, /is-active/);
+  const first = treeText(rendered[0]);
+  assert.match(first, /跑着的/);
+  // The clock is its own component: the tree carries the figure it was given.
+  const clocks = collect(rendered[0], function (node) { return node.type === parts.SwitcherClock; });
+  assert.equal(clocks.length, 1);
+  assert.equal(clocks[0].props.ms, 65000);
+  assert.equal(clocks[0].props.running, true);
+});
+
+
+test('the tab strip lights what runs and rings what waits for review', function () {
+  const parts = boot().__components;
+  const entries = [
+    { id: 'run', title: '跑着的', running: true, status: 'running', updatedAt: 3, turn: 2, tokenTotal: 10 },
+    { id: 'wait', title: '等你验收', running: false, status: 'idle', unread: true, updatedAt: 2, turn: 1, tokenTotal: 5 },
+    { id: 'pin', title: '固定但闲着', running: false, status: 'idle', updatedAt: 1, turn: 0, tokenTotal: 0 },
+  ];
+  const controller = chromeController(chromeSnapshot({
+    entries: entries,
+    pinnedIds: ['run', 'wait', 'pin'],
+    tabIds: ['run', 'wait', 'pin'],
+    autoTabIds: ['run', 'wait'],
+    prefs: { tabBar: true },
+    currentId: 'run',
+  }));
+  const view = parts.WorkspaceTabs({ controller: controller });
+  const tabs = collect(view, function (node) { return Boolean(node.props) && node.props.role === 'tab'; });
+  assert.deepEqual(tabs.map(function (tab) { return tab.props['data-ring']; }), ['run', 'review', 'idle']);
+  assert.equal(byClass(tabs[0], 'dsr-tabbar__close').length, 0);
+  assert.equal(byClass(tabs[2], 'dsr-tabbar__close').length, 1);
+  assert.equal(byClass(tabs[0], 'dsr-tabbar__live').length, 1);
+  const working = byClass(view, 'dsr-tabbar__working');
+  assert.equal(working.length, 1);
+  assert.equal(treeText(working[0]), '1');
+});
+
+
+test('the dock keeps its last page and lists hand-offs on the relay page', function () {
+  const parts = boot().__components;
+  const relays = [{
+    id: 'r1', sourceId: 'a', mode: 'other', targetId: 'b', trigger: 'done',
+    handoff: true, prompt: '接着做', model: null, once: false, enabled: true, phase: 'idle', lastError: '',
+  }];
+  const controller = chromeController(chromeSnapshot({
+    entries: [
+      { id: 'a', title: '甲方', running: false, status: 'idle', updatedAt: 2 },
+      { id: 'b', title: '乙方', running: false, status: 'idle', updatedAt: 1 },
+    ],
+    relays: relays,
+    prefs: { dockOpen: true },
+    ui: { dockTab: 'relay', relayEditor: { open: false, seed: null } },
+  }));
+  const view = parts.SessionDock({ controller: controller });
+  // Each hand-off is its own component element; one row per relay, in order.
+  const rows = collect(view, function (node) { return node.type === parts.WsRelayRow; });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].props.relay.id, 'r1');
+  const row = parts.WsRelayRow(rows[0].props);
+  assert.match(treeText(row), /甲方/);
+  assert.match(treeText(row), /乙方/);
+  assert.match(treeText(row), /模型代写/);
+  const toggle = collect(row, function (node) { return Boolean(node.props) && node.props.checked !== undefined; });
+  assert.equal(toggle.length, 1);
+  assert.equal(toggle[0].props.checked, true, 'an enabled relay shows as on');
+  // The row's three actions are icon buttons now; their labels carry the words.
+  const actions = collect(row, function (node) { return Boolean(node.props) && typeof node.props['aria-label'] === 'string'; })
+    .map(function (node) { return node.props['aria-label']; });
+  assert.deepEqual(actions.filter(function (label) { return ['编辑', '立即跑', '删除'].includes(label); }), ['编辑', '立即跑', '删除']);
+  assert.match(treeText(view), /1 条接力/);
+});
+
+
+test('the relay editor offers trigger, target, handoff, prompt and the model picker', function () {
+  const parts = boot().__components;
+  const controller = chromeController(chromeSnapshot({
+    entries: [{ id: 'a', title: '甲方', running: false, status: 'idle', updatedAt: 2 }],
+    currentId: 'a',
+    relayCatalog: [{ id: 'p1', name: '服务商', models: [{ id: 'm1', name: '模型一', efforts: ['low', 'high'], defaultEffort: 'low' }] }],
+    ui: {
+      dockTab: 'active',
+      relayEditor: { open: true, seed: { sourceId: 'a', mode: 'self', trigger: 'done', prompt: '', enabled: true } },
+    },
+  }));
+  const view = parts.RelayDialog({ controller: controller });
+  const text = treeText(view);
+  const labels = ['触发会话', '什么时候跑', '下一棒交给', '让上一轮模型代写提示词', '下一棒用哪个模型', '保存接力'];
+  assert.equal(labels.length, 6);
+  labels.forEach(function (label) { assert.equal(text.indexOf(label) >= 0, true, 'missing ' + label); });
+  const area = collect(view, function (node) { return Boolean(node.props) && node.props.className === 'dsr-relay__textarea'; });
+  assert.equal(area.length, 1);
+  const save = collect(view, function (node) { return Boolean(node.props) && node.props.className === 'dsr-ws-primary'; });
+  assert.equal(save[0].props.disabled, true, 'an empty hand-off cannot be saved');
+});
+
+test('one click pins the session you are in, and says so', function () {
+  const parts = boot().__components;
+  const snapshot = function (pinnedIds) {
+    return chromeSnapshot({
+      entries: [
+        { id: 'run', title: '跑着的', running: true, status: 'running', updatedAt: 3 },
+        { id: 'wait', title: '等你验收', running: false, status: 'idle', unread: true, updatedAt: 2 },
+      ],
+      pinnedIds: pinnedIds,
+      prefs: { pinnedFab: true },
+      currentId: 'run',
+    });
+  };
+  const calls = [];
+  const loose = chromeController(snapshot(['wait']), { togglePin: function (id) { calls.push(id); } });
+  const view = parts.PinCurrentButton({ controller: loose });
+  assert.equal(byClass(view, 'dsr-pinfab').length, 1);
+  assert.equal(byClass(view, 'dsr-pinfab')[0].props['data-pinned'], 'false');
+  assert.match(byClass(view, 'dsr-pinfab')[0].props.title, /固定当前会话/);
+  assert.equal(treeText(byClass(view, 'dsr-pinfab__badge')[0]), '1');
+  // The lamp follows the pins, not the session being read: only "wait" is pinned here.
+  assert.equal(byClass(view, 'dsr-pinfab__pulse')[0].props['data-tone'], 'review');
+  byClass(view, 'dsr-pinfab')[0].props.onClick();
+  assert.deepEqual(calls, ['run']);
+
+  const kept = parts.PinCurrentButton({ controller: chromeController(snapshot(['run', 'wait'])) });
+  assert.equal(byClass(kept, 'dsr-pinfab')[0].props['data-pinned'], 'true');
+  assert.match(byClass(kept, 'dsr-pinfab')[0].props.title, /取消固定/);
+  assert.equal(treeText(byClass(kept, 'dsr-pinfab__badge')[0]), '2');
+  assert.equal(byClass(kept, 'dsr-pinfab__pulse')[0].props['data-tone'], 'run');
+
+  const nowhere = parts.PinCurrentButton({ controller: chromeController(chromeSnapshot({ entries: [], currentId: '', prefs: { pinnedFab: true } })) });
+  assert.equal(nowhere, null, 'no current session means no button');
+});
+
+/* ---- session chrome contract --------------------------------------------- */
+
+/** Every element in a fake-React tree, depth first. */
+function collect(node, predicate, out = []) {
+  if (node === null || node === undefined || node === false) return out;
+  if (Array.isArray(node)) { for (const item of node) collect(item, predicate, out); return out; }
+  if (typeof node !== 'object') return out;
+  if (predicate(node)) out.push(node);
+  if (node.props) collect(node.props.children, predicate, out);
+  return out;
+}
+
+function treeText(node) {
+  if (node === null || node === undefined || node === false) return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(treeText).join('');
+  return node.props ? treeText(node.props.children) : '';
+}
+
+test('the split board never folds the workspace column', function () {
+  const Controller = boot().__components.RadarController;
+  let toggles = 0;
+  globalThis.document.querySelector = function () { return { getBoundingClientRect: function () { return { width: 320 }; } }; };
+  const scope = host();
+  scope.ctx.layout = { selectPanel: noop, toggleSidebar: function () { toggles += 1; } };
+  const controller = new Controller(scope.ctx);
+  for (const id of ['a', 'b']) controller.rows.set(id, { id: id, running: false, title: id, updatedAt: 1 });
+  controller.prepareSession = function () {};
+  try {
+    assert.equal(controller.prefs.splitAutoCollapse, undefined, 'the fold preference is gone');
+    controller.openSplit(['a', 'b']);
+    assert.equal(controller.showSplit(), true);
+    // Opening, closing and the board's own unmount all leave the column alone:
+    // the reader's sidebar width is not the board's business any more.
+    controller.hideSplit();
+    controller.noteSplitView(false);
+    assert.equal(toggles, 0, 'nothing folds the left column');
+  } finally { controller.dispose(); }
+});
+
+test('split ratios persist with the board and reset to equal', function () {
+  const Controller = boot().__components.RadarController;
+  const controller = new Controller(host().ctx);
+  try {
+    controller.setSplitRatios('cols', [0.7, 0.3]);
+    controller.setSplitRatios('rows', [0.6, 0.4]);
+    const second = new Controller(host().ctx);
+    try {
+      assert.deepEqual(second.split.colRatios, [0.7, 0.3]);
+      assert.deepEqual(second.split.rowRatios, [0.6, 0.4]);
+      assert.equal(second.resetSplitLayout(), true);
+      assert.deepEqual(second.split.colRatios, []);
+      assert.equal(second.resetSplitLayout(), false);
+    } finally { second.dispose(); }
+  } finally { controller.dispose(); }
+});
+
+test('the settings sheet has four sections and no card appearance controls', function () {
+  const parts = boot().__components;
+  const controller = { setPref: noop, setDockOpen: noop, setDockWidth: noop, showSplit: noop, resetSplitLayout: noop };
+  const view = parts.PrefsSidebar({ controller: controller, prefs: { defaultRange: '7d' }, state: { split: {} } });
+  const text = treeText(view);
+  assert.doesNotMatch(text, /卡片外观|卡片纹理|底色/);
+  const tabs = collect(view, function (node) { return node.props && node.props.role === 'tab'; });
+  assert.deepEqual(tabs.map(function (tab) { return treeText(tab); }), ['范围', '分屏', '归档', '显示']);
+});
+
+test('the radar keeps no floating rail', function () {
+  const parts = boot().__components;
+  const controller = {
+    subscribe: function () { return noop; },
+    getSnapshot: function () {
+      return {
+        ui: { open: false, tab: 'live', query: '', selectedId: null, searchStatus: 'idle' },
+        prefs: {}, entries: [], archivedEntries: [], counts: { active: 0, waiting: 0, unread: 0, pinned: 0 },
+        split: {}, switcher: { open: false, cards: [], index: 0 }, streaming: 'idle', phase: 'ready',
+      };
+    },
+  };
+  assert.equal(parts.Dock({ controller: controller }), null);
+});
+
+test('the split board lays out draggable dividers from the stored ratios', function () {
+  const parts = boot().__components;
+  const entries = ['a', 'b', 'c'].map(function (id, index) {
+    return { id: id, title: id.toUpperCase(), running: false, status: 'idle', updatedAt: 3 - index };
+  });
+  const controller = {
+    subscribe: function () { return noop; },
+    getSnapshot: function () {
+      return {
+        entries: entries, archivedEntries: [], pinnedIds: [], tree: { rounds: {} },
+        split: { open: true, view: true, ids: ['a', 'b', 'c'], focusId: 'a', solo: '', columns: 3, colRatios: [0.6, 0.2, 0.2], rowRatios: [] },
+        prefs: {}, counts: {}, switcher: { open: false, cards: [], index: 0 },
+      };
+    },
+    noteSplitView: noop, focusPane: noop, addToSplit: noop, hideSplit: noop,
+    setSplitRatios: noop, resetSplitLayout: noop, setSplitColumns: noop, openSession: noop, openTreeIn: noop,
+    ensureRounds: noop, removeFromSplit: noop, toggleSolo: noop, closeSplit: noop, showSplit: noop,
+  };
+  const view = parts.SplitWorkspace({ controller: controller, live: null });
+  const dividers = collect(view, function (node) { return String(node.props && node.props.className || '').includes('dsr-split__divider'); });
+  assert.equal(dividers.length, 2, 'one divider between each pair of columns');
+  const grid = collect(view, function (node) { return String(node.props && node.props.className || '').includes('dsr-split__grid'); })[0];
+  assert.match(grid.props.style['--dsr-track-cols'], /^minmax\(0px, 0\.6000fr\) 14px minmax\(0px, 0\.2000fr\) 14px minmax\(0px, 0\.2000fr\)$/);
+  const panes = collect(view, function (node) { return node.props && node.props['data-dsr-pane'] === undefined && node.props.column !== undefined; });
+  assert.deepEqual(panes.map(function (pane) { return pane.props.column; }), [0, 1, 2]);
+  assert.deepEqual(panes.map(function (pane) { return pane.props.row; }), [0, 0, 0]);
+});
+
+test('sub-agent traces are kept out of the rounds and get their own section', function () {
+  const parts = boot().__components;
+  const helpers = boot().__treeHelpers;
+  const node = function (id, kind, kids, turnIndex) {
+    return { id: id, kind: kind, title: id, entry: { id: id, title: id }, children: kids || [], turnIndex: turnIndex || 0, atSeq: 0, current: id === 'a', record: null };
+  };
+  const root = node('a', 'root', [node('b', 'fork', [], 1), node('c', 'subagent', [])]);
+  const forest = { rootId: 'a', currentId: 'a', root: root, path: ['a'], total: 3, forks: 1, subagents: 1 };
+
+  const traces = helpers.treeSubagentTraces(root);
+  assert.equal(traces.length, 1);
+  assert.equal(traces[0].node.id, 'c');
+  assert.equal(traces[0].parent.id, 'a');
+  // Hidden ids drop out of the rounds; the fork still hangs where it was cut.
+  const index = helpers.treeChildIndex(root, [{ index: 1 }], new Set(['c']));
+  assert.deepEqual([...index.byTurn.get(1)].map(function (item) { return item.id; }), ['b']);
+  assert.equal(index.loose.length, 0);
+
+  const controller = {
+    setPref: function (key, value) { calls.push([key, value]); },
+    treeViews: new Map(), ensureRounds: noop, refreshRounds: noop, deleteBranch: noop,
+  };
+  const calls = [];
+  const state = {
+    entries: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }, { id: 'c', title: 'C' }],
+    archivedEntries: [], branches: {},
+    tree: { rounds: { a: { status: 'ready', turns: [{ index: 1 }] }, b: { status: 'ready', turns: [] }, c: { status: 'ready', turns: [] } } },
+    prefs: { treeSubagents: true },
+  };
+  const view = parts.SessionTree({ controller: controller, state: state, forest: forest, sessionId: 'a', variant: 'panel' });
+  const section = collect(view, function (item) { return item.props && item.props['data-dsr-subagents'] !== undefined; });
+  assert.equal(section.length, 1);
+  assert.match(treeText(section[0]), /子代理工作轨迹/);
+  const checkbox = collect(view, function (item) { return item.type === 'input' && item.props && item.props.type === 'checkbox'; })[0];
+  assert.equal(checkbox.props.checked, true);
+  checkbox.props.onChange({ target: { checked: false } });
+  assert.deepEqual(calls, [['treeSubagents', false]]);
+  // Hidden: the section keeps its switch and says so, and no trace body renders.
+  const off = parts.SessionTree({ controller: controller, state: { ...state, prefs: { treeSubagents: false } }, forest: forest, sessionId: 'a', variant: 'panel' });
+  assert.match(treeText(off), /子代理轨迹已隐藏/);
+  assert.equal(collect(off, function (item) { return item.props && item.props.checked === true; }).length, 0);
+});
+
+/* ---- relay engine: one round, one hand-off ------------------------------ */
+
+/** Let the relay's promise chain (deliver -> finish) run out. */
+function relayTick() {
+  return new Promise(function (resolve) { setImmediate(resolve); });
+}
+
+test('relay: a finished round fires once, then the one-shot turns itself off', async function () {
+  const RelayController = boot().__components.RadarController;
+  const controller = new RelayController(host().ctx);
+  const seen = [];
+  controller.remote = { session: {
+    prompt: async function (request) { seen.push({ kind: 'prompt', request: request }); return { ok: true }; },
+  } };
+  controller.telemetry.set('a', { turn: 3, phase: 'done', lastText: '', pendingCalls: {} });
+  controller.upsertRelay({
+    id: 'r1', sourceId: 'a', mode: 'self', trigger: 'done', prompt: '接着把剩下的用例补齐', once: true,
+  });
+  controller.fireRelays('a', 'done');
+  await relayTick();
+  assert.equal(seen.length, 1, 'the round delivered exactly one prompt');
+  assert.equal(seen[0].request.sessionId, 'a');
+  assert.equal(seen[0].request.content[0].text, '接着把剩下的用例补齐');
+  const relay = controller.relays[0];
+  assert.equal(relay.phase, 'done');
+  assert.equal(relay.enabled, false, 'a one-shot relay switches itself off');
+  controller.fireRelays('a', 'done');
+  await relayTick();
+  assert.equal(seen.length, 1, 'the same round never fires twice');
+  controller.dispose();
+});
+
+test('relay: "after I looked" waits for a round that actually ended', async function () {
+  const RelayController = boot().__components.RadarController;
+  const controller = new RelayController(host().ctx);
+  const seen = [];
+  controller.remote = { session: {
+    prompt: async function (request) { seen.push(request); return { ok: true }; },
+  } };
+  const telemetry = { turn: 2, phase: 'tool', lastText: '', pendingCalls: {}, unread: true };
+  controller.telemetry.set('a', telemetry);
+  controller.upsertRelay({ id: 'r2', sourceId: 'a', mode: 'self', trigger: 'review', prompt: '验收通过后接着做下一屏' });
+  controller.fireRelays('a', 'done');
+  await relayTick();
+  assert.equal(seen.length, 0, 'a done round does not fire a review relay');
+  controller.markRead('a');
+  await relayTick();
+  assert.equal(seen.length, 0, 'opening a session that is still working is not a review');
+  telemetry.phase = 'done';
+  telemetry.unread = true;
+  controller.markRead('a');
+  await relayTick();
+  assert.equal(seen.length, 1, 'the reviewed round fires it');
+  controller.dispose();
+});
+
+test('relay: handing off to another session switches its model first', async function () {
+  const RelayController = boot().__components.RadarController;
+  const controller = new RelayController(host().ctx);
+  const calls = [];
+  controller.remote = { session: {
+    prompt: async function (request) { calls.push({ kind: 'prompt', request: request }); return { ok: true }; },
+    selectModel: async function (request) { calls.push({ kind: 'model', request: request }); return { ok: true }; },
+  } };
+  controller.telemetry.set('a', { turn: 1, phase: 'done', lastText: '', pendingCalls: {} });
+  controller.upsertRelay({
+    id: 'r3', sourceId: 'a', mode: 'other', targetId: 'b', trigger: 'done',
+    prompt: '第 {turn} 轮结束了，接着做接口联调',
+    model: { provider: 'prov', model: 'mod', reasoningEffort: 'high' },
+  });
+  controller.fireRelays('a', 'done');
+  await relayTick();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].kind, 'model');
+  assert.equal(calls[0].request.sessionId, 'b');
+  assert.equal(calls[0].request.reasoningEffort, 'high');
+  assert.equal(calls[1].kind, 'prompt');
+  assert.equal(calls[1].request.sessionId, 'b', 'the prompt goes to the receiver, not the source');
+  assert.equal(calls[1].request.content[0].text, '第 1 轮结束了，接着做接口联调');
+  controller.dispose();
+});
+
+test('split board: pane spans claim two tracks and never overflow the grid', function () {
+  const { splitPaneLayout } = boot().__treeHelpers;
+  const plain = splitPaneLayout(['a', 'b', 'c', 'd'], 2, {});
+  assert.deepEqual(plain.panes.map(function (pane) { return [pane.id, pane.row, pane.col]; }), [['a', 0, 0], ['b', 0, 1], ['c', 1, 0], ['d', 1, 1]]);
+  assert.equal(plain.rows, 2);
+
+  const wide = splitPaneLayout(['a', 'b', 'c'], 2, { a: { c: 2, r: 1 } });
+  assert.deepEqual(wide.panes[0], { id: 'a', row: 0, col: 0, spanC: 2, spanR: 1 });
+  assert.deepEqual([wide.panes[1].row, wide.panes[1].col], [1, 0], 'the next pane drops under the wide one');
+  assert.equal(wide.rows, 2);
+
+  const tall = splitPaneLayout(['a', 'b', 'c'], 2, { a: { c: 2, r: 2 } });
+  assert.deepEqual(tall.panes.map(function (pane) { return [pane.id, pane.row, pane.col]; }), [['a', 0, 0], ['b', 2, 0], ['c', 2, 1]]);
+  assert.equal(tall.rows, 3, 'a two-row pane pushes the rest down a row');
+
+  // A narrow board clamps a wide pane back to one column instead of creating
+  // an implicit track the grid does not declare.
+  const narrow = splitPaneLayout(['a', 'b'], 1, { a: { c: 2, r: 1 } });
+  assert.equal(narrow.panes[0].spanC, 1);
+  assert.equal(narrow.rows, 2);
+});
+
+test('split board: the span toggle stores one pane size and resets with the layout', function () {
+  const BoardController = boot().__components.RadarController;
+  const controller = new BoardController(host().ctx);
+  try {
+    // No warm-up here: the span store is pure state, so the panes are assigned
+    // directly instead of going through addToSplit (which loads history).
+    controller.split.ids = ['a', 'b'];
+    controller.split.spans = {};
+    assert.equal(controller.setPaneSpan('zz', 'c'), false, 'an unknown pane is ignored');
+    assert.equal(controller.setPaneSpan('a', 'x'), false, 'only the two axes exist');
+    assert.equal(controller.setPaneSpan('a', 'c'), true);
+    assert.deepEqual(controller.split.spans, { a: { c: 2, r: 1 } });
+    controller.setPaneSpan('a', 'r');
+    assert.deepEqual(controller.split.spans, { a: { c: 2, r: 2 } });
+    controller.setPaneSpan('a', 'c');
+    controller.setPaneSpan('a', 'r');
+    assert.deepEqual(controller.split.spans, {}, 'back to one cell drops the entry entirely');
+    controller.setPaneSpan('b', 'c');
+    controller.removeFromSplit('b');
+    assert.deepEqual(controller.split.spans, {}, 'removing a pane forgets its size');
+  } finally {
+    controller.dispose();
+  }
+});

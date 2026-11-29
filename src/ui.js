@@ -10,6 +10,16 @@ function cx() {
   return Array.prototype.filter.call(arguments, Boolean).join(' ');
 }
 
+/**
+ * What a click on a session card, row or bar means: enter the conversation.
+ * Surfaces that cannot switch sessions (a read-only list) fall back to the
+ * detail panel. Detail is never lost — every surface also carries an eye button.
+ */
+function openOrDetail(props, id) {
+  if (typeof props.onOpen === 'function') props.onOpen(id);
+  else if (typeof props.onSelect === 'function') props.onSelect(id);
+}
+
 function useRadar(controller) {
   const subscribe = useCallback(callback => controller.subscribe(callback), [controller]);
   const read = useCallback(() => controller.getSnapshot(), [controller]);
@@ -137,6 +147,13 @@ function Icon(props) {
       break;
     case 'pin-filled':
       children = [h('path', { d: 'M5.2 2.2h5.6l-.9 3.2 2.1 2.2H4l2.1-2.2-.9-3.2Z', fill: 'currentColor' }), iconPath('M8 7.6v6.2')];
+      break;
+    // Pane sizing: two columns wide / two rows tall.
+    case 'wide':
+      children = [iconRect(2.2, 3.4, 11.6, 9.2, 1.4), iconPath('M8 3.4v9.2')];
+      break;
+    case 'tall':
+      children = [iconRect(3.4, 2.2, 9.2, 11.6, 1.4), iconPath('M3.4 8h9.2')];
       break;
     case 'lock':
       children = [iconRect(3.4, 6.8, 9.2, 7, 1.3), iconPath('M5.6 6.8V4.9a2.4 2.4 0 0 1 4.8 0v1.9'), iconPath('M8 9.7v1.8')];
@@ -303,8 +320,47 @@ function Icon(props) {
     case 'columns':
       children = [iconRect(2.2, 3, 11.6, 10, 1.4), iconPath('M8 3v10')];
       break;
+    // Small action glyphs the lists lean on instead of text buttons.
+    case 'play':
+      children = [iconPath('M5.4 3.4 12.4 8l-7 4.6V3.4Z')];
+      break;
+    case 'edit':
+      children = [iconPath('M11.1 2.6 13.4 4.9 5.6 12.7 2.6 13.4l.7-3 7.8-7.8Z')];
+      break;
+    case 'info':
+      children = [iconCircle(8, 8, 5.6), iconPath('M8 7.2v4'), iconPath('M8 4.9v.9')];
+      break;
     case 'eye':
       children = [iconPath('M1.8 8S4.3 3.9 8 3.9 14.2 8 14.2 8 11.7 12.1 8 12.1 1.8 8 1.8 8Z'), iconCircle(8, 8, 1.9)];
+      break;
+    case 'send':
+      children = [iconPath('M14 2 2.6 6.6l4.3 2.1 2.1 4.3z'), iconPath('M14 2 6.9 8.7')];
+      break;
+    case 'grip':
+      children = [
+        iconCircle(6, 5, 1.1, { fill: 'currentColor', stroke: 'none', key: 'a' }),
+        iconCircle(10, 5, 1.1, { fill: 'currentColor', stroke: 'none', key: 'b' }),
+        iconCircle(6, 8, 1.1, { fill: 'currentColor', stroke: 'none', key: 'c' }),
+        iconCircle(10, 8, 1.1, { fill: 'currentColor', stroke: 'none', key: 'd' }),
+        iconCircle(6, 11, 1.1, { fill: 'currentColor', stroke: 'none', key: 'e' }),
+        iconCircle(10, 11, 1.1, { fill: 'currentColor', stroke: 'none', key: 'f' }),
+      ];
+      break;
+    case 'relay':
+      children = [
+        iconPath('M2.8 6.6a5.3 5.3 0 0 1 9-3.1', { key: 'a' }),
+        iconPath('M13.2 9.4a5.3 5.3 0 0 1-9 3.1', { key: 'b' }),
+        iconPath('M11.9 2.2v3.3H8.6', { key: 'c' }),
+        iconPath('M4.1 13.8v-3.3h3.3', { key: 'd' }),
+      ];
+      break;
+    case 'radar':
+      children = [
+        iconCircle(8, 8, 5.6, { key: 'a' }),
+        iconCircle(8, 8, 2.4, { key: 'b' }),
+        iconPath('M8 8 12.1 4.6', { key: 'c' }),
+        iconCircle(8, 8, 0.9, { fill: 'currentColor', stroke: 'none', key: 'd' }),
+      ];
       break;
     default:
       children = [iconCircle(8, 8, 4.8)];
@@ -527,10 +583,10 @@ function SessionRow(props) {
       type: 'button',
       className: 'dsr-row-main',
       key: 'main',
-      onClick: function () { props.onSelect(entry.id); },
+      onClick: function () { openOrDetail(props, entry.id); },
       onDoubleClick: function () { if (typeof props.onOpenFull === 'function') props.onOpenFull(entry.id); },
-      title: '查看详情：' + entry.title + '（双击全屏）',
-      'aria-label': '查看会话详情 ' + entry.title + (entry.unread ? '（最近完成，尚未验收）' : ''),
+      title: '进入会话：' + entry.title + '（双击看详情全屏）',
+      'aria-label': '进入会话 ' + entry.title + (entry.unread ? '（最近完成，尚未验收）' : ''),
     }, [
       h('span', { className: 'dsr-dot', key: 'dot', 'aria-hidden': 'true' }),
       h('span', { className: 'dsr-row-body', key: 'body' }, [
@@ -571,27 +627,12 @@ function SessionRow(props) {
       props.onSplit ? h(IconButton, { key: 'split', name: entry.split ? 'split-focus' : 'split', label: entry.split ? '从分屏移除' : '加入分屏监控', active: entry.split === true, onClick: function () { props.onSplit(entry.id); } }) : null,
       props.onProtect ? h(IconButton, { key: 'protect', name: 'lock', label: entry.protected ? '取消保护' : '保护：不自动归档、不自动删除', active: entry.protected === true, onClick: function () { props.onProtect(entry.id); } }) : null,
       props.onPin ? h(IconButton, { key: 'pin', name: entry.pinned ? 'pin-filled' : 'pin', label: entry.pinned ? '取消固定' : '固定到标签栏', active: entry.pinned, onClick: function () { props.onPin(entry.id); } }) : null,
-      props.onOpen ? h(IconButton, { key: 'open', name: 'arrow-right', label: '直接进入会话', onClick: function () { props.onOpen(entry.id); } }) : null,
+      props.onSelect ? h(IconButton, { key: 'detail', name: 'eye', label: '打开侧边详情', onClick: function () { props.onSelect(entry.id); } }) : null,
     ]),
   ]);
 }
 
-const CARD_TINTS = [
-  { value: 'auto', label: '主题', swatch: 'linear-gradient(135deg, var(--dsr-bg) 0 50%, var(--dsr-soft) 50% 100%)' },
-  { value: 'sand', label: '暖砂', swatch: 'color-mix(in srgb, var(--dsr-bg) 45%, var(--dsr-amber) 55%)' },
-  { value: 'mist', label: '雾青', swatch: 'color-mix(in srgb, var(--dsr-bg) 45%, var(--dsr-accent) 55%)' },
-  { value: 'sage', label: '苔绿', swatch: 'color-mix(in srgb, var(--dsr-bg) 45%, var(--dsr-green) 55%)' },
-];
-
-const CARD_TEXTURES = [
-  { value: 'none', label: '无' },
-  { value: 'paper', label: '纸纹' },
-  { value: 'dots', label: '点阵' },
-  { value: 'glass', label: '毛玻璃' },
-];
-
 const PREF_TABS = [
-  { value: 'appearance', label: '外观', icon: 'spark' },
   { value: 'scope', label: '范围', icon: 'calendar' },
   { value: 'split', label: '分屏', icon: 'split' },
   { value: 'archive', label: '归档', icon: 'archive' },
@@ -599,7 +640,7 @@ const PREF_TABS = [
 ];
 
 function PrefsSidebar(props) {
-  const [tab, setTab] = useState('appearance');
+  const [tab, setTab] = useState('scope');
   const prefs = props.prefs || {};
   const controller = props.controller;
   const [stallDraft, setStallDraft] = useState(String(normalizeStallMinutes(prefs.stallMinutes)));
@@ -616,37 +657,6 @@ function PrefsSidebar(props) {
   };
   const close = props.onClose;
   const defaultRange = prefs.defaultRange || '7d';
-  const appearance = h('div', { className: 'dsr-settings__section', key: 'appearance' }, [
-    h('div', { className: 'dsr-settings__section-head', key: 'head' }, [
-      h('span', { className: 'dsr-settings__section-title', key: 't' }, '卡片外观'),
-      h('span', { className: 'dsr-settings__badge', key: 'b' }, '总览页'),
-    ]),
-    h('p', { className: 'dsr-settings__note', key: 'note' }, '只影响总览页的会话卡片；悬浮雷达保持轻量列表。'),
-    h('div', { className: 'dsr-settings__label', key: 'tint-label' }, '底色'),
-    h('div', { className: 'dsr-swatches', key: 'tints', role: 'group', 'aria-label': '卡片底色' }, CARD_TINTS.map(function (item) {
-      const active = (prefs.cardTint || 'sand') === item.value;
-      return h('button', {
-        type: 'button', key: item.value, className: cx('dsr-swatch', active && 'is-active'),
-        title: '卡片底色：' + item.label, 'aria-pressed': active,
-        onClick: function () { set('cardTint', item.value); },
-      }, [
-        h('span', { className: 'dsr-swatch__dot', key: 'dot', style: { background: item.swatch } }),
-        h('span', { className: 'dsr-swatch__label', key: 'label' }, item.label),
-      ]);
-    })),
-    h('div', { className: 'dsr-settings__label', key: 'texture-label' }, '纹理'),
-    h('div', { className: 'dsr-textures', key: 'textures', role: 'group', 'aria-label': '卡片纹理' }, CARD_TEXTURES.map(function (item) {
-      const active = (prefs.cardTexture || 'paper') === item.value;
-      return h('button', {
-        type: 'button', key: item.value, className: cx('dsr-texture-option', active && 'is-active'),
-        title: '卡片纹理：' + item.label, 'aria-pressed': active,
-        onClick: function () { set('cardTexture', item.value); },
-      }, [
-        h('span', { className: 'dsr-texture-option__preview', key: 'preview', 'data-texture': item.value }),
-        h('span', { className: 'dsr-texture-option__label', key: 'label' }, item.label),
-      ]);
-    })),
-  ]);
   const scope = h('div', { className: 'dsr-settings__section', key: 'scope' }, [
     h('div', { className: 'dsr-settings__section-head', key: 'head' }, [
       h('span', { className: 'dsr-settings__section-title', key: 't' }, '默认时间范围'),
@@ -664,10 +674,6 @@ function PrefsSidebar(props) {
   ]);
   const display = h('div', { className: cx('dsr-settings__section', 'dsr-ws-settings'), key: 'display' }, [
     h('span', { className: 'dsr-ws-group__title', key: 'title' }, [h(Icon, { name: 'settings', size: 12, key: 'i' }), h('span', { key: 'x' }, '显示与提醒')]),
-    h(WsSettingRow, {
-      key: 'rail', icon: 'pulse', title: '右侧雷达入口', sub: '常驻的会话雷达按钮',
-      children: h(WsSwitch, { checked: prefs.showRail !== false, onChange: function (value) { set('showRail', value); } }),
-    }),
     h(WsSettingRow, {
       key: 'subagents', icon: 'agent', title: '显示子会话', sub: '把子代理会话一起列出来',
       children: h(WsSwitch, { checked: prefs.includeSubagents !== false, onChange: function (value) { set('includeSubagents', value); } }),
@@ -716,17 +722,16 @@ function PrefsSidebar(props) {
   // navigation strip has been replaced by the browser-style tab bar.
   const splitSettings = h(SplitSettings, { key: 'split', controller: controller, prefs: prefs, state: props.state || {} });
   const archiveSettings = h(ArchiveSettings, { key: 'archive', controller: controller, prefs: prefs, state: props.state || {} });
-  const content = tab === 'scope' ? scope
-    : tab === 'split' ? splitSettings
-      : tab === 'archive' ? archiveSettings
-        : tab === 'display' ? display
-          : appearance;
+  const content = tab === 'split' ? splitSettings
+    : tab === 'archive' ? archiveSettings
+      : tab === 'display' ? display
+        : scope;
   return h('div', { className: cx('dsr-settings', props.variant && 'dsr-settings--' + props.variant) }, [
     h('header', { className: 'dsr-settings__head', key: 'head' }, [
       h('span', { className: 'dsr-settings__mark', key: 'mark' }, h(Icon, { name: 'settings', size: 15 })),
       h('div', { className: 'dsr-settings__headcopy', key: 'copy' }, [
         h('h2', { className: 'dsr-settings__title', key: 'title' }, '设置'),
-        h('p', { className: 'dsr-settings__sub', key: 'sub' }, '外观 · 范围 · 分屏 · 归档'),
+        h('p', { className: 'dsr-settings__sub', key: 'sub' }, '范围 · 分屏 · 归档 · 显示'),
       ]),
       close ? h(IconButton, { key: 'close', name: 'close', label: '关闭设置', onClick: close }) : null,
     ]),
@@ -778,141 +783,6 @@ function SearchResultsPanel(props) {
   ]);
 }
 
-function readSurfacePos(prefs, key) {
-  const value = prefs && prefs[key];
-  if (!value || typeof value !== 'object') return null;
-  const x = Number(value.x);
-  const y = Number(value.y);
-  return Number.isFinite(x) && Number.isFinite(y) ? { x: x, y: y } : null;
-}
-
-function applySurfacePosition(surface, pos, anchor) {
-  if (!surface) return;
-  if (pos) {
-    const rect = surface.getBoundingClientRect();
-    const width = rect.width;
-    const height = rect.height;
-    if (anchor === 'right') {
-      surface.style.left = 'auto';
-      surface.style.right = Math.max(0, window.innerWidth - pos.x - width) + 'px';
-    } else {
-      surface.style.left = Math.max(0, Math.min(pos.x, window.innerWidth - width)) + 'px';
-      surface.style.right = 'auto';
-    }
-    surface.style.top = Math.max(0, Math.min(pos.y, window.innerHeight - height)) + 'px';
-    surface.style.bottom = 'auto';
-    surface.style.transform = '';
-  } else {
-    surface.style.left = '';
-    surface.style.top = '';
-    surface.style.right = '';
-    surface.style.bottom = '';
-    surface.style.transform = '';
-  }
-}
-
-function useSurfaceDrag(name, controller, prefs, surfaceRef, anchor) {
-  const dragRef = useRef(null);
-  const suppressRef = useRef(0);
-  const pos = readSurfacePos(prefs, name);
-  const attach = useCallback(function (node) {
-    surfaceRef.current = node;
-    if (node) applySurfacePosition(node, pos, anchor);
-  }, [surfaceRef, pos && pos.x, pos && pos.y, anchor]);
-  useEffect(function () {
-    if (surfaceRef.current) applySurfacePosition(surfaceRef.current, pos, anchor);
-  }, [surfaceRef, pos && pos.x, pos && pos.y, anchor]);
-  const onPointerDown = function (event) {
-    if (event.button !== undefined && event.button !== 0) return;
-    const surface = surfaceRef.current;
-    const handle = event.currentTarget;
-    if (!surface || !handle) return;
-    const rect = surface.getBoundingClientRect();
-    surface.style.width = rect.width + 'px';
-    surface.classList.add('is-dragging');
-    dragRef.current = {
-      pointerId: event.pointerId,
-      handle: handle,
-      startX: event.clientX,
-      startY: event.clientY,
-      originX: rect.left,
-      originY: rect.top,
-      width: rect.width,
-      height: rect.height,
-      moved: false,
-      x: rect.left,
-      y: rect.top,
-    };
-    try { handle.setPointerCapture(event.pointerId); } catch (error) { /* pointer capture is best-effort */ }
-  };
-  const onPointerMove = function (event) {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const dx = event.clientX - drag.startX;
-    const dy = event.clientY - drag.startY;
-    if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
-    const surface = surfaceRef.current;
-    if (!surface) return;
-    const liveRect = surface.getBoundingClientRect();
-    if (!drag.moved) {
-      drag.moved = true;
-      if (liveRect.width !== drag.width || liveRect.left !== drag.originX || liveRect.top !== drag.originY) {
-        drag.originX = liveRect.left;
-        drag.originY = liveRect.top;
-      }
-      surface.classList.add('is-dragging');
-      surface.style.transition = 'none';
-    }
-    drag.width = Math.max(drag.width, liveRect.width);
-    drag.height = Math.max(drag.height, liveRect.height);
-    const maxX = Math.max(0, window.innerWidth - drag.width);
-    const maxY = Math.max(0, window.innerHeight - drag.height);
-    drag.x = Math.min(maxX, Math.max(0, drag.originX + dx));
-    drag.y = Math.min(maxY, Math.max(0, drag.originY + dy));
-    surface.style.left = drag.x + 'px';
-    surface.style.top = drag.y + 'px';
-    surface.style.right = 'auto';
-    surface.style.bottom = 'auto';
-    surface.style.transform = 'none';
-    if (event.cancelable) event.preventDefault();
-  };
-  const finish = function (event) {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const surface = surfaceRef.current;
-    if (drag.moved) {
-      suppressRef.current = Date.now() + 400;
-      if (controller && typeof controller.setPref === 'function') {
-        controller.setPref(name, { x: Math.round(drag.x), y: Math.round(drag.y) });
-      }
-      if (surface) applySurfacePosition(surface, { x: Math.round(drag.x), y: Math.round(drag.y) }, anchor);
-    }
-    if (surface) {
-      surface.classList.remove('is-dragging');
-      surface.style.transition = '';
-      surface.style.transform = '';
-      surface.style.width = '';
-    }
-    try { drag.handle.releasePointerCapture(event.pointerId); } catch (error) { /* pointer capture is best-effort */ }
-    dragRef.current = null;
-  };
-  const consumeDrag = function () {
-    if (Date.now() < suppressRef.current) {
-      suppressRef.current = 0;
-      return true;
-    }
-    return false;
-  };
-  return {
-    attach: attach,
-    onPointerDown: onPointerDown,
-    onPointerMove: onPointerMove,
-    onPointerUp: finish,
-    onPointerCancel: finish,
-    consumeDrag: consumeDrag,
-  };
-}
-
 function DockFooter(props) {
   const state = props.state;
   return h('div', { className: 'dsr-dock__foot' }, [
@@ -929,8 +799,6 @@ function Dock(props) {
   const state = useRadar(controller);
   const now = useNow(1000);
   const inputRef = useRef(null);
-  const railRef = useRef(null);
-  const railDrag = useSurfaceDrag('railPos', controller, state.prefs, railRef);
   const open = state.ui.open;
   useShortcutFallback(controller);
   useEffect(function () {
@@ -955,37 +823,10 @@ function Dock(props) {
     window.addEventListener('keydown', keydown, true);
     return function () { window.removeEventListener('keydown', keydown, true); };
   }, [open, state.ui.selectedId, state.detailFull, controller]);
-  if (!open) {
-    const working = state.counts.active + state.counts.waiting;
-    const railVisible = state.prefs.showRail !== false;
-    return h(Fragment, null, [
-      railVisible ? h('button', {
-        type: 'button',
-        ref: railDrag.attach,
-        className: 'dsr-rail',
-        key: 'rail',
-        'data-glyph-external': '',
-        'aria-label': '打开会话雷达',
-        'aria-expanded': false,
-        'aria-controls': 'dsr-dock',
-        title: '会话雷达 · Ctrl+Alt+Shift+R · 拖动调整位置',
-        onPointerDown: railDrag.onPointerDown,
-        onPointerMove: railDrag.onPointerMove,
-        onPointerUp: railDrag.onPointerUp,
-        onPointerCancel: railDrag.onPointerCancel,
-        onClick: function () {
-          if (railDrag.consumeDrag()) return;
-          controller.open();
-        },
-      }, [
-        working > 0 ? h('span', { className: 'dsr-rail__unread', key: 'live', 'aria-hidden': 'true' }) : null,
-        h('span', { className: 'dsr-rail__glyph', key: 'glyph' }, h(RadarGlyph, { size: 22, active: working > 0 })),
-        h('span', { className: cx('dsr-rail__count', working > 0 && 'has-work'), key: 'count', title: '运行中与等待中的会话' }, String(working)),
-        h('span', { className: 'dsr-rail__label', key: 'label' }, '雷达'),
-        state.counts.unread > 0 ? h('span', { className: 'dsr-sr-only', key: 'sr' }, state.counts.unread + ' 个会话最近完成，尚未验收') : null,
-      ]) : null,
-    ]);
-  }
+  // The dock is the radar's only surface: no floating rail to drag around, no
+  // button parked over the conversation. It opens from the Sidebar entry, the
+  // keyboard shortcut or the settings sheet.
+  if (!open) return null;
   const filtered = filterEntries(state.entries, state.ui.query);
   const recent = sortEntries(filtered, 'recent');
   const pinned = recent.filter(function (entry) { return entry.pinned; });
@@ -1301,20 +1142,38 @@ function onTreePath(forest, id) {
 }
 
 /** The child branches of one session, keyed by the round they were cut from. */
-function treeChildIndex(node, turns) {
+function treeChildIndex(node, turns, hiddenSubagents) {
   const byTurn = new Map();
   const loose = [];
+  const turnIds = new Set(turns.map(turn => Number(turn.index)));
   for (const kid of Array.isArray(node.children) ? node.children : []) {
+    // Sub-agent traces live in their own section below the tree, not among the
+    // rounds they were spawned from.
+    if (kid.kind === 'subagent' && hiddenSubagents && hiddenSubagents.has(kid.id)) continue;
     const index = Number(kid.turnIndex) > 0 ? Number(kid.turnIndex) : roundIndexForSeq(turns, kid.atSeq);
-    const match = index > 0
-      ? turns.find(function (turn) { return Number(turn.index) === index; })
-      : undefined;
-    if (match === undefined) { loose.push(kid); continue; }
+    if (!turnIds.has(index)) { loose.push(kid); continue; }
     const bucket = byTurn.get(index);
     if (bucket === undefined) byTurn.set(index, [kid]);
     else bucket.push(kid);
   }
   return { byTurn, loose };
+}
+
+/**
+ * Every sub-agent trace in the forest, each with the session that spawned it.
+ * Nested ones are listed too: their own children are hidden from the main tree,
+ * so the flat list is the only place they can appear.
+ */
+function treeSubagentTraces(root) {
+  const out = [];
+  const walk = function (node) {
+    for (const kid of Array.isArray(node.children) ? node.children : []) {
+      if (kid.kind === 'subagent') out.push({ node: kid, parent: node });
+      walk(kid);
+    }
+  };
+  if (root) walk(root);
+  return out;
 }
 
 /** Every session the radar knows about, live and archived. */
@@ -1336,7 +1195,7 @@ function roundsOf(state, id) {
   const read = reads[id] !== undefined && reads[id] !== null ? reads[id] : null;
   const readTurns = read !== null && Array.isArray(read.turns) ? read.turns : [];
   if (read !== null && read.status === 'ready') {
-    return { turns: readTurns, status: 'ready', error: '', truncated: read.truncated === true };
+    return { turns: readTurns, status: read.refreshError ? 'error' : 'ready', error: read.error || '', truncated: read.truncated === true };
   }
   const live = sessionPool(state).find(function (entry) { return entry.id === id; }) || null;
   const liveTurns = live !== null && Array.isArray(live.turns) ? live.turns : [];
@@ -1349,37 +1208,6 @@ function roundsOf(state, id) {
     };
   }
   return { turns: liveTurns, status: 'idle', error: '', truncated: false };
-}
-
-/** Text flattened onto one line, for a tooltip or a preview. */
-function flatText(value) {
-  return String(value === null || value === undefined ? '' : value).replace(/\s+/g, ' ').trim();
-}
-
-/** One round's own words: the instruction that opened it and the reply it drew. */
-function RoundWords(props) {
-  const turn = props.turn;
-  const asked = flatText(turn.prompt);
-  const replied = flatText(turn.text);
-  const fallback = props.digest || '这一轮还没有回复记录';
-  return h('div', { className: 'dsr-cv__said' }, [
-    h('p', {
-      className: cx('dsr-cv__say', 'is-user', asked === '' && 'is-empty'),
-      key: 'user',
-      title: asked === '' ? '这一轮没有记录到用户指令' : asked,
-    }, [
-      h('span', { className: 'dsr-cv__who', key: 'who' }, '用户'),
-      h('span', { className: 'dsr-cv__words', key: 'words' }, truncate(asked, 220) || '这一轮没有记录到用户指令'),
-    ]),
-    h('p', {
-      className: cx('dsr-cv__say', 'is-agent', replied === '' && 'is-empty'),
-      key: 'agent',
-      title: replied === '' ? fallback : replied,
-    }, [
-      h('span', { className: 'dsr-cv__who', key: 'who' }, 'AI'),
-      h('span', { className: 'dsr-cv__words', key: 'words' }, truncate(replied, 260) || fallback),
-    ]),
-  ]);
 }
 
 /** One titled block inside a round's unfolded body. */
@@ -1396,8 +1224,7 @@ function TreeRoundRow(props) {
   const node = props.node;
   const controller = props.controller;
   const state = props.state;
-  const digest = turnDigest(turn);
-  const files = Array.isArray(turn.deliverables) ? turn.deliverables : [];
+  const fileCount = Math.max(Number(turn.diff?.files) || 0, new Set((turn.changes || []).map(item => item.path).filter(Boolean)).size);
   const changes = Array.isArray(turn.changes) ? turn.changes : [];
   const diff = turn.diff && typeof turn.diff === 'object' ? turn.diff : { added: 0, removed: 0, files: changes.length };
   const kids = Array.isArray(props.children) ? props.children : [];
@@ -1426,12 +1253,12 @@ function TreeRoundRow(props) {
     h('button', {
       type: 'button', className: 'dsr-cv__roundmain', key: 'main',
       'aria-expanded': open ? 'true' : 'false',
-      title: label + ' · ' + (TURN_STATE_LABEL[turn.state] || turn.state) + ' · ' + formatDuration(turn.durationMs) + (open ? ' · 收起' : ' · 展开原文'),
+      title: label + ' · ' + (TURN_STATE_LABEL[turn.state] || turn.state) + ' · ' + formatDuration(turn.durationMs) + (open ? ' · 收起' : ' · 展开改动'),
       onClick: function () { setOpen(!open); },
     }, [
       h('span', { className: 'dsr-cv__idx', key: 'idx' }, label),
       h('span', { className: cx('dsr-cv__state', 'is-' + turn.state), key: 'state' }, TURN_STATE_LABEL[turn.state] || turn.state),
-      h('span', { className: 'dsr-cv__digest', key: 'digest' }, digest.summary || '这一轮没有工具操作'),
+      h(Icon, { name: open ? 'chevron-down' : 'chevron-right', size: 11, key: 'expand' }),
     ]),
     h('div', { className: 'dsr-cv__roundacts', key: 'acts' }, [
       h('button', {
@@ -1459,22 +1286,7 @@ function TreeRoundRow(props) {
     ]),
   ]);
   const detail = open ? h('div', { className: 'dsr-cv__rounddetail', key: 'detail' }, [
-    turn.prompt ? roundBlock('用户指令 · ' + turn.prompt.length + ' 字', h(ExpandableText, { key: 't', text: turn.prompt, limit: 900 }), 'ask') : null,
-    turn.text ? roundBlock('AI 回复 · ' + turn.text.length + ' 字', h(ExpandableText, { key: 't', text: turn.text, limit: 760 }), 'say') : null,
-    turn.reasoning ? roundBlock('thinking · ' + turn.reasoning.length + ' 字', h(ExpandableText, { key: 't', text: turn.reasoning, limit: 520 }), 'why') : null,
     changes.length > 0 ? roundBlock('这一轮的改动 · ' + changes.length + ' 处 · +' + (Number(diff.added) || 0) + ' / −' + (Number(diff.removed) || 0), h(WsDiffFiles, { key: 'diff', changes: changes, sessionId: node.id, controller: controller }), 'diff') : null,
-    files.length > 0 ? roundBlock('改动的文件 · ' + files.length + ' 个', h('div', { className: 'dsr-cv__files', key: 'list' }, files.map(function (item) {
-      return h(TurnFilePill, { key: item.path, item: item, onPreview: function (file) { controller.previewFile(node.id, file); } });
-    })), 'files') : null,
-    h('div', { className: 'dsr-cv__roundmeta', key: 'meta' }, [
-      h('span', { key: 'state' }, TURN_STATE_LABEL[turn.state] || turn.state),
-      h('span', { key: 'took' }, formatDuration(turn.durationMs)),
-      turn.steps > 0 ? h('span', { key: 'steps' }, turn.steps + ' 步') : null,
-      turn.tokens > 0 ? h('span', { key: 'tok' }, formatTokens(turn.tokens) + ' tok') : null,
-      files.length > 0 ? h('span', { key: 'files' }, files.length + ' 个文件改动') : null,
-      changes.length > 0 ? h('span', { key: 'diff' }, changes.length + ' 处改动') : null,
-      turn.errors > 0 ? h('span', { className: 'is-error', key: 'err' }, turn.errors + ' 次失败') : null,
-    ]),
   ]) : null;
   const notice = fork === null || fork.status === 'idle' ? null : h('div', {
     className: cx('dsr-cv__forknote', fork.status === 'done' && 'is-done', fork.status === 'error' && 'is-error'),
@@ -1498,19 +1310,45 @@ function TreeRoundRow(props) {
     className: 'dsr-cv__round',
     key: 'round-' + node.id + '-' + turn.index,
     'data-state': turn.state,
+    role: 'listitem',
   }, [
     head,
-    h(RoundWords, { turn: turn, digest: digest.summary, key: 'words' }),
-    h(WsRoundDiff, { turn: turn, key: 'diffstrip', sessionId: node.id, controller: controller, onOpen: function () { setOpen(true); } }),
+    h('div', { className: 'dsr-cv__request', key: 'request' }, turn.prompt
+      ? h(ExpandableText, { text: turn.prompt, limit: 180 })
+      : h('span', { className: 'dsr-cv__hint' }, '未记录用户要求')),
+    h('div', { className: 'dsr-cv__execution', key: 'execution' }, [
+      h('span', { key: 'model', title: '本轮使用的模型' }, Object.keys(turn.models || {}).filter(name => name !== '未标注模型').join(' / ') || turn.model || '模型未记录'),
+      h('span', { key: 'effort', title: '本轮日志记录的思考强度' }, '思考：' + (Array.isArray(turn.reasoningEfforts) && turn.reasoningEfforts.length > 0 ? turn.reasoningEfforts.map(value => ({ default: '模型默认', none: '无', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高', enabled: '开启', disabled: '关闭', auto: '自动' }[value] || value)).join(' / ') : '未记录')),
+    ]),
+    h('div', { className: 'dsr-cv__metrics', key: 'metrics' }, [
+      h('span', { key: 'tokens', title: '本轮 token 消耗' }, formatTokens(Number(turn.tokens) || 0) + ' tok'),
+      h('span', { key: 'duration', title: '本轮耗时' }, formatDuration(turn.durationMs)),
+      h('span', { key: 'files', title: '本轮修改的不同文件数' }, fileCount + ' 个文件'),
+      h('button', {
+        type: 'button', className: 'dsr-cv__jump', key: 'jump',
+        'aria-label': '跳转到第 ' + turn.index + ' 轮对话',
+        disabled: typeof controller.jumpToRound !== 'function',
+        onClick: () => controller.jumpToRound(node.id, turn.index, turn.firstSeq),
+      }, [h(Icon, { name: 'arrow-right', size: 11, key: 'icon' }), '跳转']),
+    ]),
+    changes.length > 0 ? h('button', {
+      type: 'button', className: 'dsr-cv__changesbutton', key: 'diffstrip', 'aria-expanded': open,
+      onClick: function () { setOpen(value => !value); },
+    }, [
+      h(Icon, { name: open ? 'chevron-down' : 'chevron-right', size: 11, key: 'icon' }),
+      h('span', { key: 'label' }, (open ? '收起文件改动' : '查看文件改动') + ' · ' + fileCount + ' 个文件'),
+      h('span', { className: 'dsr-diff__plus', key: 'plus' }, '+' + (Number(diff.added) || 0)),
+      h('span', { className: 'dsr-diff__minus', key: 'minus' }, '−' + (Number(diff.removed) || 0)),
+    ]) : null,
     detail,
     notice,
     branchCount > 0
       ? h('span', { className: 'dsr-cv__branchcount', key: 'count', title: '这一轮下面有 ' + branchCount + ' 条分支' }, [
         h(Icon, { name: 'branch', size: 9, key: 'i' }),
-        h('span', { key: 't' }, String(branchCount)),
+        h('span', { key: 't' }, branchCount + ' 条分支 · 从第 ' + turn.index + ' 轮分出'),
       ])
       : null,
-    branchCount > 0 ? h('div', { className: 'dsr-cv__kids', key: 'kids' }, kids.map(props.renderKid)) : null,
+    branchCount > 0 ? h('div', { className: 'dsr-cv__kids', key: 'kids', role: 'list', 'aria-label': '第 ' + turn.index + ' 轮的分支' }, kids.map(props.renderKid)) : null,
   ]);
 }
 
@@ -1522,7 +1360,10 @@ function TreeSessionNode(props) {
   const entry = node.entry || {};
   const view = roundsOf(state, node.id);
   const turns = view.turns;
-  const [openState, setOpenState] = useState(null);
+  const savedView = controller.treeViews?.get(node.id);
+  const [openState, setOpenState] = useState(savedView?.open ?? null);
+  const visible = 40;
+  const [revealed, setRevealed] = useState(savedView?.revealed || []);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const open = openState === null ? props.defaultOpen === true : openState;
@@ -1538,11 +1379,20 @@ function TreeSessionNode(props) {
     return function () { clearInterval(timer); };
   }, [open, running, node.id, controller]);
   useEffect(function () { setConfirming(false); }, [node.id]);
+  useEffect(function () {
+    if (node.current || props.defaultOpen) setOpenState(true);
+  }, [node.current, props.defaultOpen]);
+  useEffect(function () {
+    if (!controller.treeViews) return;
+    controller.treeViews.set(node.id, { open: open, revealed: revealed });
+    if (controller.treeViews.size > 100) controller.treeViews.delete(controller.treeViews.keys().next().value);
+  }, [open, revealed, node.id, controller]);
   const toggle = function () { setOpenState(!open); };
-  const index = useMemo(function () { return treeChildIndex(node, turns); }, [node, turns]);
+  const index = useMemo(function () { return treeChildIndex(node, turns, props.hiddenSubagents); }, [node, turns, props.hiddenSubagents]);
   const title = node.title || entry.title || node.id;
   const roundCount = turns.length > 0 ? turns.length : Number(entry.turn) || 0;
   const meta = [
+    props.originLabel ? '来自 ' + props.originLabel : '',
     entry.running === true ? '运行中' : (entry.statusLabel || ''),
     roundCount > 0 ? roundCount + ' 轮' : '',
   ].filter(Boolean).join(' · ');
@@ -1563,11 +1413,12 @@ function TreeSessionNode(props) {
     return h(TreeSessionNode, {
       key: 'kid-' + kid.id,
       node: kid,
-      depth: props.depth + 2,
+      depth: props.depth + 1,
       controller: controller,
       state: state,
       forest: props.forest,
       onJump: props.onJump,
+      hiddenSubagents: props.hiddenSubagents,
       defaultOpen: onTreePath(props.forest, kid.id),
     });
   };
@@ -1575,12 +1426,14 @@ function TreeSessionNode(props) {
     className: cx('dsr-cv__node', node.current && 'is-current', node.kind === 'subagent' && 'is-subagent'),
     key: 'node-' + node.id,
     'data-depth': String(props.depth),
+    role: 'listitem',
   }, [
     h('div', { className: 'dsr-cv__noderow', key: 'row' }, [
       h('button', {
         type: 'button', key: 'chev', className: cx('dsr-cv__chev', open && 'is-open'),
         'aria-expanded': open ? 'true' : 'false',
         title: open ? '收起这个会话的轮次' : '展开这个会话的轮次',
+        'aria-label': (open ? '收起' : '展开') + title + '的轮次',
         onClick: toggle,
       }, h(Icon, { name: open ? 'chevron-down' : 'chevron-right', size: 11 })),
       h('button', {
@@ -1596,7 +1449,7 @@ function TreeSessionNode(props) {
         h('span', { className: 'dsr-cv__name', key: 'name' }, title),
         node.current ? h('span', { className: 'dsr-cv__current', key: 'cur' }, '当前') : null,
       ]),
-      meta !== '' ? h('span', { className: 'dsr-cv__nodemeta', key: 'meta' }, meta) : null,
+
       node.kind === 'root' || typeof controller.deleteBranch !== 'function' ? null : h('button', {
         type: 'button', key: 'del', className: 'dsr-cv__nodeact',
         title: '删除这一支：连同它下面所有分支一起永久删除',
@@ -1604,15 +1457,16 @@ function TreeSessionNode(props) {
         onClick: function () { setConfirming(!confirming); },
       }, h(Icon, { name: 'trash', size: 11 })),
     ]),
-    confirming ? h('div', { className: 'dsr-cv__confirm', key: 'confirm', role: 'alertdialog' }, [
+    meta !== '' ? h('p', { className: 'dsr-cv__nodemeta', key: 'meta' }, [node.current ? '当前会话 · ' : node.kind === 'root' ? '根会话 · ' : node.kind === 'subagent' ? '子代理 · ' : '分支 · ', meta]) : null,
+    confirming ? h('div', { className: 'dsr-cv__confirm', key: 'confirm', role: 'group', 'aria-label': '删除分支确认' }, [
       h('p', { className: 'dsr-cv__confirmtext', key: 'text' },
-        '删除「' + title + '」这一支？含 ' + size.sessions + ' 个会话 · ' + size.rounds + ' 轮，日志会被永久删除，不能恢复。'),
+        '删除「' + title + '」这一支？含 ' + size.sessions + ' 个会话 · 已加载 ' + size.rounds + ' 轮，日志会被永久删除，不能恢复。'),
       h('div', { className: 'dsr-cv__confirmrow', key: 'row' }, [
         h('button', { type: 'button', className: 'dsr-button dsr-button--danger', key: 'ok', disabled: busy, onClick: confirmDelete }, busy ? '正在删除…' : '确认删除'),
         h('button', { type: 'button', className: 'dsr-button', key: 'no', onClick: function () { setConfirming(false); } }, '取消'),
       ]),
     ]) : null,
-    open ? h('div', { className: 'dsr-cv__rounds', key: 'rounds' }, (function () {
+    open ? h('div', { className: 'dsr-cv__rounds', key: 'rounds', role: 'list', 'aria-label': title + '的轮次' }, (function () {
       if (view.status === 'loading' && turns.length === 0) {
         return [h('p', { className: 'dsr-cv__hint', key: 'loading' }, '正在读取轮次…')];
       }
@@ -1625,8 +1479,31 @@ function TreeSessionNode(props) {
       if (turns.length === 0) {
         return [h('p', { className: 'dsr-cv__hint', key: 'empty' }, '这个会话还没有记录到轮次。')];
       }
-      const rows = turns.map(function (turn) {
-        return h(TreeRoundRow, {
+      const rows = [];
+      let gapStart = -1;
+      const start = Math.max(0, turns.length - visible);
+      const revealedIds = new Set(revealed);
+      const flushGap = function (end) {
+        if (gapStart < 0) return;
+        const count = end - gapStart;
+        const from = gapStart;
+        rows.push(h('button', {
+          type: 'button', className: 'dsr-cv__earlier', key: 'gap-' + turns[from].index,
+          onClick: function () {
+            const page = turns.slice(Math.max(from, end - 40), end).map(turn => turn.index);
+            setRevealed(previous => [...new Set(previous.concat(page))]);
+          },
+        }, '显示更早 ' + Math.min(40, count) + ' 轮 · 第 ' + turns[from].index + '–' + turns[end - 1].index + ' 轮'));
+        gapStart = -1;
+      };
+      turns.forEach(function (turn, position) {
+        // Branch anchors remain reachable even outside the mounted recent window.
+        if (position < start && !revealedIds.has(turn.index) && !index.byTurn.has(Number(turn.index))) {
+          if (gapStart < 0) gapStart = position;
+          return;
+        }
+        flushGap(position);
+        rows.push(h(TreeRoundRow, {
           key: 'turn-' + turn.index,
           turn: turn,
           node: node,
@@ -1634,8 +1511,13 @@ function TreeSessionNode(props) {
           controller: controller,
           children: index.byTurn.get(Number(turn.index)) || [],
           renderKid: renderKid,
-        });
+        }));
       });
+      flushGap(turns.length);
+      if (view.status === 'loading' || view.status === 'error') rows.unshift(h('p', { className: 'dsr-cv__hint', role: 'status', key: 'refresh-status' }, [
+        view.status === 'loading' ? '正在更新，已加载内容仍可查看…' : '更新失败，当前为已加载内容。',
+        view.status === 'error' ? h('button', { type: 'button', className: 'dsr-cv__link', key: 'retry', onClick: () => controller.ensureRounds(node.id, { force: true }) }, '重试') : null,
+      ]));
       if (index.loose.length > 0) {
         rows.push(h('div', { className: 'dsr-cv__loose', key: 'loose' }, [
           h('span', { className: 'dsr-cv__loosehead', key: 'head' }, '没有记到具体轮次的分支'),
@@ -1660,6 +1542,22 @@ function SessionTree(props) {
   const forest = props.forest;
   const sessionId = typeof props.sessionId === 'string' ? props.sessionId : '';
   const card = props.variant === 'card';
+  const prefs = state.prefs || {};
+  const [tracesOpen, setTracesOpen] = useState(false);
+  const traces = useMemo(function () {
+    return forest ? treeSubagentTraces(forest.root) : [];
+  }, [forest]);
+  const pathIds = useMemo(function () {
+    return new Set(forest && Array.isArray(forest.path) ? forest.path : []);
+  }, [forest]);
+  // A sub-agent on the current branch stays inline: reading its own trace means
+  // its place in the lineage has to stay visible. Every other trace moves to the
+  // section below, whether or not that section is expanded.
+  const hiddenSubagents = useMemo(function () {
+    return new Set(traces.map(function (item) { return item.node.id; }).filter(function (id) { return !pathIds.has(id); }));
+  }, [traces, pathIds]);
+  const showTraces = prefs.treeSubagents !== false;
+  const listed = traces.filter(function (item) { return !pathIds.has(item.node.id); });
 
   if (forest === null || forest === undefined || forest.root === null) {
     return h('div', { className: cx('dsr-cv__body', card && 'is-card'), key: 'body' }, [
@@ -1672,10 +1570,62 @@ function SessionTree(props) {
       ]),
     ]);
   }
+  const traceSection = traces.length === 0 ? null : h('section', {
+    className: cx('dsr-cv__traces', tracesOpen && 'is-open'),
+    key: 'traces',
+    'data-dsr-subagents': String(traces.length),
+  }, [
+    h('header', { className: 'dsr-cv__traceshead', key: 'head' }, [
+      h('button', {
+        type: 'button', className: 'dsr-cv__tracestoggle', key: 'toggle',
+        'aria-expanded': tracesOpen ? 'true' : 'false',
+        title: tracesOpen ? '收起子代理的工作轨迹' : '展开子代理的工作轨迹',
+        onClick: function () { setTracesOpen(!tracesOpen); },
+      }, [
+        h(Icon, { name: tracesOpen ? 'chevron-down' : 'chevron-right', size: 11, key: 'i' }),
+        h('span', { key: 't' }, '子代理工作轨迹'),
+        h('span', { className: 'dsr-cv__tracecount', key: 'c' }, String(traces.length)),
+      ]),
+      h('label', {
+        className: 'dsr-cv__traceshow', key: 'show',
+        title: '勾选：在会话树里列出子代理的轮次与改动；取消勾选则完全不显示',
+      }, [
+        h('input', {
+          type: 'checkbox', checked: showTraces, key: 'input',
+          onChange: function (event) {
+            if (typeof controller.setPref === 'function') controller.setPref('treeSubagents', event.target.checked === true);
+          },
+        }),
+        h('span', { key: 't' }, '显示'),
+      ]),
+    ]),
+    !showTraces
+      ? h('p', { className: 'dsr-cv__hint', key: 'off' }, '子代理轨迹已隐藏；勾选「显示」可以重新列出。')
+      : tracesOpen
+        ? h('div', { className: 'dsr-cv__tracebody', key: 'body', role: 'list', 'aria-label': '子代理工作轨迹' },
+          listed.length === 0
+            ? [h('p', { className: 'dsr-cv__hint', key: 'none' }, '这一支的子代理都在当前路径上，已经在上面的树里。')]
+            : listed.map(function (item) {
+              const parentTitle = item.parent.title || item.parent.id || '上一级会话';
+              return h(TreeSessionNode, {
+                key: 'trace-' + item.node.id,
+                node: item.node,
+                depth: 0,
+                controller: controller,
+                state: state,
+                forest: forest,
+                onJump: props.onJump,
+                hiddenSubagents: hiddenSubagents,
+                originLabel: parentTitle + (item.node.turnIndex > 0 ? ' 第 ' + item.node.turnIndex + ' 轮派发' : ''),
+                defaultOpen: false,
+              });
+            }))
+        : null,
+  ]);
   return h('div', {
     className: cx('dsr-cv__body', card && 'is-card'),
     key: 'body',
-    role: 'tree',
+    role: 'list',
     'aria-label': '会话树',
   }, [
     h(TreeSessionNode, {
@@ -1686,8 +1636,10 @@ function SessionTree(props) {
       state: state,
       forest: forest,
       onJump: props.onJump,
+      hiddenSubagents: hiddenSubagents,
       defaultOpen: true,
     }),
+    traceSection,
     h('p', { className: 'dsr-cv__legend', key: 'legend' }, card
       ? '「分叉」从这一轮切出新分支，点会话名就切到那一支。'
       : '「分叉」从这一轮切出新分支，点会话名跳到那一支。'),
@@ -1850,11 +1802,11 @@ function DetailPanel(props) {
         h('button', { type: 'button', className: 'dsr-button', key: 'cancel', onClick: function () { setRenaming(false); } }, '取消'),
       ]),
     ]) : h('div', { className: 'dsr-detail__actions', key: 'actions' }, [
-      h('button', { type: 'button', className: 'dsr-button', key: 'rename', onClick: function () { setRenaming(true); } }, '重命名'),
-      h('button', { type: 'button', className: 'dsr-button', key: 'copy', onClick: copyId }, copied ? '已复制' : '复制 ID'),
-      h('button', { type: 'button', className: 'dsr-button', key: 'report', onClick: copyReport, title: '把对话树导出成 Markdown 并复制：每轮的指令、回复、工具链和文件改动' }, reportCopied ? '已复制报告' : '复制报告'),
+      h(IconButton, { key: 'rename', name: 'edit', label: '重命名会话', onClick: function () { setRenaming(true); } }),
+      h(IconButton, { key: 'copy', name: 'copy', label: copied ? 'ID 已复制' : '复制会话 ID', active: copied, onClick: copyId }),
+      h(IconButton, { key: 'report', name: 'file', label: reportCopied ? '报告已复制' : '把这一支导出成 Markdown 报告并复制', active: reportCopied, onClick: copyReport }),
       h('span', { className: 'dsr-detail__spacer', key: 'spacer' }),
-      entry.running || entry.status === 'tool' ? h('button', { type: 'button', className: 'dsr-button dsr-button--danger', key: 'stop', onClick: stop, disabled: busy }, confirmStop ? '确认停止' : '停止任务') : null,
+      entry.running || entry.status === 'tool' ? h('button', { type: 'button', className: 'dsr-button dsr-button--danger dsr-button--icon', key: 'stop', onClick: stop, disabled: busy }, [h(Icon, { name: 'stop', size: 12, key: 'i' }), confirmStop ? '确认停止' : '停止']) : null,
     ]),
   ])
   ]);
@@ -1945,13 +1897,13 @@ function SessionCard(props) {
     onClick: function (event) {
       const target = event.target;
       if (target && target.closest && target.closest('button')) return;
-      props.onSelect(entry.id);
+      openOrDetail(props, entry.id);
     },
     onDoubleClick: function (event) {
       const target = event.target;
       if (target && target.closest && target.closest('button')) return;
       if (typeof props.onOpenFull === 'function') props.onOpenFull(entry.id);
-      else props.onSelect(entry.id);
+      else openOrDetail(props, entry.id);
     },
   }, [
     entry.unread ? h(ReviewDot, { key: 'review' }) : null,
@@ -1964,6 +1916,7 @@ function SessionCard(props) {
         badgeForStatus(entry),
       ]),
       h('div', { className: 'dsr-card__headactions', key: 'actions' }, [
+        props.onSelect ? h(IconButton, { key: 'detail', name: 'eye', label: '打开侧边详情', onClick: function () { props.onSelect(entry.id); } }) : null,
         props.onSplit ? h(IconButton, { key: 'split', name: entry.split ? 'split-focus' : 'split', label: entry.split ? '从分屏移除' : '加入分屏监控', active: entry.split === true, onClick: function () { props.onSplit(entry.id); } }) : null,
         props.onProtect ? h(IconButton, { key: 'protect', name: 'lock', label: entry.protected ? '取消保护' : '保护：不自动归档、不自动删除', active: entry.protected === true, onClick: function () { props.onProtect(entry.id); } }) : null,
         props.onPin ? h(IconButton, { key: 'pin', name: entry.pinned ? 'pin-filled' : 'pin', label: entry.pinned ? '取消固定' : '固定到标签栏', active: entry.pinned, onClick: function () { props.onPin(entry.id); } }) : null,
@@ -1973,8 +1926,8 @@ function SessionCard(props) {
       type: 'button',
       className: 'dsr-card__main',
       key: 'main',
-      onClick: function () { props.onSelect(entry.id); },
-      'aria-label': '查看 ' + entry.title + (entry.unread ? '（最近完成，尚未验收）' : '') + ' 的实时详情',
+      onClick: function () { openOrDetail(props, entry.id); },
+      'aria-label': '进入会话 ' + entry.title + (entry.unread ? '（最近完成，尚未验收）' : ''),
     }, [
       h('span', { className: 'dsr-card__title', key: 'title', role: 'heading', 'aria-level': 3, title: entry.title }, entry.title),
       h('p', { className: 'dsr-card__meta', key: 'meta' }, meta.map(function (part, index) {
@@ -1999,7 +1952,7 @@ function SessionCard(props) {
     h('div', { className: 'dsr-card__footer', key: 'footer' }, [
       h(DeliveryChip, { key: 'delivery', entry: entry }),
       h('span', { className: 'dsr-card__spacer', key: 'spacer' }),
-      props.onOpen ? h('button', { type: 'button', className: 'dsr-card__enter', key: 'open', onClick: function () { props.onOpen(entry.id); }, title: '进入会话' }, ['进入', h(Icon, { name: 'arrow-right', size: 13 })]) : null,
+      props.onOpen ? h('button', { type: 'button', className: 'dsr-card__enter', key: 'open', onClick: function () { props.onOpen(entry.id); }, title: '进入会话', 'aria-label': '进入会话 ' + entry.title }, h(Icon, { name: 'arrow-right', size: 15 })) : null,
     ]),
   ]);
 }
@@ -2011,7 +1964,7 @@ const SORT_OPTIONS = [
 ];
 
 const SORT_HINTS = {
-  recent: '按最近活动排序，点击卡片查看细节',
+  recent: '按最近活动排序，点卡片直接进会话，点眼睛看详情',
   longest: '本轮耗时最长的会话排在最前',
   tokens: '累计 token 最多的会话排在最前',
 };
@@ -2201,9 +2154,9 @@ function HistorySessionCard(props) {
     h('button', {
       type: 'button',
       className: 'dsr-history-card__main',
-      onClick: function () { props.onSelect(entry.id); },
+      onClick: function () { openOrDetail(props, entry.id); },
       onDoubleClick: function () { if (typeof props.onOpenFull === 'function') props.onOpenFull(entry.id); },
-      title: '查看详情' + (typeof props.onOpenFull === 'function' ? '（双击全屏）' : ''),
+      title: '进入会话' + (typeof props.onOpenFull === 'function' ? '（双击看详情全屏）' : ''),
       key: 'main',
     }, [
       h('span', { className: 'dsr-history-card__title', key: 'title', title: entry.title }, [
@@ -2476,7 +2429,7 @@ function UsageView(props) {
         className: 'dsr-usage-card',
         key: entry.id,
         title: entry.title + ' · ' + formatExactNumber(entry.tokenTotal) + ' token · 本轮 ' + formatExactDuration(entry.turnTimeMs) + ' · 总计 ' + formatExactDuration(entry.totalTimeMs),
-        onClick: function () { props.onSelect(entry.id); },
+        onClick: function () { openOrDetail(props, entry.id); },
         onDoubleClick: function () { if (typeof props.onOpenFull === 'function') props.onOpenFull(entry.id); },
       }, [
         h('span', { className: 'dsr-usage-card__title', key: 'title' }, entry.title),
@@ -3019,7 +2972,7 @@ function ActivityView(props) {
       detailSessions.length === 0
         ? h('div', { className: 'dsr-activity__quiet', key: 'quiet' }, '这个范围还没有会话运行记录。')
         : h('div', { className: 'dsr-activity__session-list', key: 'list' }, detailSessions.map(function (item) {
-          return h('button', { type: 'button', className: 'dsr-activity__session', key: item.id, title: (item.title || item.id) + ' · ' + formatExactNumber(item.tokens) + ' token · ' + formatExactDuration(item.durationMs), onClick: function () { if (typeof props.onSelect === 'function') props.onSelect(item.id); } }, [
+          return h('button', { type: 'button', className: 'dsr-activity__session', key: item.id, title: (item.title || item.id) + ' · ' + formatExactNumber(item.tokens) + ' token · ' + formatExactDuration(item.durationMs), onClick: function () { openOrDetail(props, item.id); } }, [
             h('span', { className: 'dsr-activity__session-name', key: 'name', title: item.title }, item.title || item.id),
             h('span', { className: 'dsr-activity__session-turns', key: 'turns' }, item.turns + ' 轮'),
             h('span', { className: 'dsr-activity__session-value', key: 'value' }, formatDuration(timeMode === 'sum' ? item.durationMs : (item.busyMs > 0 ? item.busyMs : item.durationMs))),
@@ -3049,6 +3002,67 @@ function PageSearchView(props) {
           h('span', { className: 'dsr-result__title', key: 't' }, item.title),
           h('span', { className: 'dsr-result__snippet', key: 's' }, item.snippet || '（没有可展示的摘要）'),
           h('span', { className: 'dsr-result__meta', key: 'm' }, item.workspace || ''),
+        ]);
+      }),
+    ]) : null,
+  ]);
+}
+
+/**
+ * The relay section of the session manager: the whole relay book, its journal,
+ * and the one button that opens the editor. The dock carries the short version
+ * of the same list; this is the page you plan from.
+ */
+function ManagerRelayView(props) {
+  const controller = props.controller;
+  const state = props.state;
+  const now = props.now;
+  const relays = Array.isArray(state.relays) ? state.relays : [];
+  const journal = Array.isArray(state.relayJournal) ? state.relayJournal : [];
+  const titleOf = function (id) {
+    const entry = wsEntry(state, id);
+    return entry === null ? (id || '未知会话') : wsTitle(entry, id);
+  };
+  return h('div', { className: 'dsr-mrelay' }, [
+    h('div', { className: 'dsr-mrelay__head', key: 'head' }, [
+      h('div', { className: 'dsr-mrelay__copy', key: 'copy' }, [
+        h('h2', { className: 'dsr-mrelay__title', key: 't' }, '会话接力'),
+        h('p', { className: 'dsr-mrelay__sub', key: 's' }, '一个会话跑完（或你验收完）之后，自动把下一棒交给它自己或另一个会话。'),
+      ]),
+      h('button', {
+        type: 'button', className: 'dsr-ws-primary', key: 'new',
+        onClick: function () { controller.openRelayEditor({ sourceId: state.currentId || '' }); },
+      }, '新建接力'),
+    ]),
+    relays.length === 0
+      ? h('div', { className: 'dsr-mrelay__empty', key: 'empty' }, [
+        h(Icon, { name: 'relay', size: 20, key: 'i' }),
+        h('p', { key: 'p' }, '还没有接力。排一条之后，上游一跑完就会自动把活交给下一棒。'),
+      ])
+      : h('div', { className: 'dsr-mrelay__list', key: 'list' }, relays.map(function (relay) {
+        return h(WsRelayRow, { key: relay.id, relay: relay, state: state, controller: controller });
+      })),
+    relays.length < 3 ? h('div', { className: 'dsr-mrelay__tips', key: 'tips' }, [
+      h('div', { className: 'dsr-mrelay__tip', key: 't1' }, [
+        h('strong', { key: 'h' }, '什么时候交棒'),
+        h('span', { key: 'b' }, '本轮跑完就交，或等你打开验收之后才交。'),
+      ]),
+      h('div', { className: 'dsr-mrelay__tip', key: 't2' }, [
+        h('strong', { key: 'h' }, '交什么'),
+        h('span', { key: 'b' }, '固定提示词，或让上一轮的模型按你的规矩代写下一棒。'),
+      ]),
+      h('div', { className: 'dsr-mrelay__tip', key: 't3' }, [
+        h('strong', { key: 'h' }, '交给谁'),
+        h('span', { key: 'b' }, '自己接着干，或转给另一个会话，并可指定模型与思考强度。'),
+      ]),
+    ]) : null,
+    journal.length > 0 ? h('div', { className: 'dsr-mrelay__log', key: 'log' }, [
+      h('h3', { className: 'dsr-mrelay__logtitle', key: 't' }, '最近执行'),
+      ...journal.slice(0, 8).map(function (item, index) {
+        return h('div', { className: cx('dsr-mrelay__logrow', item.error !== '' && 'is-error'), key: 'j' + index }, [
+          h('span', { className: 'dsr-mrelay__logtime', key: 'w' }, wsAgo(item.at, now)),
+          h('span', { className: 'dsr-mrelay__logtext', key: 'm' }, titleOf(item.sourceId) + ' → ' + (item.targetId === item.sourceId ? '本会话' : titleOf(item.targetId)) + ' · ' + (item.handoff ? '模型代写后投递' : '直接投递')),
+          item.error !== '' ? h('span', { className: 'dsr-mrelay__logerr', key: 'e' }, item.error) : null,
         ]);
       }),
     ]) : null,
@@ -3104,21 +3118,19 @@ function RadarPage(props) {
     className: 'dsr-page',
     'data-glyph-external': '',
     'data-dsh-session-manager-view': 'page',
-    'data-card-tint': state.prefs.cardTint || 'sand',
-    'data-card-texture': state.prefs.cardTexture || 'paper',
   }, [
     h('header', { className: 'dsr-page__head', key: 'head' }, [
       h('div', { className: 'dsr-page__heading', key: 'heading' }, [
         h('span', { className: 'dsr-page__mark', key: 'mark' }, h(RadarGlyph, { size: 23, active: state.counts.active + state.counts.waiting > 0 })),
         h('div', { className: 'dsr-page__copy', key: 'copy' }, [
           h('div', { className: 'dsr-page__titlerow', key: 'row' }, [
-            h('h1', { className: 'dsr-page__title', key: 'title' }, '会话雷达'),
+            h('h1', { className: 'dsr-page__title', key: 'title' }, '会话管理器'),
             h('span', { className: cx('dsr-page__live', state.counts.active + state.counts.waiting > 0 && 'is-on'), key: 'live' }, [
               h('span', { className: 'dsr-dot', key: 'd', 'aria-hidden': 'true' }),
               state.counts.active + state.counts.waiting > 0 ? (state.counts.active + state.counts.waiting) + ' 个任务进行中' : '当前静默',
             ]),
           ]),
-          h('p', { className: 'dsr-page__sub', key: 'sub' }, '把并行任务、工作区与上下文收进一张矩阵'),
+          h('p', { className: 'dsr-page__sub', key: 'sub' }, '雷达、工作区、用量、统计、搜索与接力'),
         ]),
       ]),
       h('div', { className: 'dsr-page__toolbar', key: 'toolbar' }, [
@@ -3138,11 +3150,12 @@ function RadarPage(props) {
     ]),
     h('div', { className: 'dsr-page__views', key: 'views' }, [
       h('div', { className: 'dsr-tabs', key: 'tabs' }, [
-        h('button', { type: 'button', className: cx('dsr-tab', view === 'live' && 'is-active'), key: 'live', onClick: function () { setView('live'); } }, ['实况', h('span', { className: 'dsr-tab__count' }, String(active.length))]),
-        h('button', { type: 'button', className: cx('dsr-tab', view === 'workspaces' && 'is-active'), key: 'workspaces', onClick: function () { setView('workspaces'); } }, ['工作区', h('span', { className: 'dsr-tab__count' }, String(workspaceCount))]),
-        h('button', { type: 'button', className: cx('dsr-tab', view === 'usage' && 'is-active'), key: 'usage', onClick: function () { setView('usage'); } }, ['用量']),
-        h('button', { type: 'button', className: cx('dsr-tab', view === 'activity' && 'is-active'), key: 'activity', onClick: function () { setView('activity'); } }, ['统计信息']),
-        h('button', { type: 'button', className: cx('dsr-tab', view === 'search' && 'is-active'), key: 'search', onClick: function () { setView('search'); } }, ['搜索']),
+        h('button', { type: 'button', className: cx('dsr-tab', view === 'live' && 'is-active'), key: 'live', onClick: function () { setView('live'); } }, [h(Icon, { name: 'radar', size: 13, key: 'i' }), '雷达', h('span', { className: 'dsr-tab__count' }, String(active.length))]),
+        h('button', { type: 'button', className: cx('dsr-tab', view === 'workspaces' && 'is-active'), key: 'workspaces', onClick: function () { setView('workspaces'); } }, [h(Icon, { name: 'folder', size: 13, key: 'i' }), '工作区', h('span', { className: 'dsr-tab__count' }, String(workspaceCount))]),
+        h('button', { type: 'button', className: cx('dsr-tab', view === 'usage' && 'is-active'), key: 'usage', onClick: function () { setView('usage'); } }, [h(Icon, { name: 'token', size: 13, key: 'i' }), '用量']),
+        h('button', { type: 'button', className: cx('dsr-tab', view === 'activity' && 'is-active'), key: 'activity', onClick: function () { setView('activity'); } }, [h(Icon, { name: 'activity', size: 13, key: 'i' }), '统计信息']),
+        h('button', { type: 'button', className: cx('dsr-tab', view === 'search' && 'is-active'), key: 'search', onClick: function () { setView('search'); } }, [h(Icon, { name: 'search', size: 13, key: 'i' }), '搜索']),
+        h('button', { type: 'button', className: cx('dsr-tab', view === 'relay' && 'is-active'), key: 'relay', onClick: function () { setView('relay'); } }, [h(Icon, { name: 'relay', size: 13, key: 'i' }), '接力', (state.relays || []).length > 0 ? h('span', { className: 'dsr-tab__count' }, String(state.relays.length)) : null]),
       ]),
       h('span', { className: cx('dsr-footer__status', 'is-' + state.streaming), key: 'stream' }, [
         h('span', { className: 'dsr-dot', 'aria-hidden': 'true' }),
@@ -3167,9 +3180,10 @@ function RadarPage(props) {
           onSelect: onSelect, onOpenFull: onOpenFull, onOpen: onOpen, onPin: onPin,
           onShowStats: function (scope) { if (typeof controller.showStatisticsFor === 'function') controller.showStatisticsFor(scope); },
         }) : null,
-        view === 'usage' ? h(UsageView, { key: 'usage', entries: filterEntries(state.entries, state.ui.query), state: state, controller: controller, now: now, onSelect: onSelect, onOpenFull: onOpenFull }) : null,
-        view === 'activity' ? h(ActivityView, { key: 'activity', state: state, controller: controller, now: now, onSelect: onSelect }) : null,
+        view === 'usage' ? h(UsageView, { key: 'usage', entries: filterEntries(state.entries, state.ui.query), state: state, controller: controller, now: now, onSelect: onSelect, onOpenFull: onOpenFull, onOpen: onOpen }) : null,
+        view === 'activity' ? h(ActivityView, { key: 'activity', state: state, controller: controller, now: now, onSelect: onSelect, onOpen: onOpen }) : null,
         view === 'search' ? h(PageSearchView, { key: 'search', state: state, controller: controller, onOpen: onOpen }) : null,
+        view === 'relay' ? h(ManagerRelayView, { key: 'relay', state: state, controller: controller, now: now }) : null,
       ]),
       settingsOpen ? h('aside', { className: 'dsr-page__settings', key: 'settings', 'aria-label': '雷达设置' },
         h(PrefsSidebar, { controller: controller, prefs: state.prefs, state: state, variant: 'page', onClose: function () { controller.togglePrefs(); } })
@@ -3207,7 +3221,7 @@ function TreePanel(props) {
   const paths = Array.isArray(forest.path) ? forest.path : [];
   const notice = state.tree ? state.tree.notice : null;
   const rounds = state.tree && state.tree.rounds ? state.tree.rounds : {};
-  const totalRounds = Object.keys(rounds).reduce(function (sum, id) {
+  const totalRounds = branchSubtreeIds(forest.root).reduce(function (sum, id) {
     const value = rounds[id];
     return sum + (value !== null && value !== undefined && Array.isArray(value.turns) ? value.turns.length : 0);
   }, 0);
@@ -3219,7 +3233,7 @@ function TreePanel(props) {
       ]),
       h('p', { className: 'dsr-cv__sub', key: 'sub' }, [
         forest.total > 1 ? forest.total + ' 个会话' : '1 个会话',
-        totalRounds > 0 ? totalRounds + ' 轮' : '还没有轮次',
+        totalRounds > 0 ? '已加载 ' + totalRounds + ' 轮' : '还没有轮次',
       ].join(' · ')),
     ]),
     h('div', { className: 'dsr-cv__actions', key: 'actions' }, [
@@ -3270,11 +3284,16 @@ function TreePanel(props) {
       onClick: function () { controller.clearTreeNotice(); },
     }, '知道了'),
   ]);
-  return h('section', { className: 'dsr-cv' }, [
-    head,
-    statrow,
-    crumbs,
-    noticeRow,
+  const panelRef = useRef(null);
+  const scrollPositions = useRef(controller.treeScroll || (controller.treeScroll = new Map()));
+  React.useLayoutEffect(function () {
+    const panel = panelRef.current;
+    if (!panel) return;
+    panel.scrollTop = scrollPositions.current.get(sessionId) || 0;
+    return function () { scrollPositions.current.set(sessionId, panel.scrollTop); };
+  }, [sessionId]);
+  return h('section', { className: 'dsr-cv', ref: panelRef }, [
+    h('div', { className: 'dsr-cv__chrome', key: 'chrome' }, [head, statChips.length > 0 ? statrow : null, crumbs, noticeRow]),
     h(SessionTree, {
       key: 'tree',
       controller: controller,
@@ -3288,33 +3307,21 @@ function TreePanel(props) {
 }
 
   /**
- * The conversation's single tree entry: one icon button in the corner. The
- * panel it opens owns the right edge, so the button steps aside while it is in
- * front (the controller re-publishes, so no timer is needed).
+ * Guide glyph for the sidebar's own "what can I open here" page. The floating
+ * tree button is gone on purpose: the tree is reachable from the right Sidebar
+ * tab, the split pane's own branch icon and the radar's detail panel.
  */
-function TreeFab(props) {
-  const controller = props.controller;
-  const state = useRadar(controller);
-  const sessionId = typeof state.currentId === 'string' ? state.currentId : '';
-  if (sessionId === '') return null;
-  const open = typeof controller.treePanelOpen === 'function' && controller.treePanelOpen(sessionId) === true;
-  if (open) return null;
-  return h('button', {
-    type: 'button',
-    className: 'dsr-treefab',
-    title: '会话树 · 每一轮的指令、回复与改动，可以从任意一轮回退或分叉',
-    'aria-label': '打开会话树',
-    onClick: function () { controller.toggleTreeSidebar(sessionId); },
-  }, h(Icon, { name: 'branch', size: 16 }));
-}
-
-/** Guide glyph for the sidebar's own "what can I open here" page. */
 function TreeGuideIcon(props) {
   const size = props && Number(props.size) > 0 ? Number(props.size) : 16;
   return h(Icon, { name: 'branch', size: size });
 }
 
-function RadarPanelIcon(props) {
+/**
+ * Session-manager mark for the sidebar: three stacked rows (the list) with a
+ * radar arc riding the top-right corner, so the entry still reads as the same
+ * family as the in-page radar without being just a radar.
+ */
+function ManagerPanelIcon(props) {
   const size = props.size || 16;
   return h('svg', {
     viewBox: '0 0 16 16',
@@ -3328,10 +3335,12 @@ function RadarPanelIcon(props) {
     'aria-hidden': 'true',
     'data-dsh-panel-entry': 'session-manager',
   }, [
-    iconCircle(8, 8, 6.1, { opacity: 0.32, key: 'a' }),
-    iconCircle(8, 8, 3.1, { opacity: 0.55, key: 'b' }),
-    iconPath('M8 8V2', { key: 'sweep' }),
-    h('circle', { cx: 8, cy: 8, r: 1, fill: 'currentColor', stroke: 'none', key: 'dot' }),
+    iconRect(1.8, 3, 8.4, 10, 1.6, { key: 'frame' }),
+    iconPath('M3.6 5.8h4.8', { key: 'r1' }),
+    iconPath('M3.6 8h3.2', { key: 'r2' }),
+    iconPath('M3.6 10.2h4.8', { key: 'r3' }),
+    h('path', { d: 'M11.4 6.4a4 4 0 0 1 2.4 3.6', opacity: 0.75, key: 'arc' }),
+    h('circle', { cx: 11.3, cy: 5, r: 1.05, fill: 'currentColor', stroke: 'none', key: 'dot' }),
   ]);
 }
 
@@ -3340,7 +3349,7 @@ function installRadarStyles() {
   const id = 'dsh-session-manager';
   // The plugin bundle can be hot-reloaded while the previous style tag is still
   // mounted. Update that tag in place instead of returning early, otherwise the
-  // new UI renders with stale CSS (card appearance controls stop taking effect).
+  // new UI renders with stale CSS (new rules would never take effect).
   const selector = 'style[data-plugin-css="' + id + '"], style[data-plugin="' + id + '"]';
   const existing = typeof document.querySelectorAll === 'function'
     ? document.querySelectorAll(selector)
@@ -3548,21 +3557,25 @@ function apply(ctx) {
       console.warn('[dsh-session-manager] slot registration failed:', slot, error);
     }
   };
-  register('sidebar.panellist', { name: 'sidebar.panellist', id: 'session-manager', order: 17, label: function () { return '会话雷达'; } }, RadarPanelIcon);
+  register('sidebar.panellist', { name: 'sidebar.panellist', id: 'session-manager', order: 17, label: function () { return '会话管理器'; } }, ManagerPanelIcon);
   register('main', { name: 'main', key: 'session-manager' }, function (props) { return h(RadarPage, { controller: controller }); });
-  // Declaring the host conversation slot as a child gives the split panel its
-  // own renderSlot/SessionProvider seats: every pane renders the real
-  // conversation behind an explicit session reference, not a telemetry copy.
+  // The split board gets its own seat, which is what makes the host hand this
+  // entry a SessionProvider: each column binds a retained session to the host's
+  // reusable `conversation.content` factory through it, so every column keeps
+  // its own composer, approvals and attachments.
   register('main', {
     name: 'main',
     key: 'session-manager.split',
-    children: { 'main.conversation': { kind: 'single', scope: 'session-maybe' } },
   }, function (props) {
     // Keep the live seat object stable: a new one on every render would defeat
     // the pane memo and re-render the conversations on each telemetry publish.
     const live = useMemo(function () {
-      return { renderSlot: props.renderSlot, SessionProvider: props.SessionProvider };
-    }, [props.renderSlot, props.SessionProvider]);
+      return {
+        renderFactory: props.renderFactorySlot,
+        renderSlot: props.renderSlot,
+        SessionProvider: props.SessionProvider,
+      };
+    }, [props.renderFactorySlot, props.renderSlot, props.SessionProvider]);
     return h(SplitWorkspace, { controller: controller, live: live });
   });
   register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.dock' }, Dock, function () { return { controller: controller }; });
@@ -3570,12 +3583,17 @@ function apply(ctx) {
   // handle, and the rewind dialog. They are separate occupants so the tab bar
   // can exist even when the dock is closed.
   register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.sessiondock' }, SessionDock, function () { return { controller: controller }; });
-  register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.dockfab' }, DockFab, function () { return { controller: controller }; });
+  register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.dockfab' }, PinCurrentButton, function () { return { controller: controller }; });
   register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.tabs' }, WorkspaceTabs, function () { return { controller: controller }; });
   register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.rollback' }, RollbackDialog, function () { return { controller: controller }; });
-  // The tree's entry is one slot occupant: it needs only the radar controller,
-  // so the button exists even on a host whose Sidebar service comes up late.
-  register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.tree' }, TreeFab, function () { return { controller: controller }; });
+  // The Ctrl+Tab switcher: always mounted so it can own the key gesture, and it
+  // renders nothing at rest.
+  register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.switcher' }, SessionSwitcher, function () { return { controller: controller }; });
+  // One visible way into the split board from inside a conversation, next to the
+  // session title's own utilities; the tab strip and the dock carry the rest.
+  register('conversation.session.header.utilities', { name: 'conversation.session.header.utilities', id: 'session-manager.split', order: 30 }, SplitEntryButton, function () { return { controller: controller }; });
+  // The relay editor: one dialog that writes a hand-off between two sessions.
+  register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.relay' }, RelayDialog, function () { return { controller: controller }; });
   // Recreate these registrations with the Sidebar services' own lifetime.
   const mountTreePanel = function (side) {
     const treeTabDefinition = function () {
@@ -3790,6 +3808,40 @@ function apply(ctx) {
     } catch (error) {
       console.warn('[dsh-session-manager] split shortcut registration failed:', error);
       allRegistered = false;
+    }
+    // Ctrl+Tab floats every active session. The overlay also listens for the
+    // gesture itself, so this binding is the discoverable half: it shows up in
+    // the host's shortcut list and survives a host that refuses Tab.
+    const switcherCommand = function (withWeb) {
+      const defaults = {
+        'desktop:windows': { code: 'Tab', modifiers: ['ctrl'] },
+        'desktop:macos': { code: 'Tab', modifiers: ['ctrl'] },
+        'desktop:linux': { code: 'Tab', modifiers: ['ctrl'] },
+      };
+      if (withWeb) {
+        // A browser refuses Tab on one modifier: primary+alt keeps it legal, and
+        // the overlay's own listener still catches the plain Ctrl+Tab gesture.
+        defaults['web:windows'] = { code: 'Tab', modifiers: ['primary', 'alt'] };
+        defaults['web:macos'] = { code: 'Tab', modifiers: ['primary', 'alt'] };
+      }
+      return {
+        id: 'sessionRadar.switcher',
+        label: function () { return '浮起所有活跃会话（Ctrl+Tab）'; },
+        aliases: ['session switcher', 'switch active sessions'],
+        defaults,
+        regions: ['page'],
+        modals: [],
+        resolve: function () { return { status: 'handled', run: function () { controller.stepSwitcher(1); } }; },
+      };
+    };
+    try {
+      disposers.push(shortcuts.register(switcherCommand(true)));
+    } catch (error) {
+      try {
+        disposers.push(shortcuts.register(switcherCommand(false)));
+      } catch (retryError) {
+        console.warn('[dsh-session-manager] switcher shortcut registration failed:', error, retryError);
+      }
     }
     // Only claim host coverage when every command really registered: the in-page fallback
     // in Dock must stay armed while any of them is missing.

@@ -55,7 +55,7 @@ const bundle = [
   '',
   '    exports.apply = apply;',
   '    exports.inject = inject;',
-  "    if (globalThis.__DSR_TEST__ === true) exports.__components = { Dock, RadarPage, DetailPanel, SessionRow, PrefsMenu, EmptyRadar, UsageView, ActivityView, PageSearchView, SearchResultsPanel, SessionCard, WorkspaceBoard, HistorySessionCard, BulkBar, SessionTreeSection, SessionTree, TreeSessionNode, TreeRoundRow, TreePanel, TreeFab, PrefsSidebar, WorkspaceTabs, SessionDock, DockFab, SplitWorkspace, SplitPane, RollbackDialog, SplitSettings, ArchiveSettings, WsRoundDiff, WsDiffFiles, RadarController };",
+  "    if (globalThis.__DSR_TEST__ === true) exports.__components = { Dock, RadarPage, DetailPanel, SessionRow, PrefsMenu, EmptyRadar, UsageView, ActivityView, PageSearchView, SearchResultsPanel, SessionCard, WorkspaceBoard, HistorySessionCard, BulkBar, SessionTreeSection, SessionTree, TreeSessionNode, TreeRoundRow, TreePanel, PrefsSidebar, WorkspaceTabs, SessionDock, PinCurrentButton, SplitWorkspace, SplitPane, SplitEntryButton, SessionSwitcher, SwitcherClock, RelayDialog, WsRelayRow, RollbackDialog, SplitSettings, ArchiveSettings, WsRoundDiff, WsDiffFiles, RadarController };\n    if (globalThis.__DSR_TEST__ === true) exports.__treeHelpers = { treeChildIndex, treeSubagentTraces, splitPaneLayout };",
   '    return module.exports;',
   '  },',
   '});',

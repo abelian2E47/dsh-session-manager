@@ -301,12 +301,15 @@ export function createTelemetry(row) {
     completedAt: 0,
     phase: 'idle',
     model: '',
+    requestConfig: null,
     provider: '',
     preset: '',
     contextWindow: 0,
     lastUsage: null,
     eventTokens: null,
     reasoning: '',
+    // A relay handoff forwards this whole reply as the next prompt, so it is
+    // kept longer than the one-line preview it also serves.
     lastText: '',
     lastPrompt: '',
     pendingCalls: {},
@@ -371,7 +374,7 @@ export function applyProjectionValues(telemetry, values) {
   const outline = isRecord(values.turnOutline) && Array.isArray(values.turnOutline.turns) ? values.turnOutline.turns : undefined;
   if (outline !== undefined && outline.length > 0) {
     const last = outline[outline.length - 1];
-    if (telemetry.lastText === '' && typeof last.response === 'string') telemetry.lastText = truncate(last.response, 500);
+    if (telemetry.lastText === '' && typeof last.response === 'string') telemetry.lastText = truncate(last.response, LAST_TEXT_MAX);
     if (telemetry.lastPrompt === '' && typeof last.prompt === 'string') telemetry.lastPrompt = truncate(last.prompt, 260);
   }
 }
@@ -405,6 +408,8 @@ export const MAX_TURNS = 200;
 export const MAX_TURN_PROMPT = 4000;
 export const MAX_TURN_TEXT = 6000;
 export const MAX_TURN_REASONING = 2500;
+/** The reply preview is also what a relay handoff forwards, so it is not one line. */
+const LAST_TEXT_MAX = 6000;
 
 /** Tool calls kept per turn: enough to read one whole round of work. */
 export const MAX_TURN_CHAIN = 40;
@@ -427,6 +432,7 @@ function openTurn(telemetry, index, at) {
     calls: 0,
     models: {},
     modelTokens: {},
+    reasoningEfforts: [],
     model: '',
     prompt: '',
     text: '',
@@ -608,11 +614,16 @@ export function reduceEvent(telemetry, input) {
       // The live line only ever shows a preview, so it stays short; the turn keeps
       // the whole body so the panel can unfold the real reply later.
       if (fullReasoning !== '') telemetry.reasoning = truncate(fullReasoning, 220);
-      if (hasText) telemetry.lastText = truncate(fullText, 500);
+      if (hasText) telemetry.lastText = truncate(fullText, LAST_TEXT_MAX);
       if (Object.keys(telemetry.pendingCalls).length > 0) telemetry.phase = 'tool';
       else telemetry.phase = hasText ? 'responding' : 'thinking';
       const messageTurn = ensureTurn(telemetry, time);
-      const modelName = typeof source.model === 'string' && source.model.trim() !== '' ? source.model.trim() : (telemetry.model || '未标注模型');
+      const modelName = typeof source.model === 'string' && source.model.trim() !== '' ? source.model.trim() : (telemetry.requestConfig?.model || '未标注模型');
+      const request = telemetry.requestConfig;
+      if (request && request.model === modelName && (!source.provider || request.provider === source.provider)) {
+        const effort = typeof request.reasoningEffort === 'string' && request.reasoningEffort !== '' ? request.reasoningEffort : 'default';
+        if (!messageTurn.reasoningEfforts.includes(effort)) messageTurn.reasoningEfforts.push(effort);
+      }
       const messageTokens = isRecord(data.usage) ? promptTokens(data.usage) + (Number(data.usage.outputTokens) || 0) : 0;
       messageTurn.calls = (Number(messageTurn.calls) || 0) + 1;
       if (!isRecord(messageTurn.models)) messageTurn.models = {};
@@ -768,6 +779,13 @@ export function reduceEvent(telemetry, input) {
       const config = isRecord(header.config) ? header.config : {};
       if (typeof config.provider === 'string') telemetry.provider = config.provider;
       if (typeof config.model === 'string') telemetry.model = config.model;
+      telemetry.requestConfig = { ...config };
+      const turn = currentTurn(telemetry);
+      if (turn && turn.endedAt === 0) {
+        if (typeof config.model === 'string' && !turn.model) turn.model = config.model;
+        const effort = typeof config.reasoningEffort === 'string' && config.reasoningEffort !== '' ? config.reasoningEffort : 'default';
+        if (!turn.reasoningEfforts.includes(effort)) turn.reasoningEfforts.push(effort);
+      }
       break;
     }
     case 'model/selection': {
@@ -954,6 +972,7 @@ export function buildTurnViews(telemetry, now = Date.now()) {
       models: isRecord(turn.models) ? { ...turn.models } : {},
       modelTokens: isRecord(turn.modelTokens) ? { ...turn.modelTokens } : {},
       model: turn.model || '',
+      reasoningEfforts: Array.isArray(turn.reasoningEfforts) ? turn.reasoningEfforts.slice() : [],
       reasoning: turn.reasoning || '',
       chain: turn.chain.slice(0, MAX_TURN_CHAIN),
       chainTotal: turn.chain.length,
@@ -1065,7 +1084,9 @@ export function deriveEntry(row, telemetry, options = {}) {
     deliverables: telemetry.deliverables.slice().sort((a, b) => b.at - a.at),
     deliverableCount: telemetry.deliverables.length,
     deliveryState: telemetry.deliverables.some(item => item.kind === 'presented') ? 'delivered' : telemetry.deliverables.length > 0 ? 'changed' : 'none',
-    lastText: telemetry.lastText,
+    // Cards and rows only ever show the first line, so the snapshot carries a
+    // preview: the full reply stays on the telemetry record for relay handoff.
+    lastText: telemetry.lastText.length > 400 ? telemetry.lastText.slice(0, 400) : telemetry.lastText,
     lastPrompt: telemetry.lastPrompt,
     reasoning: telemetry.reasoning,
     elapsedMs,
@@ -2963,6 +2984,56 @@ export function splitColumns(count, preference = 0) {
   return 3;
 }
 
+/**
+ * Share of one axis each split track gets. The user drags the dividers, so the
+ * grid stores ratios rather than pixels: the same layout then survives a resize,
+ * a different pane count or a reload without measuring anything.
+ *
+ * A stored list that does not describe exactly `count` tracks is discarded in
+ * favour of equal shares — a stale list from another pane count would otherwise
+ * squeeze the new panes into the wrong columns.
+ */
+export function normalizeSplitRatios(value, count) {
+  const tracks = Math.max(1, Math.min(6, Math.floor(Number(count) || 1)));
+  const list = Array.isArray(value) ? value : [];
+  const equal = new Array(tracks).fill(1 / tracks);
+  if (list.length !== tracks) return equal;
+  const shares = list.map(item => Number(item));
+  if (shares.some(share => !Number.isFinite(share) || share <= 0)) return equal;
+  const total = shares.reduce((sum, share) => sum + share, 0);
+  if (!(total > 0)) return equal;
+  return shares.map(share => share / total);
+}
+
+/** Smallest share one track keeps while dragging; the rest of the axis floats. */
+export const SPLIT_TRACK_MIN = 0.12;
+
+/**
+ * Move the divider at `index` by `delta` (a fraction of the axis). Only the two
+ * neighbouring tracks change, the pair keeps its combined share, and neither
+ * side may shrink below the minimum, so a drag can never make a pane disappear.
+ */
+export function resizeSplitRatios(value, count, index, delta) {
+  const tracks = Math.max(1, Math.min(6, Math.floor(Number(count) || 1)));
+  const ratios = normalizeSplitRatios(value, tracks);
+  const at = Math.floor(Number(index));
+  if (at < 0 || at >= tracks - 1) return ratios;
+  const pair = ratios[at] + ratios[at + 1];
+  const min = Math.min(SPLIT_TRACK_MIN, pair / 2);
+  const next = Math.max(min, Math.min(pair - min, ratios[at] + (Number(delta) || 0)));
+  const out = ratios.slice();
+  out[at] = next;
+  out[at + 1] = pair - next;
+  return out;
+}
+
+/** True when every track is the same width, i.e. the user has not customised. */
+export function splitRatiosAreEven(value, count) {
+  const tracks = Math.max(1, Math.min(6, Math.floor(Number(count) || 1)));
+  const ratios = normalizeSplitRatios(value, tracks);
+  return ratios.every(share => Math.abs(share - 1 / tracks) < 0.002);
+}
+
 /** Move one item to a new index, keeping the rest in order. */
 export function moveInList(list, id, toIndex) {
   const items = Array.isArray(list) ? list.slice() : [];
@@ -3057,3 +3128,172 @@ export function writeStoredJson(storage, key, value) {
     return false;
   }
 }
+
+/* ---- switch order, state rings and session relay -------------------------- */
+
+/** A tool call past this window turns the light red, here and on every card. */
+export const RING_STALL_MS = 10 * 60 * 1000;
+
+/** A session is live while it works, or while it waits on the reader. */
+export function entryIsLive(entry) {
+  if (!isRecord(entry)) return false;
+  if (entry.running === true) return true;
+  return entry.status === 'running' || entry.status === 'tool' || entry.status === 'approval' || entry.status === 'question';
+}
+
+/** Waiting on you, or finished and still unreviewed. */
+export function entryNeedsAttention(entry) {
+  if (!isRecord(entry)) return false;
+  return entry.status === 'approval' || entry.status === 'question' || entry.unread === true;
+}
+
+/**
+ * The one state a tab or a switcher card paints:
+ *   run     working, tool call still inside the safe window (green light)
+ *   stalled a tool call that ran past the stall window (red light)
+ *   wait    waiting for an approval or an answer (amber light)
+ *   review  finished, nobody looked at it yet (amber ring around the card)
+ *   idle    nothing to say
+ */
+export function entryRing(entry, options = {}) {
+  if (!isRecord(entry)) return 'idle';
+  const stallMs = Math.max(60 * 1000, Number(options.stallMs) || RING_STALL_MS);
+  const toolMs = Math.max(0, Number(entry.currentTool?.elapsedMs) || 0);
+  const busy = entry.running === true || entry.status === 'running' || entry.status === 'tool';
+  if (busy && (entry.stalled === true || toolMs >= stallMs)) return 'stalled';
+  if (busy) return 'run';
+  if (entry.status === 'approval' || entry.status === 'question') return 'wait';
+  if (entry.unread === true) return 'review';
+  return 'idle';
+}
+
+/**
+ * The quick-switch order the keyboard gesture and the overlay share: sessions
+ * doing something come first (the ones waiting on you on top), then the pinned
+ * ones in tab order. Anything else stays out - a switch list is not a history.
+ */
+export function switchOrder(entries, pinOrder) {
+  const list = (Array.isArray(entries) ? entries : []).filter(entry => isRecord(entry) && entry.archived !== true);
+  const byId = new Map(list.map(entry => [entry.id, entry]));
+  const out = [];
+  const seen = new Set();
+  const active = list
+    .filter(entry => entryIsLive(entry) || entryNeedsAttention(entry))
+    .sort((left, right) => {
+      const rankLeft = entryNeedsAttention(left) ? 0 : 1;
+      const rankRight = entryNeedsAttention(right) ? 0 : 1;
+      if (rankLeft !== rankRight) return rankLeft - rankRight;
+      return (Number(right.updatedAt) || 0) - (Number(left.updatedAt) || 0);
+    });
+  for (const entry of active) {
+    if (seen.has(entry.id)) continue;
+    seen.add(entry.id);
+    out.push({ entry: entry, pinned: false, active: true });
+  }
+  for (const id of Array.isArray(pinOrder) ? pinOrder : []) {
+    const entry = byId.get(id);
+    if (entry === undefined || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ entry: entry, pinned: true, active: false });
+  }
+  return out;
+}
+
+/** Tab order: everything doing something first, then the pinned tabs as ordered. */
+export function tabOrderIds(entries, pinOrder) {
+  return switchOrder(entries, pinOrder).map(row => row.entry.id);
+}
+
+/* ---- relay: hand one session's finished round to the next one ------------- */
+
+export const RELAY_MODES = new Set(['self', 'other']);
+export const RELAY_TRIGGERS = new Set(['done', 'review']);
+
+/** One relay, normalised: what fires it, who receives it and what it carries. */
+export function normalizeRelay(value, index = 0) {
+  const raw = isRecord(value) ? value : {};
+  const text = (input, max) => (typeof input === 'string' ? input.slice(0, max) : '');
+  const mode = RELAY_MODES.has(raw.mode) ? raw.mode : 'self';
+  const trigger = RELAY_TRIGGERS.has(raw.trigger) ? raw.trigger : 'done';
+  const model = isRecord(raw.model) && typeof raw.model.model === 'string' && raw.model.model !== ''
+    ? {
+      provider: text(raw.model.provider, 60),
+      model: text(raw.model.model, 120),
+      reasoningEffort: text(raw.model.reasoningEffort, 40),
+    }
+    : null;
+  return {
+    id: text(raw.id, 60) || 'relay-' + index,
+    sourceId: text(raw.sourceId, 120),
+    /** 'self' keeps the work in one conversation, 'other' hands it to another. */
+    mode: mode,
+    targetId: mode === 'other' ? text(raw.targetId, 120) : '',
+    /** 'done' fires when a round finishes; 'review' only once you opened it. */
+    trigger: trigger,
+    /** Let the source model write the receiving prompt from this spec. */
+    handoff: raw.handoff === true,
+    /** The spec handed to the writing model, or the literal prompt when handoff is off. */
+    prompt: typeof raw.prompt === 'string' ? raw.prompt.slice(0, 8000) : '',
+    model: model,
+    /** One shot: the relay disables itself after a successful delivery. */
+    once: raw.once === true,
+    enabled: raw.enabled !== false,
+    createdAt: Number(raw.createdAt) || 0,
+    /** Last round it already handled, so one completion never fires twice. */
+    lastTurn: Number(raw.lastTurn) || 0,
+    lastRunAt: Number(raw.lastRunAt) || 0,
+    lastError: text(raw.lastError, 300),
+    /** idle | drafting | delivering | done | error */
+    phase: ['drafting', 'delivering', 'done', 'error'].includes(raw.phase) ? raw.phase : 'idle',
+  };
+}
+
+/** Every relay, de-duplicated by id and stripped of the ones that cannot fire. */
+export function normalizeRelays(value) {
+  const list = Array.isArray(value) ? value : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const relay = normalizeRelay(item, out.length);
+    if (relay.sourceId === '' || seen.has(relay.id)) continue;
+    if (relay.mode === 'other' && relay.targetId === '') continue;
+    seen.add(relay.id);
+    out.push(relay);
+    if (out.length >= 40) break;
+  }
+  return out;
+}
+
+/** Fill the template slots so one relay serves every session. */
+export function relayPromptFor(relay, facts = {}) {
+  const template = typeof relay?.prompt === 'string' ? relay.prompt : '';
+  const values = {
+    title: String(facts.title || '上游会话'),
+    turn: String(Number(facts.turn) || 0),
+    summary: String(facts.summary || ''),
+    changed: String(Number(facts.changed) || 0),
+    workspace: String(facts.workspace || ''),
+  };
+  return template.replace(/\{(title|turn|summary|changed|workspace)\}/g, function (match, key) {
+    const value = values[key];
+    return value === undefined ? match : value;
+  }).trim();
+}
+
+/** The instruction that makes the source model write the receiver's prompt. */
+export function relayDraftPrompt(relay, facts = {}) {
+  const spec = String(relay?.prompt || '').trim();
+  const head = [
+    facts.title ? '本会话：' + facts.title : '',
+    facts.turn ? '刚结束第 ' + facts.turn + ' 轮' : '',
+    facts.workspace ? '工作区：' + facts.workspace : '',
+  ].filter(Boolean).join('；');
+  const lines = [
+    '你现在是接力交接人。只输出下一段可以直接发给接手者的提示词正文，不要解释、不要寒暄、不要代码块围栏。',
+    '写之前先看这一轮的实际情况：完成了什么、哪些结论必须传下去、什么还没做完。',
+    '规范（必须遵守）：' + (spec === '' ? '让接手者能直接继续干活：目标、已完成、待办、约束、验收方式。' : spec),
+  ];
+  if (head !== '') lines.unshift(head);
+  return lines.join('\n');
+}
+

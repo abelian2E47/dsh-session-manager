@@ -10,21 +10,70 @@
 
 ### 功能
 
-- **顶部标签栏**：固定会话排成浏览器标签，带状态点、未读提示和分屏标记；拖动换顺序，中键或 × 取消固定，`+` 搜索并固定新会话，右侧一枚图标即可打开会话树、分屏和会话坞。整条栏是 `-webkit-app-region: drag`，桌面版可以拖窗口。
-- **右侧会话坞**：固定 / 分屏 / 归档三个页签，可拖动左缘调宽度。固定页签支持拖动排序，分屏页签直接控制列数与聚焦，归档页签里放着自动归档策略和已归档列表（恢复、上锁、永久删除）。
-- **分屏监控**：最多 6 个会话并排，每个窗格渲染宿主的真实会话界面（`main.conversation` + 独立的 SessionProvider），所以输入框、工具调用、审批、流式输出都在。点击窗格即聚焦，聚焦窗格有强调描边和左上角序号；`Alt` + `1–6` 直达，`Alt` + `[` `]` 前后切换。可以只看一个窗格、按 2 / 3 列排布、随时加入或移出会话。
-- **会话树**：右侧栏里的面板，这一支的每一轮都在——你的指令一行、AI 的回复一行、这一轮的摘要一行。每轮自带 **diff 条**：`+新增 / −删除 / 文件数` 的总量，加最多三个文件的小标签，点开就是逐文件的行级差异（本地解析，缺少行级数据时向宿主的 `api/changes.diff` 读取）。从某轮分出去的新分支挂回那一轮下面，面包屑显示从最早祖先到当前会话的路径。
+- **顶部标签栏**：把你在盯的会话排成浏览器标签——**正在运行 / 等你处理 / 等你验收的会话自动上栏**，再往后是你固定的那些。每枚标签带一圈状态灯：运行中亮绿灯、工具调用超过 10 分钟转红灯、跑完还没看过的整圈淡黄并挂一个点；运行中的标签左侧是呼吸灯而不是静态圆点。固定的标签可以拖动换顺序、中键或 × 取消固定（活跃自动上栏的没有关闭键），`+` 搜索并固定新会话，右侧图标分别打开分屏和会话坞（会话树在右侧栏自己的标签里）。整条栏是 `-webkit-app-region: drag`，桌面版可以拖窗口。
+- **右侧会话坞**：活跃 / 固定 / 分屏 / 接力 / 归档五个页签，可拖动左缘调宽度，页签选择会记住，页签只用图标加短标签、计数只挂在当前页上（五个页签在 353px 宽里也排得下）。活跃页签直接列出正在跑和等你的会话（不用先固定，**点一行就进入那个会话**，眼睛图标才打开侧边详情）；行首一条 3px 状态轨——运行绿、卡住红、等验收淡黄、等你处理橙，八行也一眼扫得完，行尾三个图标是上分屏 / 上锁 / 固定。固定页签支持拖动排序；分屏页签控制列数与每个窗格的会话；接力页签编排「这一轮跑完之后下一棒交给谁」；归档页签放着自动归档策略和已归档列表（恢复、上锁、永久删除）。
+- **分屏**：最多 6 个会话并排，**只加分割线、不套新界面**：每格就是宿主原本的会话界面（`conversation.content` 工厂 + 独立的 SessionProvider），输入框、审批、流式输出、壁纸全都在；管理动作在会话坞的「分屏」页签，屏幕上不多一个按钮。点击窗格即聚焦，聚焦窗格有强调描边和左上角序号；`Alt` + `1–6` 直达，`Alt` + `[` `]` 前后切换。**布局自己调**：拖动窗格之间的分隔条改列宽 / 行高（方向键微调、双击恢复等宽），比例随分屏一起记住；列宽有可读下限，窗口不够宽时自动减少列数、把窗格往下排，而不是挤成一条。分屏**不再折叠左侧会话栏**，也不另开一层工作区：新分栏就开在右边，左栏照旧可用。
+- **`Ctrl`+`Tab` 浮起切换**：会话铺成一片卡片浮在当前页上，背景毛玻璃虚化，选中的卡片描边高亮；卡片只给四件事——标题、本轮耗时、累计 token、轮数。顺序是「正在活跃」在前、「已固定」在后，**无关的旧会话不出现**。按住修饰键连点 `Tab` 走位、松手进入，`1–9` 直达，`Esc` 取消。
+- **固定当前会话按钮**：右下角一枚小按钮，点一下就固定（再点取消）你正在看的会话——全屏会话里顶端标签栏够不到时最有用；旁边的小角标是固定总数，灯光表示固定会话里有没有在跑的、有没有等你验收的。设置里可以关掉。
+- **会话接力**：编排「A 跑完 → 自动给 A 或 B 发下一轮」。可以写死提示词，也可以让上一轮的模型按你给的规范代写；还能指定下一棒用的模型与思考强度，支持只在跑完之后触发或等你验收之后触发，可以只跑一次。
+- **会话树**：右侧栏里的面板，这一支的每一轮都在——你的指令一行、AI 的回复一行、这一轮的摘要一行。每轮自带 **diff 条**：`+新增 / −删除 / 文件数` 的总量，加最多三个文件的小标签，点开就是逐文件的行级差异（本地解析，缺少行级数据时向宿主的 `api/changes.diff` 读取）。从某轮分出去的新分支挂回那一轮下面，面包屑显示从最早祖先到当前会话的路径。**子代理在独立分区**：树底「子代理工作轨迹」把子代理会话单独折叠列出（标着从哪个会话、第几轮派出），不混进普通分支；旁边的「显示」勾选框可以整套关掉，偏好会记住。
 - **回退到任意一轮**：每轮右侧的「回退」先给出计划——会切在哪一轮、有多少处写入可以反解、哪些文件只能看不能改。默认只切对话；勾上「同时把工作区文件回退到这一轮结束时」才按相反顺序写回文件，写回前把原文件备份到系统临时目录，失败的那一处跳过并报告。
 - **自动归档**：默认「沉默 30 天归档、归档 30 天删除」，两个天数都能改成 1–3650。运行中的会话、空白会话、上锁的会话、固定会话（可关掉这条）永远不会被自动收走。页面前台时每 30 分钟检查一次，手动「立即执行」需要点两下才会真的删除。
 - **保护会话**：雷达列表、卡片、详情、归档行、会话坞里都有锁图标，一键让某个会话逃过自动归档与自动删除。
-- **实况雷达**（原有能力）：右侧边缘常驻雷达入口，进行中 / 等待你 / 待验收一目了然；卡片矩阵给出轮次、步数、工具、产物、token 与上下文占用；支持按状态、时间、工作区、模型筛选与排序；疑似卡住的判定区间可调；统计页支持任意区间、按轮次归属 token、按工作区或会话收窄范围。
+- **会话管理器**（原「会话雷达」）：左栏入口已改名为「会话管理器」，雷达只是其中一块；页签依次是 雷达 / 工作区 / 用量 / 统计信息 / 搜索 / 接力。雷达页（原有能力）：从左栏「会话管理器」或快捷键打开，不再有浮在边缘的雷达按钮；进行中 / 等待你 / 待验收一目了然；卡片矩阵给出轮次、步数、工具、产物、token 与上下文占用；支持按状态、时间、工作区、模型筛选与排序；疑似卡住的判定区间可调；统计页支持任意区间、按轮次归属 token、按工作区或会话收窄范围。**点卡片 / 行就是进会话**，卡片和行上的眼睛图标才开侧边详情——想进去的时候不用先点开一层详情。
 - **工作区**：按工作区聚合历史会话，支持批量归档、恢复与永久删除（删除前二次确认）；左侧工作区栏可置顶。
+
+### 浮起切换（Ctrl+Tab）
+
+按住 `Ctrl` 连点 `Tab`，会话铺成一片卡片压在当前页上：背景立刻毛玻璃虚化，卡片从左到右、从上到下依次浮起，选中的那张描边高亮。松手 `Ctrl` 就进到高亮那一张，和 Windows 的窗口切换一个手感。
+
+- **正在活跃**（上段）：正在跑、等你处理、等你验收的会话，等你的排最前，其余按最近活动排；
+- **已固定**（下段）：剩下的固定会话，按标签栏顺序排；
+- 其它会话（没在跑、没在等你、也没固定）**不进这张表**——切换列表不是历史记录。
+
+每张卡片只给四件事：**标题、本轮耗时、累计 token、轮数**，外加左上角一枚状态灯——运行中绿灯、工具调用超过 10 分钟红灯、跑完等你验收时整圈淡黄。`Ctrl`+`Shift`+`Tab` / `←` `→` 前后走，`1–9` 直达第几张，鼠标移过即选中、点一下立刻切，`Esc` 取消，`Enter` 立即进入。切换对象如果正在分屏里，会聚焦它那一格而不是跳出分屏。顶部标签栏右侧的层叠图标是同一条入口（浏览器会拦 `Ctrl`+`Tab` 时用它，网页版宿主绑定是 `Ctrl`+`Alt`+`Tab`）。
+
+它是纯键盘驱动的一层浮层：只在打开时挂载、列表在打开时就定好，不跟随时钟重渲染，进出只有一次 transform/opacity 动画。
+
+![浮起切换](docs/screenshots/session-switcher.png)
+
+### 分屏怎么用
+
+分屏**没有自己的界面**：中间那块区域就是一份份真实的会话界面，之间只加一条可拖的分隔线。没有标题栏、没有工具条、没有窗格头，也没有底部说明条——所有管理动作都留在会话坞的「分屏」页签里，屏幕上只多出分割线本身。
+
+三个入口，任选其一：
+
+1. **会话标题栏右侧的分屏图标**（像田字格的那个）——点一下就把当前会话放进分屏并打开，再点收起。
+2. **顶部标签栏最右侧的分屏图标**——带一个数字，是当前窗格数；点开 / 收起。
+3. **右侧会话坞 →「分屏」页签**：改列数、加一格、给某一格换会话、调大小、移出，都在这一页。
+
+进入之后：
+
+| 想做的事 | 怎么做 |
+| --- | --- |
+| 换一个窗格操作 | 点窗格任意位置；聚焦的窗格只有一圈发丝内描边和一条顶部细线 |
+| 键盘换窗格 | `Alt`+`1…6` 直达第 N 个；`Alt`+`[` / `Alt`+`]` 前后循环 |
+| 调列宽 / 行高 | 直接拖两格之间的分隔线（悬停时变亮、拖动时变蓝）；方向键微调，双击恢复等宽 |
+| 加一格 | 会话坞 →「分屏」→「加入当前」，或从「固定」里把会话拖到某一格上 |
+| 给某一格换会话 | 会话坞 →「分屏」→ 该行的换会话图标；已经在分屏里的会和它互换 |
+| 调整顺序 | 拖会话坞里的窗格行，放到另一行上 |
+| 让某一格更大 | 会话坞 →「分屏」→ 该行的宽 / 高图标，让一格吃掉邻格的位置 |
+| 只看一个 | 会话坞 →「分屏」→ 该行的单屏图标，再点一次恢复 |
+| 回到普通会话 | `Esc`，或顶部标签栏的分屏图标 |
+| 移出某一格 | 会话坞 →「分屏」→ 该行的 `×` |
+
+**每格都是完整的会话界面。** 窗格里渲染的是宿主的真实对话（`conversation.content` 工厂 + 独立的 `SessionProvider`），输入框、附件、模型选择、审批控件、流式输出全都在，各自独立——发给谁就只发给谁，切换窗格不会丢草稿。
+
+**背景是共用的。** 分屏不画任何自己的底色：面板、网格、窗格、会话容器全部透明，所以宿主的壁纸（或渐变、纹理）在整块区域**连续铺开一份**，而不是每一格各贴一次。你把壁纸换成什么，分屏里看到的就是什么。
+
+**列宽自己调，窄了自动降列。** 比例存进本机；一列低于可读宽度时自动减少列数并把窗格往下排，而不是把对话挤成一条。打开分屏不折叠左侧会话栏，也不再另开一层工作区。
 
 ### 快捷键
 
 | 操作 | 桌面版 | 网页版 |
 | --- | --- | --- |
-| 打开 / 关闭右侧雷达 | `Alt`+`R` | `Ctrl`+`Alt`+`Shift`+`R` |
+| 浮起所有活跃会话 | `Ctrl`+`Tab` | `Ctrl`+`Alt`+`Tab` |
+| 打开 / 关闭会话管理器 | `Alt`+`R` | `Ctrl`+`Alt`+`Shift`+`R` |
 | 打开或收起分屏监控 | `Alt`+`Shift`+`S` | `Ctrl`+`Alt`+`Shift`+`S` |
 | 聚焦第 N 个窗格 | `Alt`+`1…6` | `Ctrl`+`Alt`+`1…6` |
 | 在固定会话 / 窗格间切换 | `Alt`+`[` `]` | `Ctrl`+`Alt`+`[` `]` |
@@ -35,17 +84,98 @@
 
 ### 设置
 
-**会话雷达 → 设置**里有五个页签：
+**会话管理器 → 设置**里有四个页签：
 
-- **外观**：卡片底色与纹理（只影响总览页）。
 - **范围**：打开实况、工作区与用量时的默认时间范围。
-- **分屏**：顶部标签栏、右侧会话坞的开关，会话坞宽度，分屏列数，以及打开分屏监控；底部列出快捷键。
+- **分屏**：顶部标签栏、右侧会话坞的开关，会话坞宽度，分屏列数，固定当前会话按钮开关，布局「等宽」还原（旁边的说明写明分隔条怎么用、会话栏始终展开），以及打开分屏监控；底部列出快捷键。
 - **归档**：自动归档开关、两个期限、固定会话保护、当前到期数、上次执行结果，以及已归档会话列表。
-- **显示**：右侧雷达入口、子会话、紧凑卡片、完成提醒与「疑似卡住」的安全区间。
+- **显示**：子会话、紧凑卡片、完成提醒与「疑似卡住」的安全区间。
 
 偏好、固定顺序、分屏布局、分支记录和归档账本都存在本机 `localStorage`（前缀 `dsh.sessionRadar.v1.`）。
 
+### 会话树性能与层级优化（开发版）
+
+- 会话名独立成行，状态与轮数下置；轮次保留用户要求，隐藏 AI 回答，直接显示 token、耗时、修改文件数，以及日志记录的模型和思考强度，点击「跳转」定位原对话。
+- 文件改动默认收起为一个按钮，点击后才显示 diff 列表，每批最多 6 处，支持收起和按文件名 / 路径搜索；每个文件的行级 diff 仍按需打开。历史缺少思考强度记录时显示「未记录」。
+- 长历史默认只挂载最近 40 轮；较早轮次分段展开，挂有分支的历史轮次始终保留入口。展开状态与阅读位置在会话来回切换时复用。
+- 未变化的历史缓存直接复用；并发刷新合并，分叉成功后不再等待额外目录刷新。最近访问的最多 3 个宿主会话保留 90 秒，帮助短时间往返切换。
+- 仅对话回退复用完整缓存；选择同时回退文件时仍先完整校验最新历史，读取失败会中止。回退计划加载有即时反馈并可取消。
+- `node --test --test-isolation=none test/tree-performance.test.mjs` 检查读取请求、回退与缓存；`node scripts/verify-tree-performance.mjs` 检查 1000 轮分段挂载、历史分支入口及浅色 / 深色 / 窄屏。
+
+### 会话接力怎么编
+
+会话坞 →「接力」页签 →「新建接力」，四件事：
+
+| 字段 | 说明 |
+| --- | --- |
+| 触发会话 | 哪一支跑完算「跑完」 |
+| 什么时候跑 | **这一轮跑完**就发；或者**等你看过之后**再发（你验收了才交接） |
+| 下一棒交给 | **本会话**（同一个对话接着干）或**另一个会话**（把活交出去，会真的切过去投递） |
+| 提示词 | 直接写；或者打开「让上一轮模型代写」，把规范交给上一轮的模型，它按现场情况写出这一轮的提示词再发过去 |
+
+还能指定下一棒用哪个模型 / 思考强度（服务商 → 模型 → 强度三级联动，留空就沿用原设置）、只跑一次、随时停用。提示词里可以用 `{title}` `{turn}` `{summary}` `{workspace}` 占位符。每行有「立即跑一次」可以不等前面就先试一枪，页签底部保留最近几次执行的结果，失败会写明原因。
+
 ### 更新日志
+
+**1.8.0 — 分屏只加分割线**
+
+- **分屏不再是一套新界面**：删掉面板标题栏（分屏监控 / 会话数 / 列数分段 / 加号 / 收起）、底部快捷键说明条、窗格头部（序号、标题、状态条、指标行、单屏 / 宽 / 高 / 分支 / 进入 / 移出六个按钮）。中间区域现在就是若干份真实会话界面，中间只加一条可拖的分隔线。
+- **窗格与「原来那个会话界面」一模一样**：每格只渲染宿主的 `conversation.content`，不再叠加任何自家 chrome，宿主的信息一条不删；聚焦、卡住、等验收、等你处理四个状态改用边缘 1–2px 的细线表示，不占空间。
+- **背景共用**：面板、网格、窗格、会话容器全部透明，宿主壁纸在整块区域连续铺开一份，不再每格各贴一次；同时把 `--dsr-center-left` 量出来，浮在角落的组件按真实会话列定位。
+- **管理动作收进会话坞**：加一格、换会话、拖动换序、单屏、宽 / 高、移出、恢复等宽、列数，全在「分屏」页签里；屏幕上因此不多一个按钮。
+- **固定按钮位置**：从右下角移到会话区域左上角（标签栏下方、会话栏右侧），并改为自己测量宿主列宽；分屏打开时自动让位隐藏（那时标签栏仍在，可以从栏上固定）。
+
+**1.7.0 — 点进去就到 · 图标化操作 · 更耐看的颜色**
+
+- **点卡片就是进会话**：雷达卡片、列表行、历史卡、用量卡、统计页会话行、会话坞的每一行，主点击都改成直接进入那个会话；要看详情改按行上的眼睛图标（详情仍在原来的侧边面板里）。以前「点一下先出详情、再点一下才进去」的两步没了。
+- **操作全面图标化、命中区变大**：页签、卡片按钮、接力行的编辑 / 立即跑 / 删除、详情页脚的重命名 / 复制 / 报告 / 停止都换成图标按钮，基础尺寸 34px（卡片头 30px、会话坞 32px、浮标 46px），鼠标不再需要瞄准一两个字。
+- **会话坞收敛**：页签改成图标＋短标签，计数只挂在当前页；每行行首多一条 3px 状态轨（运行绿 / 卡住红 / 等验收淡黄 / 等你处理橙），行尾图标默认半透明、悬停和当前行才亮起来——一屏能多放两行而不会看花。
+- **颜色校准**：「等验收」从警告橙改成淡黄（`--dsr-review`），标签栏、切换器卡片、分屏窗格、会话坞与固定按钮用同一个色调；切换器卡片的灯点从右上挪到左上，和标签栏的位置对齐。
+- **切换更轻**：暖会话缓存从 3 个 / 90 秒收到 2 个 / 45 秒，切会话先切宿主路由再合并发布，比原来少一次中间态渲染。
+
+**1.6.0 — 会话管理器 · 一键固定 · 每格可调大小**
+
+- **会话管理器**：左栏入口由「会话雷达」改名为「会话管理器」，雷达只是其中一个分区，页签依次是 雷达 / 工作区 / 用量 / 统计信息 / 搜索 / 接力。
+- **接力分区**：管理器页里直接排接力、看最近执行日志、新建一条，不用先打开右侧会话坞；数据与会话坞的「接力」页签共用同一份。
+- **固定改成一次点击**：右下角的小按钮从「展开固定列表」改成「固定 / 取消固定当前会话」，角标是固定总数，灯点报告固定会话里有没有在跑的、有没有等你验收的（全屏会话里最顺手）。
+- **每格可调大小**：分屏窗格头部新增「占两列宽 / 占两行高」两个按钮，单格就能吃掉邻格的位置；被大格盖住的分隔条自动隐藏，其它分隔条照常拖。
+- **入口图标换了**：「会话管理器」在左栏用列表＋雷达弧的图标，和页内雷达区分开。
+
+**1.5.0 — 会话卡片切换 · 自动上栏 · 会话接力**
+
+- **切换器重做**：会话不再分「置顶 / 最近两段」，改成一片卡片浮在当前页上——背景毛玻璃虚化、卡片依次浮起、选中描边高亮；每张只显示标题、本轮耗时、累计 token、轮数与状态灯（运行绿、超 10 分钟红、等验收淡黄）；顺序为「正在活跃 → 已固定」，无关会话不出现。支持 `1–9` 直达。
+- **活跃会话自动上栏**：运行中 / 等你处理 / 等你验收的会话自动出现在顶部标签栏，整圈状态灯跟着变；关闭这类标签只是取消固定，它仍然在栏上。
+- **分屏不再折叠左栏、不再共用聊天框**：删掉整套「折叠左栏 / 还原左栏」逻辑与统一输入框（`SplitComposer`、`SplitInputBridge`、`split.scope` 子槽）；每格使用宿主自己的输入框。列宽可拖，低于可读宽度时自动减少列数并往下排。
+- **会话接力**：新增接力引擎与编辑器——按「跑完 / 验收后」触发，投递到本会话或别的会话，可指定模型与思考强度，可让上一轮模型按规范代写提示词，支持一次性、停用、立即执行与执行日志。
+- **会话坞重排**：页签改为「活跃 / 固定 / 分屏 / 接力 / 归档」，页签选择跨开关记住（`setDockTab`）；活跃页签不再要求先固定，一行之内就能进入、固定、上锁、移出分屏。
+- **测试与验收**：`verify-chrome.mjs` 增加切换器 / 固定按钮 / 管理器 / 接力四段浏览器断言，`verify-switcher.mjs` 重写为键盘走位与窗格配置。
+
+**1.4.4 — 统一外观 · 自定义分屏布局**
+
+- **去掉卡片外观配置**：设置里不再有底色 / 纹理两排开关，总览页的会话卡片、工作区卡片、历史行与用量卡片改成同一套表面——发丝描边、极淡的竖向提亮、一个高度层级，浅色与深色主题各一套 token。切换主题不再需要重新挑配色。
+- **分屏布局可自定义**：窗格之间多了一条可拖拽的分隔条，改列宽 / 行高；方向键微调、双击恢复等宽，右上角「等宽」按钮一键还原。比例存进本机，重开、改窗格数、窗口缩放都按比例还原；窄窗口自动改成单列堆叠。
+- **左侧会话栏**：打开分屏从不收起左侧会话栏（1.5.0 起删掉了这条设置项）。
+- **移除浮动组件**：右侧常驻的雷达按钮与会话树浮动按钮都去掉了。雷达从左侧「会话管理器」或快捷键进入，会话树用右侧栏标签、分屏窗格的分支图标与雷达详情打开。
+- **会话树子代理分区**：子代理会话不再混在轮次里，树底单独一块「子代理工作轨迹」折叠显示，标出从哪个会话、第几轮派出；旁边的「显示」勾选框可整套开关（偏好记住）。当前分支上的子代理仍留在路径里。
+
+**1.4.3 — 切换范围按置顶 / 最近分组**
+
+- `Ctrl`+`Tab` 切换器改成两段：上段「置顶会话」按标签栏顺序、是默认切换范围；下段「最近活跃」只收 24 小时内动过的会话（仍在运行 / 等你的除外），更旧的会话不再出现。
+- 两段共用一个连续走位：继续按 `Tab` 会从置顶段进入最近段。
+
+**1.4.2 — 浮起切换 · 统一输入框**
+
+- 新增 `Ctrl`+`Tab` 浮起切换器：所有活跃会话铺成卡片，按住 `Ctrl` 连点 `Tab` 走位、松手进入，`Esc` 取消；只在打开时挂载，列表在打开时固定，进出一次动画。
+- 分屏底部新增**多会话统一输入框**：一个输入框，消息发给当前聚焦的窗格（走宿主 `setDraft` + `submit`）；窗格自己的输入框默认收起，等审批时状态条给出「处理」一键切回。
+- 右侧会话坞的「分屏」页签可以为每一格换会话（也可互换），并支持拖动窗格换顺序；把「固定」里的会话拖到窗格上即可替换该格。
+- 分屏窗格支持拖动序号换位置（事件委托实现，拖动过程中不重渲染任何窗格）。
+- 性能与动画：窗格 memo 比较保持标量、统一输入框与计时器各自独立渲染，切换器面板 `contain: layout paint` + 轻量遮罩，全部动效只动 transform/opacity 并尊重「减少动态效果」。
+
+**1.4.1 — 分屏修复**
+
+- 修复分屏打不开：面板注册时错误地重复声明了宿主已有的 `main.conversation` 子槽，注册被拒，`selectPanel` 因此一直报「main panel 未注册」。现在改用宿主可复用的 `conversation.content` 工厂，并只声明属于自己的会话作用域子槽。
+- 新增会话标题栏右侧的分屏图标，作为最直接的入口；进入分屏后左侧工作区栏自动收起，回到会话时自动还原。
+- 「分屏」页签与顶部标签栏的入口保持可用。
 
 **1.4.0 — 会话窗口系统**
 
@@ -55,11 +185,13 @@
 - 新增自动归档：沉默 N 天归档、归档 M 天删除（默认都是 30 天，可自定义），支持给会话上锁免除自动清理。
 - 精简：删除 49 条无引用样式、一次性脚本与失效测试；`pnpm verify` 一条命令跑完构建 + 单元测试 + 浏览器交互检查。
 
-**从 1.3 升级**：旧版本的三组会话树入口偏好（`treeEntry` / `treeFabPos` / `treeFabYield`）不再生效，会被忽略；会话树入口现在是标签栏、分屏窗格与右下角的一枚图标按钮。固定会话、分屏布局和归档账本会保留，但旧的分屏窗格 id 若已归档会自动丢弃。
+**从 1.3 升级**：旧版本的三组会话树入口偏好（`treeEntry` / `treeFabPos` / `treeFabYield`）不再生效，会被忽略；会话树入口现在是右侧栏标签、分屏窗格的分支图标与雷达详情里的面板。固定会话、分屏布局和归档账本会保留，但旧的分屏窗格 id 若已归档会自动丢弃。
 
 ### 截图
 
 <img alt="顶部标签栏" src="docs/screenshots/session-chrome.png" width="900" />
+
+<img alt="Ctrl+Tab 浮起切换" src="docs/screenshots/session-switcher.png" width="620" />
 
 <img alt="右侧会话坞：固定 / 分屏 / 归档" src="docs/screenshots/session-dock.png" width="340" />
 
@@ -68,6 +200,8 @@
 <img alt="自动归档：两个期限、固定会话保护、到期数量" src="docs/screenshots/settings-archive.png" width="340" />
 
 <img alt="会话雷达总览" src="docs/screenshots/overview.png" width="820" />
+
+<img alt="会话管理器 · 接力分区" src="docs/screenshots/session-manager.png" width="820" />
 
 <img alt="统计信息与自定义区间" src="docs/screenshots/statistics.png" width="820" />
 
@@ -80,21 +214,21 @@
 打开你实际使用的 DSH 实例，在 **插件 → + 添加插件** 中粘贴发布包地址：
 
 ~~~text
-https://github.com/abelian2E47/dsh-session-manager/releases/latest/download/dsh-session-manager-1.4.0.tgz
+https://github.com/abelian2E47/dsh-session-manager/releases/latest/download/dsh-session-manager-1.4.4.tgz
 ~~~
 
-安装完成后重启 DSH，或等插件配置热重载生效。打开 Web GUI 后：左侧导航出现「会话雷达」，右侧边缘出现竖向雷达入口，顶部出现标签栏（固定会话后才有内容）。
+安装完成后重启 DSH，或等插件配置热重载生效。打开 Web GUI 后：左侧导航出现「会话管理器」，顶部出现标签栏（固定会话后才有内容）。
 
 **2. 用 npm / pnpm 安装到项目里**
 
 ~~~bash
 # pnpm（DSH 的 profile 就是 pnpm 管理的，直接可用）
-pnpm add https://github.com/abelian2E47/dsh-session-manager/releases/download/v1.4.0/dsh-session-manager-1.4.0.tgz
-pnpm add github:abelian2E47/dsh-session-manager#v1.4.0
+pnpm add https://github.com/abelian2E47/dsh-session-manager/releases/download/v1.4.4/dsh-session-manager-1.4.4.tgz
+pnpm add github:abelian2E47/dsh-session-manager#v1.4.4
 
 # npm 12 默认禁止 remote / git 依赖，需要显式放行
-npm install --allow-remote=all https://github.com/abelian2E47/dsh-session-manager/releases/download/v1.4.0/dsh-session-manager-1.4.0.tgz
-npm install --allow-git=all github:abelian2E47/dsh-session-manager#v1.4.0
+npm install --allow-remote=all https://github.com/abelian2E47/dsh-session-manager/releases/download/v1.4.4/dsh-session-manager-1.4.4.tgz
+npm install --allow-git=all github:abelian2E47/dsh-session-manager#v1.4.4
 ~~~
 
 装好后包本身导出宿主半边（`lib/index.js`，`name = 'session-manager'`）和浏览器半边（`lib/client.js`），随包带 `cordis.patch.yml`，不需要再构建。
@@ -102,13 +236,13 @@ npm install --allow-git=all github:abelian2E47/dsh-session-manager#v1.4.0
 **3. 本地打包**
 
 ~~~bash
-npm pack            # 生成 dsh-session-manager-1.4.0.tgz
-pnpm add ./dsh-session-manager-1.4.0.tgz
+npm pack            # 生成 dsh-session-manager-1.4.4.tgz
+pnpm add ./dsh-session-manager-1.4.4.tgz
 ~~~
 
 > **别直接 `npm i dsh-session-manager`**：npm 仓库里的同名包 `dsh-session-manager@0.7.11` 是另一个作者的另一个插件（`hkkz9522/dsh-session-manager`），装下来不会得到这个插件。本插件目前只通过 GitHub Release 分发；上面的地址都锁定了版本与 tag。
 
-校验和（SHA-256）：`285d28fa13c97803e51ce3582003adf455ebed81dd952f2abd81a8b763e0660e`
+校验和（SHA-256）：以对应版本 Release 页面上列出的 `dsh-session-manager-1.4.4.tgz` 校验值为准。
 
 ### 目录
 
@@ -121,6 +255,9 @@ pnpm add ./dsh-session-manager-1.4.0.tgz
 | `src/styles.mjs`、`src/workspace-css.mjs` | 两套样式（雷达 / 窗口系统），只用主题 token |
 | `lib/index.js` | 宿主半边：删除归档会话日志、回退文件写入 |
 | `scripts/build-client.mjs` | 把上面几块拼成 `lib/client.js`（ModuleLoader 单文件） |
+| `docs/ARCHITECTURE.md` | 架构说明：分层与数据流、每个文件的职责、插槽机制、CSS token 体系，以及由浅入深的改造练习 |
+
+想弄清代码怎么组织、或准备动手改，先读 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
 
 开发时：`pnpm build` 生成 `lib/client.js`；`pnpm harness` 生成 `test/chrome-harness.html`，用真实组件 + 假快照预览标签栏、会话坞、分屏、会话树、设置与回退对话框；`pnpm shots` 把这些界面截图到 `.local/shots/`；`pnpm test` 跑 `test/*.test.mjs`；`pnpm verify` 一次跑完构建、单元测试和 `scripts/verify-chrome.mjs` 的浏览器交互检查。
 
@@ -136,14 +273,14 @@ A browser-like window system for parallel DSH sessions. A top tab strip pins the
 
 ### Features
 
-- **Top tab strip**: pinned sessions as browser tabs with state dots, unread badges and a split marker; drag to reorder, middle-click or × to unpin, `+` to search and pin, and one icon each for the session tree, the split board and the dock.
-- **Right dock**: pinned / split / archive tabs, a draggable left edge for width, drag reordering of pins, column controls and focus for the board, and the archive policy plus the archived list (restore, lock, delete).
-- **Split board**: up to six live sessions side by side, each rendered from the host's own `main.conversation` behind an explicit SessionProvider. Click to focus (`Alt`+`1–6`, `Alt`+`[` `]` to cycle), solo a pane, pick 2 or 3 columns, add or remove sessions at any time.
-- **Session tree**: every round of the branch, one row each with the user's instruction and the agent's reply, plus a **diff strip** (`+added / −removed / files`, up to three file chips) that opens the real line diff per file. Forks hang under the round they were cut from and the breadcrumb keeps the path from the topmost ancestor.
+- **Top tab strip**: pinned sessions as browser tabs with state dots, unread badges and a split marker; drag to reorder, middle-click or × to unpin, `+` to search and pin, and two icons for the split board and the dock (the tree lives in the right Sidebar's own tab).
+- **Right dock**: active / pinned / split / relay / archive tabs with icon-only labels whose count belongs to the active page, a draggable left edge for width, and a 3px state rail on every row (green running, red stalled, pale yellow awaiting review, amber awaiting you). Clicking a row **enters that session**; the eye button opens the side detail instead. Pins drag to reorder; the archive tab holds the policy and the archived list (restore, lock, delete).
+- **Split board**: up to six live sessions side by side, each rendered from the host's own `main.conversation` behind an explicit SessionProvider. Click to focus (`Alt`+`1–6`, `Alt`+`[` `]` to cycle), solo a pane, pick 2 or 3 columns, add or remove sessions at any time. **Your layout, your call**: drag the divider between panes to size columns and rows (arrow keys for fine steps, double-click for even tracks), and the ratios are remembered with the board.
+- **Session tree**: every round of the branch, one row each with the user's instruction and the agent's reply, plus a **diff strip** (`+added / −removed / files`, up to three file chips) that opens the real line diff per file. Forks hang under the round they were cut from and the breadcrumb keeps the path from the topmost ancestor. Sub-agent traces sit in their own collapsible section at the bottom, labelled with the session and round that spawned them, with a **Show** checkbox that switches the whole section off (remembered).
 - **Rewind to any round**: the dialog plans first — where it cuts, how many writes can be inverted, which files can only be viewed. It forks the conversation by default; ticking the box writes the workspace files back to the end of that round, newest first, with the originals backed up to the system temp directory and per-file failures reported instead of swallowed.
 - **Auto archive**: 30 days of silence archives, 30 days of archive deletes, both adjustable from 1 to 3650. Running, blank, locked and (by default) pinned sessions are never touched, the sweep runs every 30 minutes while the page is visible, and the manual run needs a second click before it deletes anything.
 - **Protection**: the lock on any row, card or detail makes a session immune to both automatic steps.
-- **Session radar** (pre-existing): the right-edge rail and panel, live matrix with filters and sorts, stall detection with a configurable window, statistics over any range with per-round token attribution and scope narrowing, workspace grouping with batch archive.
+- **Session manager** (former radar): the Sidebar entry opens a page with six sections — radar / workspaces / usage / statistics / search / relay. The radar keeps the live matrix with filters and sorts, stall detection with a configurable window, and statistics over any range with per-round token attribution. Cards and rows **enter the session on click**; the eye icon opens the side detail. Relay rules can be created, run and inspected from the same page.
 
 ### Shortcuts
 
@@ -156,31 +293,39 @@ Three routes; the package is on GitHub Releases and `latest` points at that buil
 **1. Inside DSH (recommended)** — **Plugins → + Add plugin**, then paste:
 
 ~~~text
-https://github.com/abelian2E47/dsh-session-manager/releases/latest/download/dsh-session-manager-1.4.0.tgz
+https://github.com/abelian2E47/dsh-session-manager/releases/latest/download/dsh-session-manager-1.4.4.tgz
 ~~~
 
 **2. npm / pnpm** (DSH profiles are pnpm-managed, so pnpm needs no flags):
 
 ~~~bash
-pnpm add https://github.com/abelian2E47/dsh-session-manager/releases/download/v1.4.0/dsh-session-manager-1.4.0.tgz
-pnpm add github:abelian2E47/dsh-session-manager#v1.4.0
+pnpm add https://github.com/abelian2E47/dsh-session-manager/releases/download/v1.4.4/dsh-session-manager-1.4.4.tgz
+pnpm add github:abelian2E47/dsh-session-manager#v1.4.4
 
 # npm 12 blocks remote/git deps by default: opt in explicitly
-npm install --allow-remote=all https://github.com/abelian2E47/dsh-session-manager/releases/download/v1.4.0/dsh-session-manager-1.4.0.tgz
-npm install --allow-git=all github:abelian2E47/dsh-session-manager#v1.4.0
+npm install --allow-remote=all https://github.com/abelian2E47/dsh-session-manager/releases/download/v1.4.4/dsh-session-manager-1.4.4.tgz
+npm install --allow-git=all github:abelian2E47/dsh-session-manager#v1.4.4
 ~~~
 
 The tarball ships both halves (`lib/index.js`, `lib/client.js`) and `cordis.patch.yml`; nothing is built on install.
 
-**3. Local build** — `npm pack` then `pnpm add ./dsh-session-manager-1.4.0.tgz`.
+**3. Local build** — `npm pack` then `pnpm add ./dsh-session-manager-1.4.4.tgz`.
 
 > Do **not** run `npm i dsh-session-manager`: the registry package of that name (`0.7.11`) is a different plugin by another author (`hkkz9522/dsh-session-manager`). This plugin is distributed through GitHub Releases only; every URL above pins a version and tag.
 
-SHA-256: `285d28fa13c97803e51ce3582003adf455ebed81dd952f2abd81a8b763e0660e`
+SHA-256: the value published on that version's Release page for `dsh-session-manager-1.4.4.tgz`.
 
 Everything is stored in the browser's `localStorage` under `dsh.sessionRadar.v1.`.
 
 ### Changelog
+
+**1.4.4 — one appearance, a layout you can drag**
+
+- **Card appearance settings removed**: no more tint or texture switches. Session cards, workspace cards, history rows and usage cards now share one surface — hairline edge, a barely-there vertical sheen, one elevation — with light and dark tokens.
+- **Custom split layout**: a draggable divider between panes resizes columns and rows; arrow keys nudge, double-click restores even tracks, and the header's “等宽” button resets everything. Ratios persist with the board and survive a reload or a different pane count; narrow windows fall back to a single stacked column.
+- **Left column**: opening the board never folds the workspace column, and it never opens a second workspace layer — new panes appear to the right of the existing layout.
+- **Floating pieces removed**: the right-edge radar button and the floating session-tree button are gone. The radar opens from the Sidebar entry or its shortcut; the tree opens from the Sidebar tab, the split pane's branch icon and the radar's detail panel.
+- **Sub-agent section in the tree**: sub-agent sessions are no longer mixed into the rounds; they get their own collapsible *sub-agent traces* section, labelled with their parent session and round, with a **Show** checkbox for the whole section.
 
 **1.4.0 — session window system**
 
@@ -190,7 +335,7 @@ Everything is stored in the browser's `localStorage` under `dsh.sessionRadar.v1.
 - New auto archive: archive after N idle days, delete after M archived days (30/30 by default, both configurable), with per-session lock-out.
 - Slimmed: 49 unreferenced style rules, one-off scripts and stale tests removed; `pnpm verify` runs build, unit tests and the browser interaction check in one command.
 
-**Upgrading from 1.3**: the old tree-entry preferences (`treeEntry` / `treeFabPos` / `treeFabYield`) are ignored. The tree entry is now one icon in the tab strip, the split panes and the corner. Pins, the split layout and the archive ledger are kept, though archived panes drop out of an old split.
+**Upgrading from 1.3**: the old tree-entry preferences (`treeEntry` / `treeFabPos` / `treeFabYield`) are ignored. The tree entry is now the right Sidebar's tab, the split panes' branch icon and the radar's detail panel. Pins, the split layout and the archive ledger are kept, though archived panes drop out of an old split.
 
 ### License
 

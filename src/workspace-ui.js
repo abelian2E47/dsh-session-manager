@@ -11,6 +11,59 @@
 
 const WS_TAB_HEIGHT = 38;
 const WS_MAX_PANES = 6;
+/** Width/height of one draggable divider inside the split grid, in px. */
+const SPLIT_DIVIDER_SIZE = 14;
+/** Below this a pane cannot hold a readable conversation, so it stops being a column. */
+const SPLIT_MIN_COL = 236;
+
+/**
+ * Place the panes on the track grid, honouring per-pane spans.
+ *
+ * Row-major first fit: a pane that asks for two columns jumps to the next row
+ * when it cannot fit, so a big pane never leaves a hole behind it. Returns the
+ * placements plus how many rows the board now needs.
+ */
+function splitPaneLayout(ids, columns, spans) {
+  const count = Math.max(1, columns);
+  const taken = [];
+  const isFree = function (row, col, spanC, spanR) {
+    for (let r = row; r < row + spanR; r += 1) {
+      for (let c = col; c < col + spanC; c += 1) {
+        if (taken.some(cell => cell.r === r && cell.c === c)) return false;
+      }
+    }
+    return true;
+  };
+  const panes = [];
+  let row = 0;
+  let col = 0;
+  for (const id of ids) {
+    const span = spans[id] || null;
+    const spanC = Math.min(Math.max(1, Number(span?.c) || 1), count);
+    const spanR = Math.max(1, Number(span?.r) || 1);
+    let guard = 0;
+    while (!(col + spanC <= count && isFree(row, col, spanC, spanR))) {
+      col += 1;
+      if (col + spanC > count) {
+        col = 0;
+        row += 1;
+      }
+      guard += 1;
+      if (guard > 400) break;
+    }
+    for (let r = row; r < row + spanR; r += 1) {
+      for (let c = col; c < col + spanC; c += 1) taken.push({ r: r, c: c });
+    }
+    panes.push({ id: id, row: row, col: col, spanC: spanC, spanR: spanR });
+    col += spanC;
+    if (col >= count) {
+      col = 0;
+      row += 1;
+    }
+  }
+  const rows = panes.reduce(function (max, pane) { return Math.max(max, pane.row + pane.spanR); }, 1);
+  return { panes: panes, rows: rows };
+}
 
 /* ---- small shared reads --------------------------------------------------- */
 
@@ -110,6 +163,28 @@ function wsDiffTotals(changes) {
     if (typeof change.path === 'string' && !paths.includes(change.path)) paths.push(change.path);
   }
   return { added, removed, files: paths.length, paths };
+}
+
+/** Read a drag payload the board and the dock share: a pane move or a session. */
+function dragPayload(event) {
+  if (event === null || event === undefined || event.dataTransfer === null || event.dataTransfer === undefined) return null;
+  let raw = '';
+  try { raw = event.dataTransfer.getData('text/plain') || ''; } catch (error) { raw = ''; }
+  const colon = raw.indexOf(':');
+  if (colon <= 0) return null;
+  const kind = raw.slice(0, colon);
+  const id = raw.slice(colon + 1);
+  if (id === '') return null;
+  if (kind === 'dsr-pane') return { kind: 'pane', id: id };
+  if (kind === 'dsr-session') return { kind: 'session', id: id };
+  return null;
+}
+
+/** Whether a drag can land here at all (dragover cannot read the payload). */
+function dragCarriesText(event) {
+  const transfer = event === null || event === undefined ? null : event.dataTransfer;
+  if (transfer === null || transfer === undefined || transfer.types === undefined) return false;
+  return Array.from(transfer.types).includes('text/plain');
 }
 
 function useWsNow(active, fast) {
@@ -263,26 +338,38 @@ function WorkspaceTabs(props) {
     const to = order.indexOf(targetId);
     if (to >= 0) controller.reorderPin(dragId, to);
   };
-  const tabs = pinned.map(function (id, index) {
+  const autoIds = Array.isArray(state.autoTabIds) ? state.autoTabIds : [];
+  const tabIds = Array.isArray(state.tabIds) && state.tabIds.length > 0 ? state.tabIds : pinned;
+  const tabs = tabIds.map(function (id) {
     const entry = wsEntry(state, id);
     if (entry === null) return null;
     const title = wsTitle(entry, id);
     const active = activeId === id && (splitView || currentId === id);
     const inSplit = Array.isArray(split.ids) && split.ids.includes(id);
     const tone = wsTone(entry);
+    // The ring says what the tab is doing without a second glyph: green light
+    // while it works, red once a tool call runs long, an amber outline for a
+    // round nobody has looked at yet.
+    const ring = entryRing(entry, { stallMs: state.ringStallMs });
+    const auto = autoIds.includes(id);
     return h('div', {
       key: 'tab-' + id,
-      className: cx('dsr-tabbar__tab', active && 'is-active', inSplit && split.open && 'is-split', overId === id && dragId !== id && 'is-over', dragId === id && 'is-dragging'),
+      className: cx('dsr-tabbar__tab', active && 'is-active', inSplit && split.open && 'is-split', overId === id && dragId !== id && 'is-over', dragId === id && 'is-dragging', auto && 'is-auto'),
       role: 'tab',
       tabIndex: 0,
       'aria-selected': active ? 'true' : 'false',
       'data-active': active ? 'true' : 'false',
       'data-tone': tone,
-      title: title + ' · ' + wsStatus(entry) + (splitView ? ' · 点击聚焦这个分屏' : ' · 点击打开'),
-      draggable: true,
+      'data-ring': ring,
+      'data-auto': auto ? 'true' : 'false',
+      title: title + ' · ' + wsStatus(entry) + (auto ? ' · 活跃自动上栏' : '') + (splitView ? ' · 点击聚焦这个分屏' : ' · 点击打开'),
+      draggable: !auto,
       onDragStart: function (event) {
         setDragId(id);
-        try { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', id); } catch (error) { /* older webview */ }
+        try {
+          event.dataTransfer.effectAllowed = 'copyMove';
+          event.dataTransfer.setData('text/plain', 'dsr-session:' + id);
+        } catch (error) { /* older webview */ }
       },
       onDragEnd: function () { setDragId(''); setOverId(''); },
       onDragOver: function (event) {
@@ -305,30 +392,33 @@ function WorkspaceTabs(props) {
       },
       onAuxClick: function (event) { if (event.button === 1) { event.preventDefault(); remove(id); } },
     }, [
-      entry.running === true
-        ? h('span', { className: 'dsr-tabbar__live', key: 'live', 'aria-hidden': 'true' })
+      ring === 'run' || ring === 'stalled'
+        ? h('span', { className: 'dsr-tabbar__live', key: 'live', 'data-ring': ring, 'aria-hidden': 'true' })
         : h('span', { className: 'dsr-tabbar__dot', key: 'dot', 'data-tone': tone }),
       h('span', { className: 'dsr-tabbar__mark', key: 'mark' }, wsMark(entry, id)),
       h('span', { className: 'dsr-tabbar__label', key: 'label' }, title),
-      entry.unread === true ? h('span', { className: 'dsr-tabbar__badge', key: 'badge', title: '有未读进展' }, '•') : null,
+      ring === 'review' ? h('span', { className: 'dsr-tabbar__badge', key: 'badge', title: '完成了，等你验收' }, '•') : null,
       inSplit && split.open ? h('span', { className: 'dsr-tabbar__splitmark', key: 'splitmark', title: '正在分屏监控' }, h(Icon, { name: 'split', size: 10 })) : null,
-      h('button', {
-        type: 'button', className: 'dsr-tabbar__close', key: 'close', tabIndex: -1,
-        title: '取消固定「' + title + '」', 'aria-label': '取消固定 ' + title,
-        onClick: function (event) { event.stopPropagation(); remove(id); },
-      }, h(Icon, { name: 'close', size: 9 })),
+      auto
+        ? null
+        : h('button', {
+          type: 'button', className: 'dsr-tabbar__close', key: 'close', tabIndex: -1,
+          title: '取消固定「' + title + '」', 'aria-label': '取消固定 ' + title,
+          onClick: function (event) { event.stopPropagation(); remove(id); },
+        }, h(Icon, { name: 'close', size: 9 })),
     ]);
   });
   const working = wsLive(state).filter(entry => entry.running === true).length;
+  const reviewing = wsLive(state).filter(entry => entry.unread === true && entry.running !== true).length;
   return h('div', { className: 'dsr-tabbar', role: 'navigation', 'aria-label': '固定会话标签栏' }, [
     h('button', {
       type: 'button', key: 'brand', className: 'dsr-tabbar__brand',
       title: '打开会话雷达', 'aria-label': '打开会话雷达',
       onClick: function () { controller.openOverview(); },
-    }, h(RadarPanelIcon, { size: 15 })),
+    }, h(ManagerPanelIcon, { size: 15 })),
     h('div', { className: 'dsr-tabbar__list', key: 'list', ref: listRef, role: 'tablist', 'aria-label': '固定会话' }, [
       tabs.length === 0
-        ? h('span', { className: 'dsr-tabbar__empty', key: 'empty' }, '固定会话到这里')
+        ? h('span', { className: 'dsr-tabbar__empty', key: 'empty' }, '活跃会话会自动上栏，也可以点 + 固定')
         : tabs,
       h('button', {
         type: 'button', key: 'add', className: cx('dsr-tabbar__add', picker && 'is-open'),
@@ -338,6 +428,12 @@ function WorkspaceTabs(props) {
     ]),
     h('div', { className: 'dsr-tabbar__right', key: 'right' }, [
       working > 0 ? h('span', { className: 'dsr-tabbar__working', key: 'work', title: working + ' 个会话正在运行' }, h('i', { className: 'dsr-tabbar__pulse', 'aria-hidden': 'true' }), String(working)) : null,
+      reviewing > 0 ? h('span', { className: 'dsr-tabbar__review', key: 'review', title: reviewing + ' 个会话等你验收' }, h('i', { className: 'dsr-tabbar__reviewdot', 'aria-hidden': 'true' }), String(reviewing)) : null,
+      h('button', {
+        type: 'button', key: 'switch', className: 'dsr-tabbar__tool',
+        title: '浮起所有活跃会话（Ctrl+Tab）', 'aria-label': '浮起活跃会话',
+        onClick: function () { controller.stepSwitcher(1); },
+      }, h(Icon, { name: 'layers', size: 13 })),
       h('button', {
         type: 'button', key: 'tree', className: 'dsr-tabbar__tool',
         title: '打开会话树', 'aria-label': '打开会话树',
@@ -364,18 +460,49 @@ function WorkspaceTabs(props) {
   ]);
 }
 
-function DockFab(props) {
+/**
+ * One click to keep (or drop) the session you are reading.
+ *
+ * The tab strip is where pinned sessions live; this is the button that follows
+ * you into a full-screen conversation, where the strip is out of reach.
+ */
+function PinCurrentButton(props) {
   const controller = props.controller;
   const state = useRadar(controller);
+  useHostSidebarVar();
   const prefs = state.prefs || {};
-  if (prefs.tabBar !== false || prefs.dockOpen === true) return null;
-  return h('button', {
-    type: 'button', className: 'dsr-dockfab',
-    title: '打开会话坞', 'aria-label': '打开会话坞',
-    onClick: function () { controller.setDockOpen(true); },
-  }, h(Icon, { name: 'dock', size: 15 }));
+  if (prefs.pinnedFab === false) return null;
+  // The board owns the whole center area and the tab strip is still on screen to
+  // pin from, so the floating button steps aside instead of hovering over the
+  // first pane's own header.
+  if (state.split && state.split.view === true) return null;
+  const currentId = state.currentId || '';
+  const entry = currentId === '' ? null : wsEntry(state, currentId);
+  if (entry === null) return null;
+  const pinned = Array.isArray(state.pinnedIds) ? state.pinnedIds : [];
+  const isPinned = pinned.includes(currentId);
+  const rows = pinned.map(function (id) { return wsEntry(state, id); }).filter(Boolean);
+  const running = rows.filter(function (item) { return item.running === true; }).length;
+  const reviewing = rows.filter(function (item) { return item.unread === true && item.running !== true; }).length;
+  const title = wsTitle(entry, currentId);
+  return h('div', { className: 'dsr-pinfab-wrap' }, [
+    h('button', {
+      type: 'button',
+      key: 'btn',
+      className: cx('dsr-pinfab', isPinned && 'is-pinned'),
+      'aria-pressed': isPinned ? 'true' : 'false',
+      'data-pinned': isPinned ? 'true' : 'false',
+      title: (isPinned ? '取消固定：' : '固定当前会话：') + title,
+      'aria-label': isPinned ? '取消固定当前会话' : '固定当前会话',
+      onClick: function () { controller.togglePin(currentId); },
+    }, [
+      h('span', { className: 'dsr-pinfab__glyph', key: 'g' }, h(Icon, { name: isPinned ? 'pin-filled' : 'pin', size: 14 })),
+      pinned.length > 0 ? h('span', { className: 'dsr-pinfab__badge', key: 'b' }, String(pinned.length)) : null,
+      running > 0 ? h('span', { className: 'dsr-pinfab__pulse', key: 'p', 'data-tone': 'run', 'aria-hidden': 'true' }) : null,
+      running === 0 && reviewing > 0 ? h('span', { className: 'dsr-pinfab__pulse', key: 'r', 'data-tone': 'review', 'aria-hidden': 'true' }) : null,
+    ]),
+  ]);
 }
-
 /* ---- right dock ----------------------------------------------------------- */
 
 function WsSwitch(props) {
@@ -577,6 +704,15 @@ function WsArchiveRow(props) {
   ]);
 }
 
+/** The same four states the tabs and the switcher use, for a dock row's rail. */
+function wsRing(entry) {
+  if (entry.stalled === true) return 'stalled';
+  if (entry.unread === true) return 'review';
+  if (entry.running === true || entry.status === 'tool') return 'run';
+  if (entry.status === 'approval' || entry.status === 'question') return 'wait';
+  return 'idle';
+}
+
 function WsPinRow(props) {
   const entry = props.entry;
   const state = props.state;
@@ -584,16 +720,19 @@ function WsPinRow(props) {
   const split = state.split || {};
   const now = props.now;
   const inSplit = Array.isArray(split.ids) && split.ids.includes(entry.id);
+  const pinned = Array.isArray(state.pinnedIds) && state.pinnedIds.includes(entry.id);
+  const reorderable = props.reorderable !== false;
   return h('div', {
     className: cx('dsr-ws-row', state.currentId === entry.id && 'is-current', props.dragging && 'is-dragging', props.over && 'is-over'),
-    draggable: true,
+    'data-ring': wsRing(entry),
+    draggable: reorderable,
     onDragStart: props.onDragStart,
     onDragEnd: props.onDragEnd,
     onDragOver: props.onDragOver,
     onDragLeave: props.onDragLeave,
     onDrop: props.onDrop,
   }, [
-    h('span', { className: 'dsr-ws-row__handle', key: 'handle', title: '拖动调整标签顺序', 'aria-hidden': 'true' }, h(Icon, { name: 'menu', size: 10 })),
+    reorderable ? h('span', { className: 'dsr-ws-row__handle', key: 'handle', title: '拖动调整标签顺序', 'aria-hidden': 'true' }, h(Icon, { name: 'menu', size: 10 })) : null,
     h('span', { className: 'dsr-ws-row__mark', key: 'mark', 'data-tone': wsTone(entry) }, wsMark(entry, entry.id)),
     h('button', {
       type: 'button', className: 'dsr-ws-row__main', key: 'main',
@@ -624,9 +763,63 @@ function WsPinRow(props) {
         onClick: function () { controller.toggleProtected(entry.id); },
       }, h(Icon, { name: 'lock', size: 11 })),
       h('button', {
-        type: 'button', className: 'dsr-ws-icon', title: '取消固定', 'aria-label': '取消固定 ' + wsTitle(entry, entry.id),
+        type: 'button', className: cx('dsr-ws-icon', pinned && 'is-active'),
+        title: pinned ? '取消固定' : '固定会话',
+        'aria-label': (pinned ? '取消固定 ' : '固定会话 ') + wsTitle(entry, entry.id),
+        'aria-pressed': pinned,
         onClick: function () { controller.togglePin(entry.id); },
-      }, h(Icon, { name: 'pin-filled', size: 11 })),
+      }, h(Icon, { name: pinned ? 'pin-filled' : 'pin', size: 11 })),
+    ]),
+  ]);
+}
+
+/** The dock's pages, in order: the last one you were on is where it reopens. */
+const DOCK_TABS = ['active', 'pinned', 'split', 'relay', 'archive'];
+
+/** One relay in the dock: the hand-off, its state and its three actions. */
+function WsRelayRow(props) {
+  const relay = props.relay;
+  const state = props.state;
+  const controller = props.controller;
+  const source = wsEntry(state, relay.sourceId);
+  const targetId = relay.mode === 'other' ? relay.targetId : relay.sourceId;
+  const target = wsEntry(state, targetId);
+  const phase = relay.phase || 'idle';
+  const phaseLabel = phase === 'drafting' ? '模型在写提示词' : phase === 'delivering' ? '正在投递' : phase === 'done' ? '上次成功' : phase === 'error' ? '上次失败' : '待命';
+  return h('div', { className: cx('dsr-relayrow', relay.enabled !== true && 'is-off'), 'data-phase': phase }, [
+    h('div', { className: 'dsr-relayrow__head', key: 'head' }, [
+      h('span', { className: 'dsr-relayrow__badge', key: 'b' }, h(Icon, { name: 'relay', size: 10 })),
+      h('span', { className: 'dsr-relayrow__path', key: 'p' }, [
+        h('span', { className: 'dsr-relayrow__name', key: 's' }, wsTitle(source, relay.sourceId)),
+        h(Icon, { name: 'arrow-right', size: 9, key: 'a' }),
+        h('span', { className: 'dsr-relayrow__name', key: 't' }, relay.mode === 'other' ? wsTitle(target, relay.targetId) : '本会话'),
+      ]),
+      h(WsSwitch, {
+        key: 'sw', checked: relay.enabled === true, title: '启用 / 停用这条接力',
+        onChange: function (on) { controller.toggleRelay(relay.id, on); },
+      }),
+    ]),
+    h('p', { className: 'dsr-relayrow__meta', key: 'meta' }, [
+      relay.trigger === 'review' ? '你查看之后跑' : '本轮跑完就跑',
+      relay.handoff === true ? '模型代写' : '固定提示词',
+      relay.model && relay.model.model ? relay.model.model : '',
+      relay.once === true ? '只跑一次' : '',
+      phaseLabel,
+    ].filter(Boolean).join(' · ')),
+    relay.lastError !== '' ? h('p', { className: 'dsr-relayrow__error', key: 'e' }, relay.lastError) : null,
+    h('div', { className: 'dsr-relayrow__acts', key: 'acts' }, [
+      h('button', {
+        type: 'button', className: 'dsr-ws-icon is-lg', key: 'edit', title: '编辑这条接力', 'aria-label': '编辑',
+        onClick: function () { controller.openRelayEditor({ id: relay.id }); },
+      }, h(Icon, { name: 'edit', size: 12 })),
+      h('button', {
+        type: 'button', className: 'dsr-ws-icon is-lg', key: 'run', title: '不等这一轮，立刻跑一次', 'aria-label': '立即跑',
+        onClick: function () { controller.runRelayNow(relay.id); },
+      }, h(Icon, { name: 'play', size: 12 })),
+      h('button', {
+        type: 'button', className: 'dsr-ws-icon is-lg is-danger', key: 'del', title: '删除这条接力', 'aria-label': '删除',
+        onClick: function () { controller.removeRelay(relay.id); },
+      }, h(Icon, { name: 'trash', size: 12 })),
     ]),
   ]);
 }
@@ -639,7 +832,17 @@ function SessionDock(props) {
   const split = state.split || {};
   const pinned = Array.isArray(state.pinnedIds) ? state.pinnedIds : [];
   const archived = Array.isArray(state.archivedEntries) ? state.archivedEntries : [];
-  const [tab, setTab] = useState('pinned');
+  const relays = Array.isArray(state.relays) ? state.relays : [];
+  const active = wsLive(state).filter(function (entry) {
+    return entry.running === true || entry.status === 'tool' || entry.status === 'approval' || entry.status === 'question';
+  });
+  // The chosen page outlives the panel: reopening the dock lands where you left it.
+  const tab = typeof (state.ui && state.ui.dockTab) === 'string' && DOCK_TABS.indexOf(state.ui.dockTab) >= 0
+    ? state.ui.dockTab
+    : 'active';
+  const setTab = function (value) { controller.setDockTab(value); };
+  // Which pane row is showing its "put another session here" picker.
+  const [panePicker, setPanePicker] = useState('');
   const [dragId, setDragId] = useState('');
   const [overId, setOverId] = useState('');
   const now = useWsNow(open, false);
@@ -681,7 +884,7 @@ function SessionDock(props) {
       h('span', { className: 'dsr-ws-dock__mark', key: 'mark' }, h(Icon, { name: 'dock', size: 15 })),
       h('div', { className: 'dsr-ws-dock__copy', key: 'copy' }, [
         h('h2', { className: 'dsr-ws-dock__title', key: 't' }, '会话坞'),
-        h('p', { className: 'dsr-ws-dock__sub', key: 's' }, [pinned.length + ' 个固定', paneIds.length > 0 ? paneIds.length + ' 个分屏' : '', archived.length > 0 ? archived.length + ' 个归档' : ''].filter(Boolean).join(' · ')),
+        h('p', { className: 'dsr-ws-dock__sub', key: 's' }, [active.length + ' 个活跃', pinned.length + ' 个固定', paneIds.length > 0 ? paneIds.length + ' 个分屏' : '', relays.length > 0 ? relays.length + ' 条接力' : '', archived.length > 0 ? archived.length + ' 个归档' : ''].filter(Boolean).join(' · ')),
       ]),
       h('div', { className: 'dsr-ws-dock__acts', key: 'acts' }, [
         h('button', {
@@ -696,17 +899,39 @@ function SessionDock(props) {
       ]),
     ]),
     h('div', { className: 'dsr-ws-dock__tabs', key: 'tabs', role: 'tablist', 'aria-label': '会话坞分类' }, [
-      { value: 'pinned', label: '固定', count: pinned.length },
-      { value: 'split', label: '分屏', count: paneIds.length },
-      { value: 'archive', label: '归档', count: archived.length },
+      { value: 'active', label: '活跃', icon: 'pulse', count: active.length },
+      { value: 'pinned', label: '固定', icon: 'pin', count: pinned.length },
+      { value: 'split', label: '分屏', icon: 'split', count: paneIds.length },
+      { value: 'relay', label: '接力', icon: 'relay', count: relays.length },
+      { value: 'archive', label: '归档', icon: 'archive', count: archived.length },
     ].map(function (item) {
       return h('button', {
         type: 'button', key: item.value, role: 'tab', 'aria-selected': tab === item.value,
         className: cx('dsr-ws-dock__tab', tab === item.value && 'is-active'),
         onClick: function () { setTab(item.value); },
-      }, [h('span', { key: 'l' }, item.label), h('span', { className: 'dsr-ws-dock__tabcount', key: 'c' }, String(item.count))]);
+      }, [h(Icon, { key: 'i', name: item.icon, size: 12 }), h('span', { key: 'l' }, item.label), h('span', { className: 'dsr-ws-dock__tabcount', key: 'c' }, String(item.count))]);
     })),
     h('div', { className: 'dsr-ws-dock__body', key: 'body' }, (function () {
+      if (tab === 'active') {
+        return [
+          h('div', { className: 'dsr-ws-sectionhead', key: 'head' }, [
+            h('span', { className: 'dsr-ws-sectionhead__title', key: 't' }, '活跃会话'),
+            h('span', { className: 'dsr-ws-sectionhead__hint', key: 'h' }, '无需固定，点击打开'),
+          ]),
+          active.length === 0
+            ? h('div', { className: 'dsr-ws-empty', key: 'empty' }, [
+              h('span', { className: 'dsr-ws-empty__glyph', key: 'g' }, h(Icon, { name: 'turn', size: 18 })),
+              h('p', { className: 'dsr-ws-empty__title', key: 't' }, '暂无活跃会话'),
+              h('p', { className: 'dsr-ws-empty__text', key: 'x' }, '运行中或等待你审批、回答的会话会自动出现在这里。'),
+            ])
+            : active.map(function (entry) {
+              return h(WsPinRow, {
+                key: 'active-' + entry.id, entry: entry, state: state,
+                controller: controller, now: now, reorderable: false,
+              });
+            }),
+        ];
+      }
       if (tab === 'pinned') {
         return [
           h('div', { className: 'dsr-ws-sectionhead', key: 'head' }, [
@@ -726,7 +951,13 @@ function SessionDock(props) {
               return h(WsPinRow, {
                 key: 'pin-' + id, entry: entry, state: state, controller: controller, now: now,
                 dragging: dragId === id, over: overId === id && dragId !== id,
-                onDragStart: function () { setDragId(id); },
+                onDragStart: function (event) {
+                  setDragId(id);
+                  try {
+                    event.dataTransfer.effectAllowed = 'copyMove';
+                    event.dataTransfer.setData('text/plain', 'dsr-session:' + id);
+                  } catch (error) { /* older webview */ }
+                },
                 onDragEnd: function () { setDragId(''); setOverId(''); },
                 onDragOver: function (event) { if (dragId === '' || dragId === id) return; event.preventDefault(); setOverId(id); },
                 onDragLeave: function () { setOverId(''); },
@@ -738,7 +969,7 @@ function SessionDock(props) {
       if (tab === 'split') {
         return [
           h('div', { className: 'dsr-ws-sectionhead', key: 'head' }, [
-            h('span', { className: 'dsr-ws-sectionhead__title', key: 't' }, '分屏监控'),
+            h('span', { className: 'dsr-ws-sectionhead__title', key: 't' }, '分屏'),
             h('span', { className: 'dsr-ws-sectionhead__hint', key: 'h' }, paneIds.length + ' / ' + WS_MAX_PANES),
           ]),
           h('div', { className: 'dsr-ws-splitctl', key: 'ctl' }, [
@@ -761,6 +992,10 @@ function SessionDock(props) {
                 title: '把当前正在看的会话加进分屏',
                 onClick: function () { if (state.currentId) controller.addToSplit(state.currentId); },
               }, '加入当前'),
+              h('button', {
+                type: 'button', className: 'dsr-ws-ghost is-icon', title: '恢复等宽布局', 'aria-label': '恢复等宽布局',
+                onClick: function () { controller.resetSplitLayout(); },
+              }, h(Icon, { name: 'compress', size: 11 })),
             ]),
           ]),
           paneIds.length === 0
@@ -774,31 +1009,131 @@ function SessionDock(props) {
               const entry = wsEntry(state, id);
               if (entry === null) return null;
               const focused = split.focusId === id;
-              return h('div', { className: cx('dsr-ws-pane-row', focused && 'is-focus'), key: 'pane-' + id }, [
-                h('span', { className: 'dsr-ws-pane-row__index', key: 'i' }, String(index + 1)),
-                h('span', { className: 'dsr-ws-pane-row__dot', 'data-tone': wsTone(entry), key: 'dot' }),
-                h('button', {
-                  type: 'button', className: 'dsr-ws-pane-row__main', key: 'main',
-                  title: '在分屏里聚焦 ' + wsTitle(entry, id),
-                  onClick: function () { controller.focusPane(id); controller.showSplit(); },
+              const picking = panePicker === id;
+              const candidates = wsLive(state).filter(function (item) { return item.id !== id; });
+              return h('div', { className: 'dsr-ws-pane-wrap', key: 'pane-' + id }, [
+                h('div', {
+                  className: cx('dsr-ws-pane-row', focused && 'is-focus', picking && 'is-picking'),
+                  draggable: true,
+                  onDragStart: function (event) {
+                    try {
+                      event.dataTransfer.effectAllowed = 'move';
+                      event.dataTransfer.setData('text/plain', 'dsr-pane:' + id);
+                    } catch (error) { /* older webview */ }
+                  },
+                  onDragOver: function (event) {
+                    if (!dragCarriesText(event)) return;
+                    event.preventDefault();
+                  },
+                  onDrop: function (event) {
+                    const payload = dragPayload(event);
+                    if (payload === null) return;
+                    event.preventDefault();
+                    if (payload.kind === 'pane') controller.reorderPane(payload.id, id);
+                    else if (payload.kind === 'session') controller.setPaneSession(id, payload.id);
+                  },
                 }, [
-                  h('span', { className: 'dsr-ws-pane-row__title', key: 't' }, wsTitle(entry, id)),
-                  h('span', { className: 'dsr-ws-pane-row__meta', key: 'm' }, [wsStatus(entry), split.solo === id ? '单屏' : '', wsAgo(entry.updatedAt, now)].filter(Boolean).join(' · ')),
+                  h('span', { className: 'dsr-ws-pane-row__index', key: 'i', title: '拖动可以换位置' }, String(index + 1)),
+                  h('span', { className: 'dsr-ws-pane-row__dot', 'data-tone': wsTone(entry), key: 'dot' }),
+                  h('button', {
+                    type: 'button', className: 'dsr-ws-pane-row__main', key: 'main',
+                    title: '在分屏里聚焦 ' + wsTitle(entry, id),
+                    onClick: function () { controller.focusPane(id); controller.showSplit(); },
+                  }, [
+                    h('span', { className: 'dsr-ws-pane-row__title', key: 't' }, wsTitle(entry, id)),
+                    h('span', { className: 'dsr-ws-pane-row__meta', key: 'm' }, [wsStatus(entry), split.solo === id ? '单屏' : '', wsAgo(entry.updatedAt, now)].filter(Boolean).join(' · ')),
+                  ]),
+                  h('button', {
+                    type: 'button', className: cx('dsr-ws-icon', picking && 'is-active'),
+                    title: '给这一格换一个会话', 'aria-label': '给第 ' + (index + 1) + ' 格换会话',
+                    'aria-expanded': picking ? 'true' : 'false',
+                    onClick: function () { setPanePicker(picking ? '' : id); },
+                  }, h(Icon, { name: 'refresh', size: 11 })),
+                  h('button', {
+                    type: 'button', className: cx('dsr-ws-icon', split.solo === id && 'is-active'),
+                    title: split.solo === id ? '恢复全部窗格' : '只看这一个窗格',
+                    onClick: function () { controller.toggleSolo(id); },
+                  }, h(Icon, { name: split.solo === id ? 'compress' : 'expand', size: 11 })),
+                  // The board itself carries no buttons any more, so the two size
+                  // toggles live next to the other per-pane controls here.
+                  h('button', {
+                    type: 'button',
+                    className: cx('dsr-ws-icon', split.spans && split.spans[id] && split.spans[id].c > 1 && 'is-active'),
+                    title: '这一格占两列宽', 'aria-label': '调整第 ' + (index + 1) + ' 格宽度',
+                    'aria-pressed': split.spans && split.spans[id] && split.spans[id].c > 1 ? 'true' : 'false',
+                    'data-span': 'c',
+                    onClick: function () { controller.setPaneSpan(id, 'c'); },
+                  }, h(Icon, { name: 'wide', size: 11 })),
+                  h('button', {
+                    type: 'button',
+                    className: cx('dsr-ws-icon', split.spans && split.spans[id] && split.spans[id].r > 1 && 'is-active'),
+                    title: '这一格占两行高', 'aria-label': '调整第 ' + (index + 1) + ' 格高度',
+                    'aria-pressed': split.spans && split.spans[id] && split.spans[id].r > 1 ? 'true' : 'false',
+                    'data-span': 'r',
+                    onClick: function () { controller.setPaneSpan(id, 'r'); },
+                  }, h(Icon, { name: 'tall', size: 11 })),
+                  h('button', {
+                    type: 'button', className: 'dsr-ws-icon is-danger', title: '移出分屏',
+                    onClick: function () { controller.removeFromSplit(id); },
+                  }, h(Icon, { name: 'close', size: 10 })),
                 ]),
-                h('button', {
-                  type: 'button', className: cx('dsr-ws-icon', split.solo === id && 'is-active'),
-                  title: split.solo === id ? '恢复全部窗格' : '只看这一个窗格',
-                  onClick: function () { controller.toggleSolo(id); },
-                }, h(Icon, { name: split.solo === id ? 'compress' : 'expand', size: 11 })),
-                h('button', {
-                  type: 'button', className: 'dsr-ws-icon is-danger', title: '移出分屏',
-                  onClick: function () { controller.removeFromSplit(id); },
-                }, h(Icon, { name: 'close', size: 10 })),
+                picking ? h('div', { className: 'dsr-ws-pane-pick', key: 'pick' }, [
+                  h('span', { className: 'dsr-ws-pane-pick__label', key: 'l' }, '把这一格换成'),
+                  candidates.length === 0
+                    ? h('p', { className: 'dsr-ws-pane-pick__empty', key: 'e' }, '没有别的会话了。')
+                    : candidates.slice(0, 14).map(function (item) {
+                      const onBoard = paneIds.includes(item.id);
+                      return h('button', {
+                        type: 'button', key: 'c-' + item.id,
+                        className: cx('dsr-ws-pane-pick__row', onBoard && 'is-board'),
+                        title: wsTitle(item, item.id) + ' · ' + wsStatus(item) + (onBoard ? ' · 已在分屏里（互换位置）' : ''),
+                        onClick: function () {
+                          controller.setPaneSession(id, item.id);
+                          setPanePicker('');
+                        },
+                      }, [
+                        h('span', { className: 'dsr-ws-pane-pick__mark', key: 'm' }, wsMark(item, item.id)),
+                        h('span', { className: 'dsr-ws-pane-pick__name', key: 'n' }, wsTitle(item, item.id)),
+                        onBoard ? h(Icon, { name: 'split', size: 9, key: 'i' }) : null,
+                      ]);
+                    }),
+                ]) : null,
               ]);
             }),
           paneIds.length > 0 ? h('div', { className: 'dsr-ws-splitfoot', key: 'foot' }, [
             h('span', { key: 'hint' }, [h('kbd', { key: 'k' }, 'Alt'), ' + ', h('kbd', { key: 'n' }, '1–6'), ' 聚焦窗格']),
             h('button', { type: 'button', className: 'dsr-ws-link', key: 'close', onClick: function () { controller.closeSplit(); } }, '关闭分屏'),
+          ]) : null,
+        ];
+      }
+      if (tab === 'relay') {
+        const journal = Array.isArray(state.relayJournal) ? state.relayJournal : [];
+        return [
+          h('div', { className: 'dsr-ws-sectionhead', key: 'head' }, [
+            h('span', { className: 'dsr-ws-sectionhead__title', key: 't' }, '会话接力'),
+            h('button', {
+              type: 'button', className: 'dsr-ws-link', key: 'new',
+              onClick: function () { controller.openRelayEditor({ sourceId: state.currentId || '' }); },
+            }, '新建接力'),
+          ]),
+          relays.length === 0
+            ? h('div', { className: 'dsr-ws-empty', key: 'empty' }, [
+              h('span', { className: 'dsr-ws-empty__glyph', key: 'g' }, h(Icon, { name: 'relay', size: 18 })),
+              h('p', { className: 'dsr-ws-empty__title', key: 't' }, '还没有接力'),
+              h('p', { className: 'dsr-ws-empty__text', key: 'x' }, '一个会话跑完，可以自动把下一棒交给它自己，也可以交给另一个会话，并指定模型与思考强度。'),
+              h('button', { type: 'button', className: 'dsr-ws-primary', key: 'b', onClick: function () { controller.openRelayEditor({ sourceId: state.currentId || '' }); } }, '新建一条'),
+            ])
+            : relays.map(function (relay) {
+              return h(WsRelayRow, { key: 'relay-' + relay.id, relay: relay, state: state, controller: controller });
+            }),
+          journal.length > 0 ? h('div', { className: 'dsr-ws-relaylog', key: 'log' }, [
+            h('span', { className: 'dsr-ws-sectionhead__title', key: 't' }, '最近执行'),
+            journal.slice(0, 6).map(function (item, index) {
+              return h('div', { className: 'dsr-ws-relaylog__row', key: 'j-' + index, 'data-error': item.error !== '' ? 'true' : 'false' }, [
+                h('span', { className: 'dsr-ws-relaylog__at', key: 'a' }, wsAgo(item.at, now)),
+                h('span', { className: 'dsr-ws-relaylog__text', key: 'x' }, item.error !== '' ? item.error : '第 ' + item.turn + ' 轮 → ' + (item.handoff ? '模型代写后投递' : '已投递') + (item.text ? '：' + truncate(item.text, 60) : '')),
+              ]);
+            }),
           ]) : null,
         ];
       }
@@ -918,9 +1253,11 @@ class WsLiveBoundary extends React.Component {
 }
 
 /**
- * The real conversation, not a telemetry copy: the host's `main.conversation`
- * occupant is rendered behind an explicit SessionProvider, so every pane has
- * the composer, tool cards, approvals and message stream of a normal session.
+ * The real conversation, not a telemetry copy: the host's reusable
+ * `conversation.content` factory is rendered behind an explicit SessionProvider,
+ * so every pane has the composer, tool cards, approvals and message stream of a
+ * normal session. The factory owns the conversation's own child slots, so a pane
+ * never has to (and must not) redeclare them.
  */
 // Memoised so the board's clock never re-renders a live conversation subtree;
 // its session binding owns its own updates.
@@ -939,7 +1276,11 @@ const WsLiveConversation = React.memo(function WsLiveConversation(props) {
       h('span', { key: 't' }, '正在连接会话…'),
     ]);
   }
-  return h(props.SessionProvider, { session: sessionState.reference }, h('div', { className: 'dsr-split-pane__slot' }, props.renderSlot('main.conversation', {})));
+  // The conversation factory owns its own child slots and its own composer; the
+  // pane supplies nothing but the session it is bound to.
+  return h(props.SessionProvider, { session: sessionState.reference }, h('div', { className: 'dsr-split-pane__slot' }, [
+    props.renderFactory('conversation.content', { variant: 'split', phase: 'active', hero: false }, { key: 'content' }),
+  ]));
 });
 
 /**
@@ -990,88 +1331,129 @@ const SplitPane = React.memo(function SplitPane(props) {
     return undefined;
   }, [focused]);
   const turns = props.turns;
-  const added = props.added;
-  const removed = props.removed;
-  const tone = wsTone(entry);
   const live = props.live;
-  const canLive = live && typeof live.renderSlot === 'function' && typeof live.SessionProvider === 'function';
-  const mark = wsMark(entry, id);
+  const canLive = live && typeof live.renderFactory === 'function' && typeof live.SessionProvider === 'function';
   const fallbackFeed = h('div', { className: 'dsr-split-pane__feed', key: 'feed' }, turns.length === 0
     ? h('div', { className: 'dsr-split-pane__empty', key: 'empty' }, [
       h(Icon, { name: 'turn', size: 15, key: 'i' }),
       h('p', { key: 't' }, entry.running === true ? '这一轮还没有记录到完整轮次，先看上面的实时动作。' : '还没有读到这个会话的轮次。'),
       h('button', { type: 'button', className: 'dsr-ws-link', key: 'b', onClick: function (event) { event.stopPropagation(); controller.ensureRounds(id, { force: true }); } }, '重新读取'),
     ])
-    : turns.slice(-(solo ? 6 : 3)).reverse().map(function (turn) { return h(WsTurnPreview, { key: 'turn-' + turn.index, turn: turn }); }));
+    : turns.slice(-4).reverse().map(function (turn) { return h(WsTurnPreview, { key: 'turn-' + turn.index, turn: turn }); }));
+  // A pane is the session area and nothing else: the host draws its own header,
+  // status bar and composer, so the board adds no frame of its own. The only
+  // chrome left is the focus hairline and the status rule, both drawn with a
+  // pseudo element so the conversation keeps every pixel of the pane.
   return h('article', {
     ref: paneRef,
     'data-dsr-pane': id,
-    className: cx('dsr-split-pane', focused && 'is-focused', solo && 'is-solo', entry.running === true && 'is-running'),
+    className: cx('dsr-split-pane', focused && 'is-focused', entry.running === true && 'is-running', props.base === true && 'is-base'),
+    'data-ring': entryRing(entry, { stallMs: props.stallMs }),
+    // Placed explicitly: the grid reserves a divider track between panes, so
+    // panes and dividers share one template that the reader can drag. A pane can
+    // also span two tracks, which is how one session gets more room than its
+    // neighbours without resizing the whole column.
+    style: {
+      gridColumn: String(props.column * 2 + 1) + ' / span ' + (Math.max(1, props.spanC || 1) * 2 - 1),
+      gridRow: String(props.row * 2 + 1) + ' / span ' + (Math.max(1, props.spanR || 1) * 2 - 1),
+    },
     tabIndex: 0,
     'aria-label': wsTitle(entry, id) + ' 的分屏',
     onMouseDown: function () { if (!focused) controller.focusPane(id); },
     onKeyDown: function (event) {
       if (event.key === 'Escape' && focused && event.target === event.currentTarget) { event.preventDefault(); controller.hideSplit(); }
     },
-  }, [
-    h('header', {
-      className: 'dsr-split-pane__top',
-      key: 'top',
-      onDoubleClick: function () { controller.openSession(id); },
-      title: '双击进入这个会话',
-    }, [
-      h('span', { className: 'dsr-split-pane__index', key: 'idx', title: 'Alt + ' + props.index + ' 聚焦这个窗格' }, String(props.index)),
-      h('span', { className: 'dsr-split-pane__mark', 'data-tone': tone, key: 'mark' }, mark),
-      h('div', { className: 'dsr-split-pane__copy', key: 'copy' }, [
-        h('h3', { className: 'dsr-split-pane__title', key: 't', title: wsTitle(entry, id) }, wsTitle(entry, id)),
-        h('p', { className: 'dsr-split-pane__sub', key: 's' }, [
-          h('span', { className: 'dsr-split-pane__dot', 'data-tone': tone, key: 'd' }),
-          h('span', { className: 'dsr-split-pane__ws', key: 'w' }, wsWorkspace(entry)),
-        ]),
-      ]),
-      h('div', { className: 'dsr-split-pane__acts', key: 'acts' }, [
-        h('button', {
-          type: 'button', className: cx('dsr-ws-icon is-lg', solo && 'is-active'),
-          title: solo ? '恢复全部窗格' : '只看这个窗格', 'aria-label': solo ? '恢复全部窗格' : '只看这个窗格',
-          onClick: function (event) { event.stopPropagation(); controller.toggleSolo(id); },
-        }, h(Icon, { name: solo ? 'compress' : 'expand', size: 12 })),
-        h('button', {
-          type: 'button', className: 'dsr-ws-icon is-lg', title: '在右侧打开这一支的会话树', 'aria-label': '打开会话树',
-          onClick: function (event) { event.stopPropagation(); controller.openTreeIn(id, { keepView: true }); },
-        }, h(Icon, { name: 'branch', size: 12 })),
-        h('button', {
-          type: 'button', className: 'dsr-ws-icon is-lg', title: '进入这个会话', 'aria-label': '进入这个会话',
-          onClick: function (event) { event.stopPropagation(); controller.openSession(id); },
-        }, h(Icon, { name: 'arrow-right', size: 12 })),
-        h('button', {
-          type: 'button', className: 'dsr-ws-icon is-lg', title: '移出分屏', 'aria-label': '移出分屏',
-          onClick: function (event) { event.stopPropagation(); controller.removeFromSplit(id); },
-        }, h(Icon, { name: 'close', size: 10 })),
-      ]),
-    ]),
-    h('div', { className: 'dsr-split-pane__status', key: 'status' }, [
-      h(Icon, { name: entry.running === true ? 'tool' : entry.status === 'approval' || entry.status === 'question' ? 'approval' : 'turn', size: 10, key: 'i' }),
-      h('span', { className: 'dsr-split-pane__statuslabel', key: 't' }, wsAction(entry)),
-      entry.stalled === true
-        ? h('span', { className: 'dsr-split-pane__stalled', key: 's', title: '工具调用或静默超过安全区间' }, h(Icon, { name: 'warning', size: 10 }))
-        : null,
-      h(PaneClock, { ms: entry.turnTimeMs, running: entry.running === true, key: 'clock' }),
-    ]),
-    h('div', { className: 'dsr-split-pane__metrics', key: 'metrics' }, [
-      h('span', { key: 'turn', title: '轮次' }, [h(Icon, { name: 'turn', size: 9, key: 'i' }), h('strong', { key: 'v' }, String(turns.length > 0 ? turns.length : (Number(entry.turn) || 0)))]),
-      h('span', { key: 'tok', title: 'Token 用量' }, [h(Icon, { name: 'spark', size: 9, key: 'i' }), h('strong', { key: 'v' }, formatTokens(entry.tokenTotal || 0))]),
-      added > 0 ? h('span', { className: 'is-add', key: 'add', title: '累计新增行' }, '+' + added) : null,
-      removed > 0 ? h('span', { className: 'is-del', key: 'del', title: '累计删除行' }, '−' + removed) : null,
-    ]),
-    h('div', { className: 'dsr-split-pane__body', key: 'body' }, canLive
-      ? h(WsLiveBoundary, { key: 'live-boundary' }, h(WsLiveConversation, { controller: controller, id: id, renderSlot: live.renderSlot, SessionProvider: live.SessionProvider }))
-      : fallbackFeed),
-  ]);
+  }, canLive
+    ? h(WsLiveBoundary, { key: 'live-boundary' }, h(WsLiveConversation, {
+      controller: controller,
+      id: id,
+      renderFactory: live.renderFactory,
+      SessionProvider: live.SessionProvider,
+    }))
+    : fallbackFeed);
 }, function (a, b) {
   return a.id === b.id && a.entry === b.entry && a.turns === b.turns
-    && a.added === b.added && a.removed === b.removed
-    && a.focused === b.focused && a.solo === b.solo && a.index === b.index && a.live === b.live;
+    && a.focused === b.focused && a.live === b.live
+    && a.column === b.column && a.row === b.row && a.spanC === b.spanC && a.spanR === b.spanR
+    && a.base === b.base && a.stallMs === b.stallMs;
 });
+
+/** How many columns of a readable width fit the board's track area right now. */
+function useBoardFit(columns) {
+  const ref = useRef(null);
+  const [width, setWidth] = useState(0);
+  useEffect(function () {
+    const node = ref.current;
+    if (node === null || typeof ResizeObserver !== 'function') return undefined;
+    const observer = new ResizeObserver(function (entries) {
+      setWidth(Math.round(entries[0].contentRect.width));
+    });
+    observer.observe(node);
+    return function () { observer.disconnect(); };
+  }, []);
+  const count = Math.max(1, Math.floor((width - (columns - 1) * SPLIT_DIVIDER_SIZE) / SPLIT_MIN_COL));
+  return { ref: ref, columns: width > 0 ? count : columns };
+}
+
+/**
+ * Keeps --dsr-sidebar-w and --dsr-center-left in sync with the host's columns.
+ * Neither has a public token, so anything that parks itself at the conversation
+ * area's left edge (the tab strip, the pin button) measures the real columns.
+ */
+function useHostSidebarVar() {
+  useEffect(function () {
+    const root = typeof document !== 'undefined' ? document.documentElement : null;
+    if (root === null || typeof root.style.setProperty !== 'function') return undefined;
+    const pick = function (pattern) {
+      return typeof document.querySelector === 'function' ? document.querySelector('[class*="' + pattern + '"]') : null;
+    };
+    const sidebar = pick('sidebarCol');
+    const center = pick('centerCol');
+    const measure = function () {
+      const rect = sidebar === null ? null : sidebar.getBoundingClientRect();
+      const width = rect !== null && rect.width > 0 ? Math.round(rect.width) : 0;
+      root.style.setProperty('--dsr-sidebar-w', width + 'px');
+      const board = center === null ? null : center.getBoundingClientRect();
+      if (board !== null && board.left > 0) root.style.setProperty('--dsr-center-left', Math.round(board.left) + 'px');
+      else root.style.removeProperty('--dsr-center-left');
+    };
+    measure();
+    let observer = null;
+    if (typeof ResizeObserver === 'function') {
+      try {
+        observer = new ResizeObserver(measure);
+        if (sidebar !== null) observer.observe(sidebar);
+        if (center !== null) observer.observe(center);
+      } catch (error) { observer = null; }
+    }
+    if (typeof window !== 'undefined') window.addEventListener('resize', measure);
+    return function () {
+      if (observer !== null) { try { observer.disconnect(); } catch (error) { /* already gone */ } }
+      if (typeof window !== 'undefined') window.removeEventListener('resize', measure);
+    };
+  }, []);
+}
+
+/** Narrow windows stack the panes: a 300px column cannot hold a conversation. */
+function useNarrowBoard() {
+  const read = function () {
+    return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 860px)').matches === true
+      : false;
+  };
+  const [narrow, setNarrow] = useState(read());
+  useEffect(function () {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
+    const query = window.matchMedia('(max-width: 860px)');
+    const onChange = function (event) { setNarrow(event.matches === true); };
+    if (typeof query.addEventListener === 'function') {
+      query.addEventListener('change', onChange);
+      return function () { query.removeEventListener('change', onChange); };
+    }
+    return undefined;
+  }, []);
+  return narrow;
+}
 
 /** The split board: several live sessions side by side, each fully usable. */
 function SplitWorkspace(props) {
@@ -1084,7 +1466,6 @@ function SplitWorkspace(props) {
     controller.noteSplitView(true);
     return function () { controller.noteSplitView(false); };
   }, [controller]);
-  const [picker, setPicker] = useState(false);
   // Diffs and round lists are derived once per snapshot, never once per second.
   const panes = useMemo(function () {
     const out = [];
@@ -1092,31 +1473,123 @@ function SplitWorkspace(props) {
       const entry = wsEntry(state, id);
       if (entry === null) continue;
       const turns = wsTurnList(state, id);
-      let added = 0;
-      let removed = 0;
-      for (const turn of turns) {
-        if (turn.diff) { added += Number(turn.diff.added) || 0; removed += Number(turn.diff.removed) || 0; }
-      }
-      out.push({ id: id, entry: entry, turns: turns, added: added, removed: removed });
+      out.push({ id: id, entry: entry, turns: turns });
     }
     return out;
   }, [state.entries, state.archivedEntries, state.tree, ids.join('|')]);
-  const anyRunning = panes.some(function (pane) { return pane.entry.running === true; });
-  const visible = split.solo !== '' && ids.includes(split.solo) ? panes.filter(function (pane) { return pane.id === split.solo; }) : panes;
+  const visible = split.solo !== '' && ids.includes(split.solo)
+    ? panes.filter(function (pane) { return pane.id === split.solo; })
+    : panes;
   const columns = visible.length > 1 ? splitColumns(visible.length, Number(split.columns) || 0) : 1;
+  const narrow = useNarrowBoard();
+  // A column that cannot hold a readable conversation is not a column: when the
+  // board is narrower than its columns need, the panes stack instead of being
+  // squeezed to a sliver. Measured off the grid's own content box, so a dock
+  // that reserves room on the right is already accounted for.
+  const boardFit = useBoardFit(columns);
+  const boardColumns = narrow ? 1 : Math.max(1, Math.min(columns, boardFit.columns));
   const pinned = Array.isArray(state.pinnedIds) ? state.pinnedIds : [];
-  const addable = pinned.filter(function (id) { return !ids.includes(id); });
-  const recent = useMemo(function () {
-    return wsLive(state)
-      .filter(function (entry) { return !ids.includes(entry.id); })
-      .sort(function (a, b) { return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0); })
-      .slice(0, 8);
-  }, [state.entries, ids.join('|')]);
+
+  // ---- custom layout -------------------------------------------------------
+  // The grid is described by track ratios rather than pixels, so a resize, a
+  // reload or another pane count keeps the proportions the reader dragged. The
+  // in-flight drag lives in local state: the store is written once, on release,
+  // so a pointermove never re-publishes the whole radar.
+  // Per-pane size: {id: {c, r}} lets one session claim two columns or two rows.
+  const spans = split.spans !== null && typeof split.spans === 'object' ? split.spans : {};
+  const layout = splitPaneLayout(visible.map(function (pane) { return pane.id; }), boardColumns, spans);
+  const slotOf = function (id) {
+    return layout.panes.find(function (pane) { return pane.id === id; }) || { row: 0, col: 0, spanC: 1, spanR: 1 };
+  };
+  const rows = layout.rows;
+  // A divider that a spanning pane covers cannot be dragged: it is hidden so the
+  // big pane stays whole, and the 等宽 button still resets everything.
+  const coveredCols = new Set();
+  const coveredRows = new Set();
+  for (const pane of layout.panes) {
+    for (let c = pane.col; c < pane.col + pane.spanC - 1; c += 1) coveredCols.add(c);
+    for (let rr = pane.row; rr < pane.row + pane.spanR - 1; rr += 1) coveredRows.add(rr);
+  }
+  const [dragLayout, setDragLayout] = useState(null);
+  const dividerDrag = useRef(null);
+  const colRatios = dragLayout !== null && dragLayout.axis === 'cols'
+    ? dragLayout.ratios
+    : normalizeSplitRatios(split.colRatios, boardColumns);
+  const rowRatios = dragLayout !== null && dragLayout.axis === 'rows'
+    ? dragLayout.ratios
+    : normalizeSplitRatios(split.rowRatios, rows);
+  const customised = !splitRatiosAreEven(colRatios, boardColumns) || !splitRatiosAreEven(rowRatios, rows);
+  const trackTemplate = function (ratios, minimum) {
+    return ratios.map(function (share) { return 'minmax(' + minimum + ', ' + share.toFixed(4) + 'fr)'; }).join(' ' + SPLIT_DIVIDER_SIZE + 'px ');
+  };
+  const startDivider = function (axis, index) {
+    return function (event) {
+      if (event.button !== undefined && event.button !== 0) return;
+      const grid = event.currentTarget.closest('.dsr-split__grid');
+      if (grid === null) return;
+      const rect = grid.getBoundingClientRect();
+      const ratios = axis === 'cols' ? colRatios : rowRatios;
+      const size = axis === 'cols' ? rect.width : rect.height;
+      const usable = Math.max(1, size - (ratios.length - 1) * SPLIT_DIVIDER_SIZE);
+      dividerDrag.current = { axis: axis, index: index, base: ratios, latest: ratios, moved: false, usable: usable, start: axis === 'cols' ? event.clientX : event.clientY };
+      try { event.currentTarget.setPointerCapture(event.pointerId); } catch (error) { /* best-effort */ }
+      event.preventDefault();
+    };
+  };
+  const moveDivider = function (event) {
+    const drag = dividerDrag.current;
+    if (drag === null) return;
+    const position = drag.axis === 'cols' ? event.clientX : event.clientY;
+    // Every frame is measured against the ratios the drag started from, so a
+    // long drag never accumulates rounding drift.
+    const ratios = resizeSplitRatios(drag.base, drag.base.length, drag.index, (position - drag.start) / drag.usable);
+    drag.latest = ratios;
+    drag.moved = true;
+    setDragLayout({ axis: drag.axis, ratios: ratios });
+  };
+  const endDivider = function (event) {
+    const drag = dividerDrag.current;
+    if (drag === null) return;
+    dividerDrag.current = null;
+    try { event.currentTarget.releasePointerCapture(event.pointerId); } catch (error) { /* best-effort */ }
+    setDragLayout(null);
+    // The last frame lives on the drag record: a state update may not have
+    // flushed yet when the pointer goes up within one frame.
+    if (!drag.moved) return;
+    if (typeof controller.setSplitRatios === 'function') controller.setSplitRatios(drag.axis, drag.latest);
+  };
+  const dividerProps = function (axis, index) {
+    return {
+      key: 'divider-' + axis + '-' + index,
+      className: cx('dsr-split__divider', axis === 'rows' && 'is-h'),
+      role: 'separator',
+      tabIndex: 0,
+      'aria-orientation': axis === 'cols' ? 'vertical' : 'horizontal',
+      title: axis === 'cols' ? '拖动调整列宽，双击恢复等宽' : '拖动调整行高，双击恢复等高',
+      style: axis === 'cols'
+        ? { gridColumn: String(index * 2 + 2), gridRow: '1 / -1' }
+        : { gridColumn: '1 / -1', gridRow: String(index * 2 + 2) },
+      onPointerDown: startDivider(axis, index),
+      onPointerMove: moveDivider,
+      onPointerUp: endDivider,
+      onPointerCancel: endDivider,
+      onDoubleClick: function () { if (typeof controller.resetSplitLayout === 'function') controller.resetSplitLayout(); },
+      onKeyDown: function (event) {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+        event.preventDefault();
+        const positive = event.key === 'ArrowRight' || event.key === 'ArrowDown';
+        const current = axis === 'cols' ? colRatios : rowRatios;
+        const next = resizeSplitRatios(current, current.length, index, (positive ? 1 : -1) * 0.04);
+        if (typeof controller.setSplitRatios === 'function') controller.setSplitRatios(axis, next);
+      },
+    };
+  };
+
   if (ids.length === 0) {
     return h('section', { className: 'dsr-split dsr-split--empty' }, [
       h('div', { className: 'dsr-split-empty' }, [
         h('span', { className: 'dsr-split-empty__glyph', key: 'g' }, h(Icon, { name: 'split', size: 26 })),
-        h('h1', { className: 'dsr-split-empty__title', key: 't' }, '分屏监控'),
+        h('h1', { className: 'dsr-split-empty__title', key: 't' }, '还没有分屏'),
         h('p', { className: 'dsr-split-empty__text', key: 'x' }, '6 个会话并排，每个窗格都是完整会话：可以接着对话、批准操作、看实时输出。'),
         h('div', { className: 'dsr-split-empty__acts', key: 'a' }, [
           h('button', { type: 'button', className: 'dsr-ws-primary', key: 'start', onClick: function () { controller.showSplit(); } }, pinned.length > 0 ? '用固定会话开始' : '从当前会话开始'),
@@ -1134,101 +1607,235 @@ function SplitWorkspace(props) {
       ]),
     ]);
   }
+  // No board chrome at all: the panes are the session area and the dividers are
+  // the only thing added between them. Everything else lives in the dock's split
+  // tab, which is the one place management already had.
   return h('section', { className: 'dsr-split' }, [
-    h('header', { className: 'dsr-split__head', key: 'head' }, [
-      h('div', { className: 'dsr-split__headcopy', key: 'copy' }, [
-        h('h1', { className: 'dsr-split__title', key: 't' }, [h(Icon, { name: 'split', size: 15, key: 'i' }), h('span', { key: 'x' }, '分屏监控')]),
-        h('p', { className: 'dsr-split__sub', key: 's' }, [
-          visible.length + ' 个会话',
-          anyRunning ? '实时刷新' : '静默中',
-          split.solo !== '' ? '单屏' : '',
-        ].filter(Boolean).join(' · ')),
-      ]),
-      h('div', { className: 'dsr-split__tools', key: 'tools' }, [
-        h('div', { className: 'dsr-split__nav', key: 'nav', role: 'group', 'aria-label': '窗格聚焦' }, visible.map(function (pane, position) {
-          return h('button', {
-            type: 'button', key: 'nav-' + pane.id,
-            className: cx('dsr-split__navdot', split.focusId === pane.id && 'is-focused'),
-            'data-tone': wsTone(pane.entry),
-            title: '聚焦 ' + wsTitle(pane.entry, pane.id) + ' · Alt+' + (position + 1),
-            'aria-label': '聚焦第 ' + (position + 1) + ' 个窗格',
-            onClick: function () { controller.focusPane(pane.id); },
-          }, String(position + 1));
-        })),
-        h(WsSegmented, {
-          key: 'cols', label: '分屏列数', value: Number(split.columns) || 0,
-          options: [{ value: 0, label: '自动', title: '按窗格数量自动排布' }, { value: 2, label: '2' }, { value: 3, label: '3' }],
-          onChange: function (value) { controller.setSplitColumns(value); },
-        }),
-        h('div', { className: 'dsr-split__addwrap', key: 'add' }, [
-          h('button', {
-            type: 'button', className: cx('dsr-ws-ghost is-icon', picker && 'is-active'),
-            title: '把另一个会话加进分屏', 'aria-label': '添加会话到分屏', 'aria-expanded': picker ? 'true' : 'false',
-            onClick: function () { setPicker(!picker); },
-          }, h(Icon, { name: picker ? 'close' : 'plus', size: 11 })),
-          picker ? h('div', { className: 'dsr-split__picker', key: 'picker' }, [
-            addable.length > 0 ? h('div', { className: 'dsr-split__pickgroup', key: 'pins' }, [
-              h('span', { className: 'dsr-split__picklabel', key: 'l' }, '固定会话'),
-              addable.map(function (id) {
-                const entry = wsEntry(state, id);
-                if (entry === null) return null;
-                return h('button', {
-                  type: 'button', key: id, className: 'dsr-split__pickrow',
-                  title: wsTitle(entry, id),
-                  onClick: function () { controller.addToSplit(id); setPicker(false); },
-                }, [h('span', { className: 'dsr-split__pickmark', key: 'm' }, wsMark(entry, id)), h('span', { key: 't' }, wsTitle(entry, id)), h(Icon, { name: 'plus', size: 10, key: 'i' })]);
-              }),
-            ]) : null,
-            recent.length > 0 ? h('div', { className: 'dsr-split__pickgroup', key: 'recent' }, [
-              h('span', { className: 'dsr-split__picklabel', key: 'l' }, '最近会话'),
-              recent.map(function (entry) {
-                return h('button', {
-                  type: 'button', key: entry.id, className: 'dsr-split__pickrow',
-                  title: wsTitle(entry, entry.id) + ' · ' + wsStatus(entry),
-                  onClick: function () { controller.addToSplit(entry.id); setPicker(false); },
-                }, [h('span', { className: 'dsr-split__pickmark', key: 'm' }, wsMark(entry, entry.id)), h('span', { key: 't' }, wsTitle(entry, entry.id)), h('span', { className: 'dsr-split__pickmeta', key: 'x' }, wsStatus(entry))]);
-              }),
-            ]) : null,
-            addable.length === 0 && recent.length === 0 ? h('p', { className: 'dsr-split__pickempty' }, '没有可以加入的会话了。') : null,
-          ]) : null,
-        ]),
-        h('button', {
-          type: 'button', className: 'dsr-ws-ghost is-icon',
-          title: '收起分屏，保留这些窗格', 'aria-label': '收起分屏',
-          onClick: function () { controller.hideSplit(); },
-        }, h(Icon, { name: 'arrow-left', size: 12 })),
-      ]),
-    ]),
     h('div', {
-      className: cx('dsr-split__grid', split.solo !== '' && 'is-solo'),
+      className: cx('dsr-split__grid', split.solo !== '' && 'is-solo', dragLayout !== null && 'is-resizing'),
       key: 'grid',
-      style: { '--dsr-split-cols': String(columns) },
+      // Divider tracks sit between the panes and carry the same 14px the gap
+      // used to, so the resting layout is unchanged; dragging one just moves
+      // share from one neighbouring track to the other.
+      style: { '--dsr-track-cols': trackTemplate(colRatios, '0px'), '--dsr-track-rows': trackTemplate(rowRatios, '300px') },
+      ref: boardFit.ref,
     }, visible.map(function (pane, position) {
       return h(SplitPane, {
         key: 'pane-' + pane.id,
         id: pane.id,
         entry: pane.entry,
         turns: pane.turns,
-        added: pane.added,
-        removed: pane.removed,
-        index: position + 1,
+        column: slotOf(pane.id).col,
+        row: slotOf(pane.id).row,
+        spanC: slotOf(pane.id).spanC,
+        spanR: slotOf(pane.id).spanR,
         focused: split.focusId === pane.id,
-        solo: split.solo === pane.id,
+        base: pane.id === state.currentId,
+        stallMs: state.ringStallMs,
         controller: controller,
         live: props.live,
       });
-    })),
-    h('footer', { className: 'dsr-split__foot', key: 'foot' }, [
-      h('span', { className: 'dsr-split__hints', key: 'hint' }, [
-        h('kbd', { key: 'a' }, 'Alt'), h('span', { key: 'b' }, '+'), h('kbd', { key: 'c' }, '[ ]'), h('span', { key: 'd' }, '切换聚焦'),
-        h('kbd', { key: 'e' }, 'Alt'), h('span', { key: 'f' }, '+'), h('kbd', { key: 'g' }, '1–6'), h('span', { key: 'h' }, '直达窗格'),
+    }), (function () {
+      // One divider between each pair of tracks, in both directions. Solo mode
+      // has a single track, so there is nothing to drag.
+      const dividers = [];
+      for (let index = 0; index < colRatios.length - 1; index += 1) {
+        if (!coveredCols.has(index)) dividers.push(h('div', dividerProps('cols', index)));
+      }
+      for (let index = 0; index < rowRatios.length - 1; index += 1) {
+        if (!coveredRows.has(index)) dividers.push(h('div', dividerProps('rows', index)));
+      }
+      return dividers;
+    })()),
+  ]);
+}
+
+/** The board's entry from inside a conversation: one icon beside the title. */
+function SplitEntryButton(props) {
+  const controller = props.controller;
+  const state = useRadar(controller);
+  const split = state.split || {};
+  const ids = Array.isArray(split.ids) ? split.ids : [];
+  const current = typeof state.currentId === 'string' ? state.currentId : '';
+  const open = split.view === true;
+  return h('button', {
+    type: 'button',
+    className: cx('dsr-splittoggle', open && 'is-active'),
+    'data-dsr-session-header': props.sessionId || current,
+    title: open ? '收起分屏监控' : '在分屏里同时看多个会话 · Alt+Shift+S',
+    'aria-label': open ? '收起分屏监控' : '打开分屏监控',
+    'aria-pressed': open ? 'true' : 'false',
+    onClick: function () {
+      if (open) {
+        controller.hideSplit();
+        return;
+      }
+      if (current !== '' && !ids.includes(current) && ids.length < WS_MAX_PANES) controller.addToSplit(current);
+      controller.showSplit();
+    },
+  }, h(Icon, { name: 'split', size: 15 }));
+}
+
+/* ---- session switcher ----------------------------------------------------- */
+
+/**
+ * Ctrl+Tab, the way a desktop window manager does it: hold the modifier, tap
+ * Tab to walk the active sessions, release to switch. The list is captured when
+ * the overlay opens, so it renders from a plain array and never churns while a
+ * telemetry publish lands underneath it.
+ */
+function SessionSwitcher(props) {
+  const controller = props.controller;
+  const state = useRadar(controller);
+  const switcher = state.switcher || { open: false, cards: [], index: 0 };
+  const open = switcher.open === true;
+  const cards = Array.isArray(switcher.cards) ? switcher.cards : [];
+  const panelRef = useRef(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const cardsRef = useRef(cards);
+  cardsRef.current = cards;
+  useEffect(function () {
+    const isModifier = function (key) { return key === 'Control' || key === 'Meta'; };
+    const onKeyDown = function (event) {
+      if (openRef.current) {
+        if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); controller.cancelSwitcher(); return; }
+        if (event.key === 'Enter') { event.preventDefault(); controller.commitSwitcher(); return; }
+        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') { event.preventDefault(); controller.advanceSwitcher(1); return; }
+        if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') { event.preventDefault(); controller.advanceSwitcher(-1); return; }
+        // A digit is a direct hit on that card, left to right, top to bottom.
+        if (/^[1-9]$/.test(event.key)) {
+          // Read the captured list off this render, not off the controller: the
+          // overlay is a frozen capture and the two must not disagree.
+          const card = cardsRef.current[Number(event.key) - 1];
+          if (card !== undefined) { event.preventDefault(); controller.selectSwitcher(card.id); controller.commitSwitcher(); }
+          return;
+        }
+      }
+      if (event.key !== 'Tab' || event.altKey) return;
+      if (!(event.ctrlKey || event.metaKey)) return;
+      // The host may refuse this binding; inside the app window the key still
+      // arrives, and swallowing it is what makes the gesture feel native.
+      event.preventDefault();
+      controller.stepSwitcher(event.shiftKey ? -1 : 1);
+    };
+    const onKeyUp = function (event) {
+      if (!openRef.current) return;
+      if (isModifier(event.key)) controller.commitSwitcher();
+    };
+    const onPointerDown = function (event) {
+      if (!openRef.current) return;
+      if (panelRef.current !== null && panelRef.current.contains(event.target)) return;
+      controller.cancelSwitcher();
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return function () {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+    };
+  }, [controller]);
+  if (!open || cards.length === 0) return null;
+  const index = Math.max(0, Math.min(cards.length - 1, Number(switcher.index) || 0));
+  // One flat grid, read left to right, top to bottom: everything that is doing
+  // something first, then the pinned sessions. A section header is a row that
+  // spans the grid, so the order never has to be guessed.
+  const nodes = [];
+  let section = '';
+  cards.forEach(function (card, position) {
+    const next = card.active === true ? 'active' : 'pinned';
+    if (next !== section) {
+      section = next;
+      nodes.push(h('div', { className: 'dsr-scard__section', key: 'sec-' + next, 'data-section': next }, [
+        h(Icon, { name: next === 'active' ? 'radar' : 'pin-filled', size: 10, key: 'i' }),
+        h('span', { key: 't' }, next === 'active' ? '正在活跃' : '已固定'),
+        h('span', { className: 'dsr-scard__sechint', key: 'h' }, next === 'active' ? '运行中 / 等你处理 / 等你验收' : '按标签栏顺序'),
+      ]));
+    }
+    const ring = card.ring || 'idle';
+    nodes.push(h('button', {
+      type: 'button',
+      key: 'card-' + card.id,
+      className: cx('dsr-scard', position === index && 'is-active'),
+      'data-ring': ring,
+      'data-pinned': card.pinned === true ? 'true' : 'false',
+      style: { '--dsr-card-i': String(Math.min(position, 12)) },
+      'aria-current': position === index ? 'true' : undefined,
+      title: card.title + (card.workspace ? ' · ' + card.workspace : '') + ' · ' + (card.status || ''),
+      onPointerEnter: function () { controller.selectSwitcher(card.id); },
+      onClick: function () { controller.selectSwitcher(card.id); controller.commitSwitcher(); },
+    }, [
+      h('span', { className: 'dsr-scard__lamp', key: 'lamp', 'data-ring': ring, 'aria-hidden': 'true' }),
+      h('span', { className: 'dsr-scard__head', key: 'head' }, [
+        h('span', { className: 'dsr-scard__mark', key: 'm' }, wsMark({ title: card.title }, card.id)),
+        h('span', { className: 'dsr-scard__name', key: 'n' }, card.title),
       ]),
-      h('div', { className: 'dsr-split__footacts', key: 'acts' }, [
-        split.solo !== '' ? h('button', { type: 'button', className: 'dsr-ws-link', key: 'solo', onClick: function () { controller.toggleSolo(split.solo); } }, '恢复全部窗格') : null,
-        h('button', { type: 'button', className: 'dsr-ws-link is-danger', key: 'close', onClick: function () { controller.closeSplit(); } }, '关闭分屏'),
+      h('span', { className: 'dsr-scard__facts', key: 'facts' }, [
+        h('span', { className: 'dsr-scard__fact', key: 'time', title: card.running === true ? '本轮已运行' : '本轮耗时' }, [
+          h(Icon, { name: 'clock', size: 9, key: 'i' }),
+          h(SwitcherClock, { ms: card.turnTimeMs, running: card.running === true, capturedAt: card.capturedAt, key: 'v' }),
+        ]),
+        h('span', { className: 'dsr-scard__fact', key: 'tokens', title: '这一支累计 token' }, [
+          h(Icon, { name: 'spark', size: 9, key: 'i' }),
+          h('span', { key: 'v' }, formatTokens(card.tokens || 0)),
+        ]),
+        h('span', { className: 'dsr-scard__fact', key: 'turns', title: '轮数' }, [
+          h(Icon, { name: 'turn', size: 9, key: 'i' }),
+          h('span', { key: 'v' }, String(card.turns || 0)),
+        ]),
+      ]),
+      card.pinned === true ? h('span', { className: 'dsr-scard__pin', key: 'pin', title: '已固定' }, h(Icon, { name: 'pin-filled', size: 8 })) : null,
+    ]));
+  });
+  return h('div', { className: 'dsr-switcher', role: 'presentation' }, [
+    // The backdrop is its own layer: it blurs whatever the reader was looking
+    // at, so the cards read as a sheet floating in front of the desk.
+    h('div', { className: 'dsr-switcher__veil', key: 'veil', 'aria-hidden': 'true' }),
+    h('div', { className: 'dsr-switcher__panel', ref: panelRef, role: 'dialog', 'aria-modal': 'true', 'aria-label': '切换会话' }, [
+      h('div', { className: 'dsr-switcher__head', key: 'head' }, [
+        h('span', { className: 'dsr-switcher__glyph', key: 'i' }, h(Icon, { name: 'layers', size: 13 })),
+        h('span', { className: 'dsr-switcher__title', key: 't' }, '切换会话'),
+        h('span', { className: 'dsr-switcher__count', key: 'c' }, index + 1 + ' / ' + cards.length),
+      ]),
+      h('div', { className: 'dsr-switcher__grid', key: 'grid' }, nodes),
+      h('div', { className: 'dsr-switcher__foot', key: 'foot' }, [
+        h('kbd', { key: 'a' }, 'Ctrl'),
+        h('span', { key: 'b' }, '+'),
+        h('kbd', { key: 'c' }, 'Tab'),
+        h('span', { key: 'd' }, '走位'),
+        h('kbd', { key: 'e' }, 'Tab'),
+        h('span', { key: 'f' }, '继续'),
+        h('span', { className: 'dsr-switcher__sep', key: 'g' }, '·'),
+        h('span', { key: 'h' }, '松开进入'),
+        h('span', { className: 'dsr-switcher__sep', key: 'i' }, '·'),
+        h('kbd', { key: 'j' }, '1-9'),
+        h('span', { key: 'k' }, '直达'),
+        h('span', { className: 'dsr-switcher__sep', key: 'l' }, '·'),
+        h('kbd', { key: 'm' }, 'Esc'),
+        h('span', { key: 'n' }, '取消'),
       ]),
     ]),
   ]);
+}
+
+/**
+ * A switcher card's clock keeps its own second: the panel is a frozen capture,
+ * so a running card would otherwise show the value it had when it opened.
+ */
+function SwitcherClock(props) {
+  const base = Math.max(0, Number(props.ms) || 0);
+  const running = props.running === true;
+  const [now, setNow] = useState(Date.now());
+  useEffect(function () {
+    if (!running) return undefined;
+    const timer = setInterval(function () { setNow(Date.now()); }, 1000);
+    return function () { clearInterval(timer); };
+  }, [running]);
+  const ms = base + (running ? Math.max(0, now - (Number(props.capturedAt) || now)) : 0);
+  if (ms <= 0) return h('span', { key: 'v' }, '—');
+  return h('span', { key: 'v' }, wsClock(ms));
 }
 
 /* ---- rewind dialog -------------------------------------------------------- */
@@ -1272,8 +1879,8 @@ function RollbackDialog(props) {
       h('header', { className: 'dsr-rollback__head', key: 'head' }, [
         h('span', { className: cx('dsr-rollback__mark', 'is-' + status), key: 'mark' }, h(Icon, { name: status === 'done' ? 'check' : 'undo', size: 16 })),
         h('div', { className: 'dsr-rollback__copy', key: 'copy' }, [
-          h('h2', { className: 'dsr-rollback__title', key: 't' }, status === 'done' ? '已经切到新的分支' : status === 'confirm' ? '回退到第 ' + rollback.turnIndex + ' 轮' : status === 'running' ? '正在回退…' : '回退没有完成'),
-          h('p', { className: 'dsr-rollback__sub', key: 's', title: title }, status === 'confirm' ? '会话：' + title + ' · 原会话不会被改写，会从这一轮末尾切出一条新分支。' : status === 'done' ? '原会话保持原样，新的分支已经打开。' : status === 'running' ? '先分叉会话，再按相反顺序写回文件。' : '看看下面的原因，再决定怎么处理。'),
+          h('h2', { className: 'dsr-rollback__title', key: 't' }, status === 'done' ? '已经切到新的分支' : status === 'confirm' ? '回退到第 ' + rollback.turnIndex + ' 轮' : status === 'running' ? '正在回退…' : status === 'loading' ? '正在准备回退…' : '回退没有完成'),
+          h('p', { className: 'dsr-rollback__sub', key: 's', title: title }, status === 'confirm' ? '会话：' + title + ' · 原会话不会被改写，会从这一轮末尾切出一条新分支。' : status === 'done' ? '原会话保持原样，新的分支已经打开。' : status === 'running' ? '正在校验记录并创建新分支。' : status === 'loading' ? '正在准备这一轮的回退计划，可以随时取消。' : '看看下面的原因，再决定怎么处理。'),
         ]),
         status !== 'running' ? h('button', { type: 'button', className: 'dsr-ws-icon is-lg', key: 'close', title: '关闭', onClick: function () { controller.clearRollback(); } }, h(Icon, { name: 'close', size: 12 })) : null,
       ]),
@@ -1332,6 +1939,11 @@ function RollbackDialog(props) {
           h(Icon, { name: 'warning', size: 11, key: 'i' }),
           h('span', { key: 't' }, '文件回退直接改工作区。回退前会把原文件备份到系统临时目录，失败的那一处会跳过并报告。'),
         ]),
+      ]) : null,
+      status === 'loading' ? h('div', { className: 'dsr-rollback__running', key: 'loading', role: 'status' }, [
+        h('span', { className: 'dsr-rollback__spinner', key: 'spinner' }),
+        h('p', { key: 't' }, '正在读取轮次与文件改动…'),
+        h('button', { type: 'button', className: 'dsr-ws-ghost', key: 'cancel', onClick: () => controller.clearRollback() }, '取消'),
       ]) : null,
       status === 'running' ? h('div', { className: 'dsr-rollback__running', key: 'running' }, [
         h('span', { className: 'dsr-rollback__spinner', key: 'spinner' }),
@@ -1414,7 +2026,7 @@ function SplitSettings(props) {
       }),
     }),
     h(WsSettingRow, {
-      key: 'cols', icon: 'columns', title: '分屏列数', sub: '自动按窗格数量排布',
+      key: 'cols', icon: 'columns', title: '分屏列数', sub: '新分栏开在当前会话右边',
       children: h(WsSegmented, {
         label: '分屏列数', value: Number(prefs.splitColumns) || 0,
         options: [{ value: 0, label: '自动' }, { value: 2, label: '2' }, { value: 3, label: '3' }],
@@ -1422,7 +2034,21 @@ function SplitSettings(props) {
       }),
     }),
     h(WsSettingRow, {
-      key: 'open', icon: 'split', title: '分屏监控', sub: split.open ? panes + ' 个窗格在监控' : '未打开',
+      key: 'rail', icon: 'pin-filled', title: '固定当前会话按钮', sub: '右下角的小按钮，点一下固定 / 取消固定当前会话',
+      children: h(WsSwitch, {
+        checked: prefs.pinnedFab !== false,
+        onChange: function (on) { controller.setPref('pinnedFab', on); },
+      }),
+    }),
+    h(WsSettingRow, {
+      key: 'layout', icon: 'expand', title: '自定义布局', sub: '拖动分隔条调整比例；会话坞「分屏」页签里的宽 / 高让一格占两格；会话栏始终保持展开',
+      children: h('button', {
+        type: 'button', className: 'dsr-ws-ghost', title: '恢复等宽布局',
+        onClick: function () { controller.resetSplitLayout(); },
+      }, [h(Icon, { name: 'compress', size: 10, key: 'i' }), h('span', { key: 't' }, '等宽')]),
+    }),
+    h(WsSettingRow, {
+      key: 'open', icon: 'split', title: '分屏', sub: split.open ? panes + ' 个窗格在监控' : '未打开',
       children: h('button', {
         type: 'button', className: 'dsr-ws-primary', title: '打开分屏监控',
         onClick: function () { controller.showSplit(); },
@@ -1566,12 +2192,77 @@ function WsDiffFile(props) {
   ]);
 }
 
+const DIFF_FILE_PAGE = 6;
+
 function WsDiffFiles(props) {
   const changes = Array.isArray(props.changes) ? props.changes : [];
+  const [query, setQuery] = useState('');
+  const [limit, setLimit] = useState(DIFF_FILE_PAGE);
+  const [collapsed, setCollapsed] = useState(false);
+  const [foldVersion, setFoldVersion] = useState(0);
+  const listRef = useRef(null);
+  const foldRef = useRef(null);
+  const focusAfterPage = useRef(null);
+  React.useLayoutEffect(function () {
+    const target = focusAfterPage.current;
+    if (target === null) return;
+    focusAfterPage.current = null;
+    if (target === 'toolbar') foldRef.current?.focus();
+    else listRef.current?.querySelectorAll('.dsr-diff__filehead')[target]?.focus();
+  }, [limit]);
+  const needle = query.trim().toLocaleLowerCase();
+  // Search metadata only: do not fetch every file's line diff just to filter.
+  const matches = useMemo(function () {
+    return changes.map((change, index) => ({ change, index })).filter(({ change }) => {
+      return !needle || String((change.path || '') + ' ' + (change.display || '')).toLocaleLowerCase().includes(needle);
+    });
+  }, [changes, needle]);
+  const updateQuery = function (value) {
+    setQuery(value);
+    setLimit(DIFF_FILE_PAGE);
+    setCollapsed(false);
+  };
+  const fold = function () {
+    setCollapsed(true);
+    setLimit(DIFF_FILE_PAGE);
+    setFoldVersion(value => value + 1);
+  };
   if (changes.length === 0) return null;
-  return h('div', { className: 'dsr-diff__files' }, changes.map(function (change, index) {
-    return h(WsDiffFile, { key: (change.callId || 'c') + '-' + index, change: change, sessionId: props.sessionId, controller: props.controller });
-  }));
+  const many = changes.length > DIFF_FILE_PAGE;
+  const shown = matches.slice(0, limit);
+  return h('div', { className: 'dsr-diff__files', ref: listRef }, [
+    h('div', { className: 'dsr-diff__toolbar', key: 'tools' }, [
+      many ? h('label', { className: 'dsr-diff__search', key: 'search' }, [
+        h(Icon, { name: 'search', size: 12, key: 'icon' }),
+        h('input', {
+          type: 'search', value: query, key: 'input', placeholder: '搜索文件名或路径',
+          'aria-label': '搜索本轮 diff 文件名或路径',
+          onChange: event => updateQuery(event.target.value),
+        }),
+      ]) : null,
+      h('span', { className: 'dsr-diff__resultcount', key: 'count', role: 'status' }, needle
+        ? matches.length + ' / ' + changes.length + ' 处改动'
+        : changes.length + ' 处改动'),
+      h('button', {
+        type: 'button', className: 'dsr-diff__fold', key: 'fold', ref: foldRef, 'aria-expanded': !collapsed,
+        onClick: function () { if (collapsed) setCollapsed(false); else fold(); },
+      }, collapsed ? '展开列表' : '收起列表'),
+    ]),
+    collapsed ? null : h(Fragment, { key: 'list' }, [
+      shown.length === 0 ? h('p', { className: 'dsr-diff__empty', key: 'empty' }, '没有匹配的文件，试试其他文件名或路径。') : null,
+      shown.map(function ({ change, index }) {
+        return h(WsDiffFile, { key: foldVersion + ':' + (change.callId || 'c') + ':' + index, change: change, sessionId: props.sessionId, controller: props.controller });
+      }),
+      matches.length > limit ? h('button', {
+        type: 'button', className: 'dsr-diff__loadmore', key: 'more',
+        onClick: function () { focusAfterPage.current = limit; setLimit(value => value + DIFF_FILE_PAGE); },
+      }, '再显示 ' + Math.min(DIFF_FILE_PAGE, matches.length - limit) + ' 处 · 还有 ' + (matches.length - limit) + ' 处') : null,
+      limit > DIFF_FILE_PAGE ? h('button', {
+        type: 'button', className: 'dsr-diff__fold', key: 'less',
+        onClick: function () { focusAfterPage.current = 'toolbar'; setLimit(DIFF_FILE_PAGE); setFoldVersion(value => value + 1); },
+      }, '收起更多改动') : null,
+    ]),
+  ]);
 }
 
 function WsRoundDiff(props) {
@@ -1606,6 +2297,219 @@ function WsRoundDiff(props) {
         ]);
       }),
       rest > 0 ? h('button', { type: 'button', className: 'dsr-diff__more', key: 'more', onClick: open }, '+' + rest + ' 个') : null,
+    ]),
+  ]);
+}
+
+
+/* ---- session relay editor -------------------------------------------------- */
+
+/** One relay: who fires it, who receives it, what it carries, which model runs it. */
+/** One relay seed, shaped into the editor's working copy. */
+function relayFormFromSeed(seed, currentId) {
+  const input = seed || {};
+  return {
+    id: typeof input.id === 'string' ? input.id : '',
+    sourceId: input.sourceId || currentId || '',
+    mode: input.mode === 'other' ? 'other' : 'self',
+    targetId: input.targetId || '',
+    trigger: input.trigger === 'review' ? 'review' : 'done',
+    handoff: input.handoff === true,
+    prompt: typeof input.prompt === 'string' ? input.prompt : '',
+    model: input.model || null,
+    once: input.once === true,
+    enabled: input.enabled !== false,
+  };
+}
+
+function RelayDialog(props) {
+  const controller = props.controller;
+  const state = useRadar(controller);
+  const editor = state.ui && state.ui.relayEditor ? state.ui.relayEditor : { open: false, seed: null };
+  const open = editor.open === true;
+  const seed = editor.seed || {};
+  const catalogue = Array.isArray(state.relayCatalog) ? state.relayCatalog : [];
+  const live = useMemo(function () { return wsLive(state); }, [state.entries]);
+  // The form starts filled from the seed instead of filling in after paint: a
+  // dialog that flashes empty and then jumps is worse than no animation at all.
+  const seedKey = (typeof seed.id === 'string' ? seed.id : 'new') + '|' + (seed.sourceId || '');
+  const base = relayFormFromSeed(seed, state.currentId);
+  const [draft, setDraft] = useState(null);
+  const [draftKey, setDraftKey] = useState(seedKey);
+  const form = draftKey === seedKey && draft !== null ? draft : base;
+  const panelRef = useRef(null);
+  useEffect(function () {
+    if (!open) return;
+    if (typeof controller.loadRelayCatalog === 'function') controller.loadRelayCatalog();
+  }, [open]);
+  useEffect(function () {
+    if (!open) return undefined;
+    const onKey = function (event) {
+      if (event.key === 'Escape') { event.preventDefault(); controller.closeRelayEditor(); }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return function () { window.removeEventListener('keydown', onKey, true); };
+  }, [open, controller]);
+  if (!open || form === null) return null;
+  const patch = function (next) {
+    const from = draftKey === seedKey && draft !== null ? draft : base;
+    setDraft({ ...from, ...next });
+    setDraftKey(seedKey);
+  };
+  const sourceEntry = wsEntry(state, form.sourceId);
+  const targetEntry = wsEntry(state, form.targetId);
+  const provider = catalogue.find(function (item) { return item.id === (form.model && form.model.provider); }) || null;
+  const model = provider === null ? null : provider.models.find(function (item) { return item.id === form.model.model; }) || null;
+  const canSave = form.sourceId !== '' && (form.mode !== 'other' || form.targetId !== '') && form.prompt.trim() !== '';
+  const save = function () {
+    if (!canSave) return;
+    controller.upsertRelay({
+      id: form.id,
+      sourceId: form.sourceId,
+      mode: form.mode,
+      targetId: form.mode === 'other' ? form.targetId : '',
+      trigger: form.trigger,
+      handoff: form.handoff,
+      prompt: form.prompt,
+      model: form.model && form.model.model ? form.model : null,
+      once: form.once,
+      enabled: form.enabled,
+    });
+    controller.closeRelayEditor();
+  };
+  const picker = function (value, onChange, excluded) {
+    return h('select', {
+      className: 'dsr-relay__select', value: value,
+      onChange: function (event) { onChange(event.target.value); },
+    }, [
+      h('option', { value: '', key: 'none' }, '选择会话…'),
+      live.filter(function (entry) { return entry.id !== excluded; }).map(function (entry) {
+        return h('option', { value: entry.id, key: entry.id }, wsTitle(entry, entry.id));
+      }),
+    ]);
+  };
+  return h('div', { className: 'dsr-relay-overlay', role: 'presentation' }, [
+    h('div', { className: 'dsr-relay-overlay__veil', key: 'veil', onClick: function () { controller.closeRelayEditor(); } }),
+    h('div', { className: 'dsr-relay', ref: panelRef, role: 'dialog', 'aria-modal': 'true', 'aria-label': '会话接力' }, [
+      h('header', { className: 'dsr-relay__head', key: 'head' }, [
+        h('span', { className: 'dsr-relay__glyph', key: 'g' }, h(Icon, { name: 'relay', size: 14 })),
+        h('div', { className: 'dsr-relay__headcopy', key: 'c' }, [
+          h('h2', { className: 'dsr-relay__title', key: 't' }, form.id === '' ? '新建会话接力' : '编辑会话接力'),
+          h('p', { className: 'dsr-relay__sub', key: 's' }, '一个会话跑完，自动把下一棒交给这个会话，或者交给另一个会话。'),
+        ]),
+        h('button', {
+          type: 'button', className: 'dsr-ws-icon is-lg', title: '关闭', 'aria-label': '关闭',
+          onClick: function () { controller.closeRelayEditor(); },
+        }, h(Icon, { name: 'close', size: 12 })),
+      ]),
+      h('div', { className: 'dsr-relay__body', key: 'body' }, [
+        h('div', { className: 'dsr-relay__row', key: 'source' }, [
+          h('span', { className: 'dsr-relay__label', key: 'l' }, '触发会话'),
+          picker(form.sourceId, function (value) { patch({ sourceId: value }); }),
+        ]),
+        h('div', { className: 'dsr-relay__row', key: 'trigger' }, [
+          h('span', { className: 'dsr-relay__label', key: 'l' }, '什么时候跑'),
+          h(WsSegmented, {
+            key: 'seg', label: '触发时机', value: form.trigger,
+            options: [{ value: 'done', label: '这一轮跑完' }, { value: 'review', label: '我查看之后' }],
+            onChange: function (value) { patch({ trigger: value }); },
+          }),
+        ]),
+        h('div', { className: 'dsr-relay__row', key: 'target' }, [
+          h('span', { className: 'dsr-relay__label', key: 'l' }, '下一棒交给'),
+          h('div', { className: 'dsr-relay__targets', key: 't' }, [
+            h(WsSegmented, {
+              key: 'seg', label: '接手对象', value: form.mode,
+              options: [{ value: 'self', label: '本会话' }, { value: 'other', label: '另一个会话' }],
+              onChange: function (value) { patch({ mode: value }); },
+            }),
+            form.mode === 'other'
+              ? picker(form.targetId, function (value) { patch({ targetId: value }); }, form.sourceId)
+              : null,
+          ]),
+        ]),
+        h('label', { className: 'dsr-relay__check', key: 'handoff' }, [
+          h('input', {
+            type: 'checkbox', checked: form.handoff,
+            onChange: function (event) { patch({ handoff: event.target.checked }); },
+          }),
+          h('span', { className: 'dsr-relay__checkcopy', key: 'c' }, [
+            h('strong', { key: 't' }, '让上一轮模型代写提示词'),
+            h('span', { key: 's' }, '两个会话干同一件活时打开：先把下面的规范交给当前会话，它写出的接手提示词会被转发过去。')
+          ]),
+        ]),
+        h('label', { className: 'dsr-relay__field', key: 'prompt' }, [
+          h('span', { className: 'dsr-relay__label', key: 'l' }, form.handoff ? '交接规范（写给代写的模型）' : '发给接手会话的提示词'),
+          h('textarea', {
+            className: 'dsr-relay__textarea', rows: form.handoff ? 5 : 6, value: form.prompt,
+            placeholder: form.handoff
+              ? '例：写清楚目标、已完成、还没做完的部分和验收方式；接手者要能直接继续，不要再问一遍背景。'
+              : '例：上一轮在 {title} 里跑完了第 {turn} 轮。接着把它做完，先跑测试再报告。',
+            onChange: function (event) { patch({ prompt: event.target.value }); },
+          }),
+          h('span', { className: 'dsr-relay__hint', key: 'h' }, '可用占位符：{title} {turn} {summary} {workspace}'),
+        ]),
+        h('div', { className: 'dsr-relay__row', key: 'model' }, [
+          h('span', { className: 'dsr-relay__label', key: 'l' }, '下一棒用哪个模型'),
+          h('div', { className: 'dsr-relay__models', key: 'm' }, [
+            h('select', {
+              className: 'dsr-relay__select', 'aria-label': '模型服务商',
+              value: form.model && form.model.provider ? form.model.provider : '',
+              onChange: function (event) {
+                const next = catalogue.find(function (item) { return item.id === event.target.value; });
+                patch({ model: next ? { provider: next.id, model: next.models[0].id, reasoningEffort: next.models[0].defaultEffort || '' } : null });
+              },
+            }, [
+              h('option', { value: '', key: 'none' }, '保持原样'),
+              catalogue.map(function (item) { return h('option', { value: item.id, key: item.id }, item.name); }),
+            ]),
+            provider !== null ? h('select', {
+              className: 'dsr-relay__select', 'aria-label': '模型',
+              value: form.model.model,
+              onChange: function (event) {
+                const picked = provider.models.find(function (item) { return item.id === event.target.value; });
+                patch({ model: { ...form.model, model: event.target.value, reasoningEffort: (picked && picked.defaultEffort) || '' } });
+              },
+            }, provider.models.map(function (item) { return h('option', { value: item.id, key: item.id }, item.name); })) : null,
+            model !== null && model.efforts.length > 0 ? h('select', {
+              className: 'dsr-relay__select', 'aria-label': '思考强度',
+              value: (form.model.reasoningEffort || '') ,
+              onChange: function (event) { patch({ model: { ...form.model, reasoningEffort: event.target.value } }); },
+            }, [
+              h('option', { value: '', key: 'none' }, '默认强度'),
+              model.efforts.map(function (effort) { return h('option', { value: effort, key: effort }, effort); }),
+            ]) : null,
+          ]),
+        ]),
+        h('div', { className: 'dsr-relay__row', key: 'flags' }, [
+          h(WsSwitch, {
+            key: 'once', checked: form.once, label: '只跑一次',
+            onChange: function (value) { patch({ once: value }); },
+          }),
+          h(WsSwitch, {
+            key: 'on', checked: form.enabled, label: '启用',
+            onChange: function (value) { patch({ enabled: value }); },
+          }),
+        ]),
+        sourceEntry !== null || targetEntry !== null ? h('p', { className: 'dsr-relay__preview', key: 'preview' }, [
+          h('span', { key: 'a' }, wsTitle(sourceEntry, form.sourceId)),
+          h(Icon, { name: 'arrow-right', size: 10, key: 'i' }),
+          h('span', { key: 'b' }, form.mode === 'other' ? wsTitle(targetEntry, form.targetId) : wsTitle(sourceEntry, form.sourceId)),
+        ]) : null,
+      ]),
+      h('footer', { className: 'dsr-relay__foot', key: 'foot' }, [
+        form.id !== '' ? h('button', {
+          type: 'button', className: 'dsr-ws-link is-danger', key: 'del',
+          onClick: function () { controller.removeRelay(form.id); controller.closeRelayEditor(); },
+        }, '删除这条接力') : null,
+        form.id !== '' ? h('button', {
+          type: 'button', className: 'dsr-ws-ghost', key: 'run',
+          onClick: function () { controller.runRelayNow(form.id); },
+        }, '立即跑一次') : null,
+        h('span', { className: 'dsr-relay__grow', key: 'grow' }),
+        h('button', { type: 'button', className: 'dsr-ws-ghost', key: 'cancel', onClick: function () { controller.closeRelayEditor(); } }, '取消'),
+        h('button', { type: 'button', className: 'dsr-ws-primary', key: 'save', disabled: !canSave, onClick: save }, '保存接力'),
+      ]),
     ]),
   ]);
 }

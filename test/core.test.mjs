@@ -50,6 +50,9 @@ import {
   upsertDeliverable,
   planRevert,
   splitColumns,
+  normalizeSplitRatios,
+  resizeSplitRatios,
+  splitRatiosAreEven,
   moveInList,
   sessionMark,
   normalizeArchivePolicy,
@@ -74,6 +77,27 @@ function row(patch = {}) {
 function event(type, seq, data = {}, time = Date.now() + seq * 10) {
   return { type, seq, time, data };
 }
+
+test('turn model and reasoning effort follow historical request headers, not pending selection', () => {
+  const telemetry = createTelemetry(row());
+  reduceEvent(telemetry, event('turn/start', 1, { turn: 1 }));
+  reduceEvent(telemetry, event('request/header', 2, { header: { config: { provider: 'p', model: 'model-a', reasoningEffort: 'high' } } }));
+  reduceEvent(telemetry, event('assistant/message', 3, { message: { source: { provider: 'p', model: 'model-a' }, content: [] } }));
+  reduceEvent(telemetry, event('turn/end', 4));
+  reduceEvent(telemetry, event('model/selection', 5, { provider: 'p', model: 'future-model', reasoningEffort: 'low' }));
+  reduceEvent(telemetry, event('turn/start', 6, { turn: 2 }));
+  reduceEvent(telemetry, event('assistant/message', 7, { message: { source: { provider: 'p', model: 'model-a' }, content: [] } }));
+  reduceEvent(telemetry, event('request/header', 8, { header: { config: { provider: 'p', model: 'model-b', reasoningEffort: 'low' } } }));
+  reduceEvent(telemetry, event('assistant/message', 9, { message: { source: { provider: 'p', model: 'model-b' }, content: [] } }));
+  const turns = deriveEntry(row(), telemetry).turns;
+  assert.deepEqual(turns[0].reasoningEfforts, ['high']);
+  assert.deepEqual(turns[1].reasoningEfforts, ['high', 'low']);
+  assert.deepEqual(Object.keys(turns[1].models), ['model-a', 'model-b']);
+  const old = createTelemetry(row());
+  reduceEvent(old, event('turn/start', 1, { turn: 1 }));
+  reduceEvent(old, event('assistant/message', 2, { message: { source: { model: 'legacy' }, content: [] } }));
+  assert.deepEqual(deriveEntry(row(), old).turns[0].reasoningEfforts, []);
+});
 
 test('formats counts and durations without noise', () => {
   assert.equal(formatTokens(999), '999');
@@ -952,4 +976,29 @@ test('a rewind plan inverts only changes after the chosen round, newest first', 
   assert.equal(plan.files.find(file => file.path === 'b.txt').revertible, false);
   assert.equal(plan.warnings.some(line => line.includes('命令 / 脚本')), true);
   assert.equal(planRevert(turns, changes, 3).ops.length, 0);
+});
+
+test('split track ratios survive a pane-count change and never collapse a pane', () => {
+  // A list for another pane count is discarded, not squeezed into the new grid.
+  assert.deepEqual(normalizeSplitRatios([0.5, 0.5, 0.5], 2), [0.5, 0.5]);
+  assert.deepEqual(normalizeSplitRatios([], 3), [1 / 3, 1 / 3, 1 / 3]);
+  assert.deepEqual(normalizeSplitRatios([2, 6], 2), [0.25, 0.75]);
+  assert.deepEqual(normalizeSplitRatios([0, 1], 2), [0.5, 0.5]);
+  assert.deepEqual(normalizeSplitRatios([1], 1), [1]);
+
+  const dragged = resizeSplitRatios([0.4, 0.3, 0.3], 3, 0, 0.1);
+  assert.equal(Math.round(dragged[0] * 100) / 100, 0.5);
+  assert.equal(Math.round(dragged[1] * 100) / 100, 0.2);
+  assert.equal(dragged[2], 0.3);
+  // The pair keeps its combined share, and neither side can reach zero.
+  const squeezed = resizeSplitRatios([0.5, 0.5], 2, 0, 5);
+  assert.equal(squeezed[1], 0.12);
+  assert.equal(squeezed[0], 0.88);
+  assert.equal(squeezed[0] + squeezed[1], 1);
+  // A divider at the edge, or a stale index, changes nothing.
+  assert.deepEqual(resizeSplitRatios([0.5, 0.5], 2, 1, 0.2), [0.5, 0.5]);
+  assert.deepEqual(resizeSplitRatios([0.5, 0.5], 2, -1, 0.2), [0.5, 0.5]);
+  assert.equal(splitRatiosAreEven([], 2), true);
+  assert.equal(splitRatiosAreEven([0.5, 0.5], 2), true);
+  assert.equal(splitRatiosAreEven([0.7, 0.3], 2), false);
 });

@@ -10,7 +10,7 @@ const out = path.join(root, '.local/shots');
 fs.mkdirSync(out, { recursive: true });
 
 const modes = process.argv.slice(2);
-const shots = modes.length > 0 ? modes : ['all', 'tabs', 'dock', 'split', 'settings', 'tree', 'rollback', 'fab'];
+const shots = modes.length > 0 ? modes : ['all', 'tabs', 'dock', 'split', 'switcher', 'relay', 'pinfab', 'settings', 'tree', 'rollback'];
 const base = pathToFileURL(path.join(root, 'test/chrome-harness.html')).href;
 
 await withFixtureBrowser(async function ({ context }) {

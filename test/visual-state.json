@@ -2079,16 +2079,12 @@
   "workspaceFocusAt": 0
  },
  "prefs": {
-  "showRail": true,
   "includeSubagents": true,
   "compact": false,
   "completionBadge": true,
-  "cardTint": "sand",
-  "cardTexture": "paper",
   "defaultRange": "7d",
   "showQuickBar": true,
   "quickBarPos": null,
-  "railPos": null,
   "activityRange": {
    "mode": "custom",
    "from": "2026-10-09",

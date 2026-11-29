@@ -16,9 +16,9 @@ const STORAGE_KEYS = {
   branches: 'dsh.sessionRadar.v1.branches',
   archive: 'dsh.sessionRadar.v1.archive',
   split: 'dsh.sessionRadar.v1.split',
+  relay: 'dsh.sessionRadar.v1.relay',
 };
 
-const CARD_TEXTURE_VALUES = new Set(['none', 'paper', 'dots', 'glass']);
 /** Most panes one split may carry; six is the widest grid that still reads. */
 const SPLIT_MAX = 6;
 /** Tree reads kept warm at once; the sidebar follows the current branch. */
@@ -36,17 +36,17 @@ const TREE_TAB_KIND = 'session-tree';
 const TREE_TAB_ID = 'dsh-session-manager.tree';
 /** Message budget per history page; the tree reads until history is exhausted. */
 const ROUND_PAGE_SIZE = 400;
+/** Cards one switcher shows; anything beyond this is a list, not a gesture. */
+const SWITCHER_MAX = 12;
 
 const DEFAULT_PREFS = {
-  showRail: true,
   includeSubagents: true,
   compact: false,
   completionBadge: true,
   stallMinutes: 5,
   defaultRange: '7d',
-  cardTint: 'sand',
-  cardTexture: 'paper',
-  railPos: null,
+  /** The conversation tree lists sub-agent traces in their own section. */
+  treeSubagents: true,
   /** Top tab strip: shown once a session is pinned unless the user hides it. */
   tabBar: true,
   /** The right-hand session dock (fixed sessions, split and archive controls). */
@@ -54,6 +54,8 @@ const DEFAULT_PREFS = {
   dockWidth: 352,
   /** Split grid columns: 0 follows the pane count, 2 and 3 are fixed. */
   splitColumns: 0,
+  /** The floating rail of pinned sessions, bottom right. */
+  pinnedFab: true,
   /** Auto archive: an inactive month, then an archived month, both adjustable. */
   autoArchive: true,
   archiveAfterDays: 30,
@@ -126,12 +128,13 @@ function loadSet(key) {
 function loadPrefs() {
   const value = readStoredJson(globalThis.localStorage, STORAGE_KEYS.prefs, {});
   const prefs = { ...DEFAULT_PREFS, ...(isRecord(value) ? value : {}) };
-  if (!CARD_TEXTURE_VALUES.has(prefs.cardTexture)) prefs.cardTexture = DEFAULT_PREFS.cardTexture;
   prefs.activityRange = normalizeActivityRange(prefs.activityRange);
   prefs.activityScope = normalizeActivityScope(prefs.activityScope);
   prefs.stallMinutes = normalizeStallMinutes(prefs.stallMinutes);
   prefs.tabBar = prefs.tabBar !== false;
   prefs.dockOpen = prefs.dockOpen === true;
+  prefs.pinnedFab = prefs.pinnedFab !== false;
+  prefs.treeSubagents = prefs.treeSubagents !== false;
   prefs.dockWidth = Math.max(300, Math.min(520, Math.round(Number(prefs.dockWidth) || DEFAULT_PREFS.dockWidth)));
   const columns = Number(prefs.splitColumns);
   prefs.splitColumns = columns === 2 || columns === 3 ? columns : 0;
@@ -192,7 +195,77 @@ function loadSplitState() {
     if (ids.length >= SPLIT_MAX) break;
   }
   const focusId = typeof source.focusId === 'string' && ids.includes(source.focusId) ? source.focusId : (ids[0] || '');
-  return { open: source.open === true && ids.length > 0, view: false, ids, focusId, solo: typeof source.solo === 'string' && ids.includes(source.solo) ? source.solo : '' };
+  const ratios = function (value) {
+    if (!Array.isArray(value)) return [];
+    return value
+      .map(Number)
+      .filter(share => Number.isFinite(share) && share > 0)
+      .slice(0, SPLIT_MAX);
+  };
+  const colRatios = ratios(source.colRatios);
+  const rowRatios = ratios(source.rowRatios);
+  return {
+    open: source.open === true && ids.length > 0,
+    view: false,
+    ids,
+    focusId,
+    solo: typeof source.solo === 'string' && ids.includes(source.solo) ? source.solo : '',
+    // Custom track sizes, empty until the reader drags a divider.
+    colRatios,
+    rowRatios,
+    // Per-pane size: a pane may take two columns and/or two rows.
+    spans: normalizeSplitSpans(source.spans, ids),
+  };
+}
+
+/** Per-pane spans: {id: {c: 1|2, r: 1|2}}, only for panes that exist. */
+function normalizeSplitSpans(value, ids) {
+  const source = isRecord(value) ? value : {};
+  const allowed = new Set(Array.isArray(ids) ? ids : []);
+  const out = {};
+  for (const [id, span] of Object.entries(source)) {
+    if (!allowed.has(id) || !isRecord(span)) continue;
+    const c = Number(span.c) === 2 ? 2 : 1;
+    const r = Number(span.r) === 2 ? 2 : 1;
+    if (c === 1 && r === 1) continue;
+    out[id] = { c: c, r: r };
+  }
+  return out;
+}
+
+/** The relay book plus the short journal of what it did. */
+function loadRelayState() {
+  const raw = readStoredJson(globalThis.localStorage, STORAGE_KEYS.relay, null);
+  const source = isRecord(raw) ? raw : {};
+  return {
+    relays: normalizeRelays(source.relays),
+    journal: (Array.isArray(source.journal) ? source.journal : [])
+      .filter(item => isRecord(item))
+      .slice(0, 40)
+      .map(item => ({
+        at: Number(item.at) || 0,
+        relayId: String(item.relayId || ''),
+        sourceId: String(item.sourceId || ''),
+        targetId: String(item.targetId || ''),
+        turn: Number(item.turn) || 0,
+        handoff: item.handoff === true,
+        text: String(item.text || '').slice(0, 400),
+        error: String(item.error || '').slice(0, 300),
+      })),
+  };
+}
+
+/** The forwarded text a handoff relay produces: prose only, fences stripped. */
+function relayDraftText(telemetry) {
+  const raw = String(telemetry?.lastText || '').trim();
+  if (raw === '') return '';
+  const fenced = raw.match(/```[a-zA-Z]*\n([\s\S]*?)```/);
+  const body = fenced === null ? raw : fenced[1];
+  return body.replace(/^\s*(提示词|prompt)\s*[:：]\s*/i, '').trim().slice(0, 6000);
+}
+
+function relayErrorText(error) {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function loadUnread() {
@@ -366,10 +439,26 @@ export class RadarController {
     this.archiveState = loadArchiveState();
     this.protected = new Set(this.archiveState.protected);
     this.split = loadSplitState();
+    const relayState = loadRelayState();
+    this.relays = relayState.relays;
+    this.relayJournal = relayState.journal;
+    // Relays mid-flight: the writer turn a handoff relay is waiting on, keyed by relay id.
+    this.relayDrafts = new Map();
+    this.relayCatalog = null;
+    this.relayCatalogAt = 0;
+    this.relayBusy = false;
+    // The Windows-style session switcher: open flag, captured cards, selection.
+    this.switcher = { open: false, cards: [], index: 0 };
     this.archiveRunning = false;
     this.rollbackPlan = null;
     this.treeRounds = new Map();
     this.treeLoading = new Map();
+    this.treeRefreshing = new Map();
+    this.treeHydrating = new Map();
+    this.treeAccess = new Map();
+    this.treeViews = new Map();
+    this.warmSessions = new Map();
+    this.treeNavigation = 0;
     // Host workspace summaries keyed session:seq; the tree reads them lazily.
     this.workspaceSummaryCache = new Map();
     this.workspaceDiffCache = new Map();
@@ -405,6 +494,10 @@ export class RadarController {
       tree: { sessionId: '', waiting: [] },
       bulk: { status: 'idle', action: null, message: '', error: '', ids: [] },
       rollback: { status: 'idle', sessionId: '', turnIndex: 0, revertFiles: false, childId: '', error: '', report: null, summary: null },
+      // The relay editor holds a seed, not the live draft: typing stays local to
+      // the dialog so a keystroke never republishes the whole radar.
+      relayEditor: { open: false, seed: null },
+      dockTab: 'active',
     };
     this.lastRunning = new Map();
     this.metaAt = new Map();
@@ -461,7 +554,11 @@ export class RadarController {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    // Unloading while the board is up must not leave the workspace column folded.
     this.lifetime.abort();
+    this.treeNavigation += 1;
+    for (const warm of this.warmSessions.values()) { clearTimeout(warm.timer); warm.reference.release(); }
+    this.warmSessions.clear();
     clearInterval(this.pollTimer);
     clearInterval(this.pruneTimer);
     clearInterval(this.archiveTimer);
@@ -609,6 +706,7 @@ export class RadarController {
       this.persistUnread();
     }
     this.queueMeta(id);
+    this.fireRelays(id, 'done');
   }
 
   persistUnread() {
@@ -633,6 +731,9 @@ export class RadarController {
       ids: this.split.ids,
       focusId: this.split.focusId,
       solo: this.split.solo,
+      colRatios: this.split.colRatios,
+      rowRatios: this.split.rowRatios,
+      spans: this.split.spans,
     });
   }
 
@@ -882,6 +983,7 @@ export class RadarController {
         if (age >= cadence) this.queueMeta(id);
       }
     }
+    this.pumpRelays();
   }
 
   toggle() {
@@ -1005,6 +1107,7 @@ export class RadarController {
       this.persistUnread();
       this.publishSoon();
     }
+    this.fireRelays(id, 'review');
   }
 
   clearUnread() {
@@ -1049,16 +1152,20 @@ export class RadarController {
     return true;
   }
 
-  /** Space bar cycles focus: panes while split, pinned sessions otherwise. */
+  /**
+   * Alt+[ / ] walks the same list the switcher floats - sessions doing
+   * something first, then the pinned tabs - so the keyboard never lands on a
+   * session that is neither.
+   */
   cyclePinned(direction) {
     if (this.split.view === true) return this.cyclePane(direction);
-    const ordered = this.pinOrder.filter(id => this.rows.has(id) && !this.workspaceArchived.has(id));
-    if (ordered.length === 0) return false;
+    const rows = switchOrder(this.snapshot !== null && Array.isArray(this.snapshot.entries) ? this.snapshot.entries : [], this.pinOrder);
+    if (rows.length === 0) return false;
     const currentId = this.currentMainId();
-    const currentIndex = ordered.indexOf(currentId);
+    const at = rows.findIndex(row => row.entry.id === currentId);
     const step = Number(direction) < 0 ? -1 : 1;
-    const nextIndex = currentIndex < 0 ? (step < 0 ? ordered.length - 1 : 0) : (currentIndex + step + ordered.length) % ordered.length;
-    const nextId = ordered[nextIndex];
+    const next = at < 0 ? (step < 0 ? rows.length - 1 : 0) : (at + step + rows.length) % rows.length;
+    const nextId = rows[next].entry.id;
     if (nextId === currentId) return false;
     this.openSession(nextId);
     return true;
@@ -1069,6 +1176,309 @@ export class RadarController {
     if (!id) return false;
     this.togglePin(id);
     return true;
+  }
+
+  /* ---- session relay ----------------------------------------------------- */
+
+  /** Every relay that watches this session, newest configuration first. */
+  relaysFor(sourceId) {
+    return this.relays.filter(relay => relay.sourceId === sourceId);
+  }
+
+  relayTargetOf(relay) {
+    return relay !== null && relay !== undefined && relay.mode === 'other' ? relay.targetId : relay?.sourceId || '';
+  }
+
+  /** What a template may interpolate about the round that just finished. */
+  relayFacts(sourceId) {
+    const entry = this.snapshot !== null && Array.isArray(this.snapshot.entries)
+      ? this.snapshot.entries.find(item => item.id === sourceId) || null
+      : null;
+    const telemetry = this.telemetry.get(sourceId);
+    return {
+      title: (entry && (entry.title || entry.id)) || sourceId,
+      turn: Number(telemetry?.turn) || 0,
+      summary: String(telemetry?.lastText || '').replace(/\s+/g, ' ').slice(0, 300),
+      workspace: (entry && entry.workspace) || '',
+      changed: Number(entry?.deliverableCount) || 0,
+    };
+  }
+
+  persistRelays(quiet) {
+    writeStoredJson(globalThis.localStorage, STORAGE_KEYS.relay, {
+      relays: this.relays.map(relay => ({ ...relay })),
+      journal: this.relayJournal,
+    });
+    if (quiet === true) this.publishSoon();
+    else this.publish();
+  }
+
+  /** Create or patch one relay; the id is minted here the first time. */
+  upsertRelay(patch) {
+    const input = isRecord(patch) ? patch : {};
+    const existing = typeof input.id === 'string' && input.id !== ''
+      ? this.relays.find(item => item.id === input.id)
+      : undefined;
+    const id = existing !== undefined
+      ? existing.id
+      : 'relay-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const relay = normalizeRelay({ ...(existing || {}), ...input, id, phase: 'idle', lastError: '' }, this.relays.length);
+    if (relay.sourceId === '') return null;
+    if (existing !== undefined) this.relays = this.relays.map(item => (item.id === id ? relay : item));
+    else this.relays = [...this.relays, relay].slice(0, 40);
+    this.persistRelays();
+    return relay;
+  }
+
+  removeRelay(id) {
+    const before = this.relays.length;
+    this.relays = this.relays.filter(relay => relay.id !== id);
+    if (this.relays.length === before) return false;
+    this.relayDrafts.delete(id);
+    this.persistRelays();
+    return true;
+  }
+
+  toggleRelay(id, enabled) {
+    const relay = this.relays.find(item => item.id === id);
+    if (relay === undefined) return false;
+    relay.enabled = enabled === undefined ? relay.enabled !== true : enabled === true;
+    relay.phase = 'idle';
+    relay.lastError = '';
+    this.persistRelays();
+    return true;
+  }
+
+  /** Fire a relay by hand, ignoring the round guard. */
+  runRelayNow(id) {
+    const relay = this.relays.find(item => item.id === id);
+    if (relay === undefined) return false;
+    relay.lastTurn = Math.max(0, (Number(this.telemetry.get(relay.sourceId)?.turn) || 0) - 1);
+    relay.phase = 'idle';
+    this.startRelay(relay, 'manual');
+    return true;
+  }
+
+  /**
+   * A round finished (or was reviewed). Every enabled relay watching that
+   * session fires once per finished round, never twice for the same one.
+   */
+  fireRelays(sourceId, reason) {
+    if (!Array.isArray(this.relays) || this.relays.length === 0) return;
+    const turn = Number(this.telemetry.get(sourceId)?.turn) || 0;
+    let changed = false;
+    for (const relay of this.relays) {
+      if (relay.enabled !== true || relay.sourceId !== sourceId) continue;
+      if (relay.phase === 'drafting' || relay.phase === 'delivering') continue;
+      if (relay.trigger === 'review') {
+        // "After I looked" only counts for a round that actually ended: opening
+        // a session that is still working is not a review, and would otherwise
+        // fire this relay twice - once mid-round, once when it lands.
+        if (reason !== 'review') continue;
+        const phase = this.telemetry.get(sourceId)?.phase;
+        if (phase === 'thinking' || phase === 'responding' || phase === 'tool') continue;
+      }
+      if (relay.lastTurn > 0 && turn > 0 && relay.lastTurn >= turn) continue;
+      relay.lastTurn = turn;
+      changed = true;
+      this.startRelay(relay, reason);
+    }
+    if (changed) this.persistRelays(true);
+  }
+
+  startRelay(relay) {
+    if (relay.phase === 'drafting' || relay.phase === 'delivering') return false;
+    const facts = this.relayFacts(relay.sourceId);
+    relay.lastRunAt = Date.now();
+    relay.lastError = '';
+    if (relay.handoff !== true) {
+      relay.phase = 'delivering';
+      this.persistRelays(true);
+      const text = relayPromptFor(relay, facts);
+      if (text === '') {
+        this.finishRelay(relay, '', '提示词是空的');
+        return false;
+      }
+      this.deliverRelay(relay, text)
+        .then(() => this.finishRelay(relay, text, ''))
+        .catch(error => this.finishRelay(relay, '', relayErrorText(error)));
+      return true;
+    }
+    // Handoff: the source model writes the receiving prompt, so the relay waits
+    // for one more round to end before it can forward anything.
+    relay.phase = 'drafting';
+    this.persistRelays(true);
+    const sourceId = relay.sourceId;
+    const row = this.rows.get(sourceId);
+    this.relayDrafts.set(relay.id, {
+      seenBusy: row !== undefined && row.running === true,
+      turnAt: Number(this.telemetry.get(sourceId)?.turn) || 0,
+      createdAt: Date.now(),
+    });
+    this.sendPrompt(sourceId, relayDraftPrompt(relay, facts), '交接提示词').catch(error => {
+      this.relayDrafts.delete(relay.id);
+      this.finishRelay(relay, '', relayErrorText(error));
+    });
+    return true;
+  }
+
+  /** The drafting half of a handoff relay, stepped by the poll beat. */
+  pumpRelays() {
+    if (this.relayDrafts.size === 0) return;
+    for (const [relayId, draft] of [...this.relayDrafts]) {
+      const relay = this.relays.find(item => item.id === relayId);
+      if (relay === undefined) {
+        this.relayDrafts.delete(relayId);
+        continue;
+      }
+      const row = this.rows.get(relay.sourceId);
+      const telemetry = this.telemetry.get(relay.sourceId);
+      if (row !== undefined && row.running === true) {
+        draft.seenBusy = true;
+        continue;
+      }
+      const advanced = (Number(telemetry?.turn) || 0) > draft.turnAt;
+      const expired = Date.now() - draft.createdAt > 120 * 1000;
+      if (!draft.seenBusy && !advanced && !expired) continue;
+      this.relayDrafts.delete(relayId);
+      const text = relayDraftText(telemetry);
+      if (text === '') {
+        this.finishRelay(relay, '', '上游没有产出交接提示词');
+        continue;
+      }
+      relay.phase = 'delivering';
+      this.persistRelays(true);
+      this.deliverRelay(relay, text)
+        .then(() => this.finishRelay(relay, text, ''))
+        .catch(error => this.finishRelay(relay, '', relayErrorText(error)));
+    }
+  }
+
+  /** One prompt through the host's own submission path. */
+  async sendPrompt(sessionId, text, label) {
+    const body = String(text || '').trim();
+    if (body === '') throw new Error('提示词是空的');
+    const remote = this.remote && this.remote.session ? this.remote.session : null;
+    if (remote === null || typeof remote.prompt !== 'function') throw new Error('当前 DSH 部署不支持直接投递消息');
+    const requestId = 'relay-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    const result = await remote.prompt({
+      requestId: requestId,
+      sessionId: sessionId,
+      mode: 'queue',
+      content: [{ type: 'text', text: body }],
+    });
+    if (result !== null && result !== undefined && result.ok === false) {
+      throw new Error((result.error && result.error.message) || ((label || '投递') + '失败'));
+    }
+    return body;
+  }
+
+  /** Hand the text over, switching the receiver's model first when asked to. */
+  async deliverRelay(relay, text) {
+    const targetId = this.relayTargetOf(relay);
+    if (targetId === '' || targetId === undefined) throw new Error('还没有选择接手会话');
+    if (relay.model !== null && relay.model !== undefined && relay.model.model !== '') {
+      const remote = this.remote && this.remote.session ? this.remote.session : null;
+      if (remote !== null && typeof remote.selectModel === 'function') {
+        try {
+          const picked = await remote.selectModel({
+            sessionId: targetId,
+            provider: relay.model.provider,
+            model: relay.model.model,
+            reasoningEffort: relay.model.reasoningEffort === '' ? undefined : relay.model.reasoningEffort,
+          });
+          if (picked !== null && picked !== undefined && picked.ok === false) {
+            relay.lastError = '模型切换失败：' + ((picked.error && picked.error.message) || '未知原因');
+          }
+        } catch (error) {
+          relay.lastError = '模型切换失败：' + relayErrorText(error);
+        }
+      }
+    }
+    // A relay that feeds its own session has just created a new round: mark it
+    // handled so that round cannot fire the same relay again.
+    if (relay.mode === 'self') {
+      const telemetry = this.telemetry.get(targetId);
+      relay.lastTurn = (Number(telemetry?.turn) || 0) + 1;
+    }
+    await this.sendPrompt(targetId, text, '接力');
+  }
+
+  finishRelay(relay, text, error) {
+    relay.phase = error === '' ? 'done' : 'error';
+    relay.lastError = error === '' ? '' : String(error).slice(0, 300);
+    relay.lastRunAt = Date.now();
+    if (error === '' && relay.once === true) relay.enabled = false;
+    this.relayJournal = [{
+      at: relay.lastRunAt,
+      relayId: relay.id,
+      sourceId: relay.sourceId,
+      targetId: this.relayTargetOf(relay),
+      turn: Number(this.telemetry.get(relay.sourceId)?.turn) || 0,
+      handoff: relay.handoff === true,
+      text: String(text || '').slice(0, 400),
+      error: relay.lastError,
+    }, ...this.relayJournal].slice(0, 40);
+    this.persistRelays();
+  }
+
+  /** Switch the dock's page; the choice sticks across open/close. */
+  setDockTab(tab) {
+    const next = typeof tab === 'string' ? tab : '';
+    if (['active', 'pinned', 'split', 'relay', 'archive'].indexOf(next) < 0) return false;
+    if (this.ui.dockTab === next) return false;
+    this.ui.dockTab = next;
+    this.publish();
+    return true;
+  }
+
+  openRelayEditor(seed) {
+    const input = isRecord(seed) ? seed : {};
+    const existing = typeof input.id === 'string' && input.id !== ''
+      ? this.relays.find(item => item.id === input.id)
+      : undefined;
+    const sourceId = typeof input.sourceId === 'string' && input.sourceId !== ''
+      ? input.sourceId
+      : (existing !== undefined ? existing.sourceId : (this.currentMainId() || ''));
+    if (sourceId === '' && existing === undefined) return false;
+    this.ui.relayEditor = { open: true, seed: existing !== undefined ? { ...existing } : { sourceId: sourceId, mode: 'self', trigger: 'done', prompt: '', enabled: true } };
+    this.publish();
+    return true;
+  }
+
+  closeRelayEditor() {
+    if (this.ui.relayEditor.open !== true) return false;
+    this.ui.relayEditor = { open: false, seed: null };
+    this.publish();
+    return true;
+  }
+
+  /** Provider/model/effort catalog for the relay editor's pickers. */
+  async loadRelayCatalog(force) {
+    if (this.relayCatalog !== null && force !== true && Date.now() - this.relayCatalogAt < 5 * 60 * 1000) return this.relayCatalog;
+    const remote = this.remote && this.remote.session ? this.remote.session : null;
+    if (remote === null || typeof remote.modelCatalog !== 'function') return this.relayCatalog;
+    try {
+      const result = await remote.modelCatalog();
+      if (result === null || result === undefined || result.ok === false) return this.relayCatalog;
+      const value = result.value || {};
+      const providers = Array.isArray(value.providers) ? value.providers : [];
+      this.relayCatalog = providers.map(provider => ({
+        id: String(provider.id || ''),
+        name: String(provider.name || provider.id || ''),
+        models: (Array.isArray(provider.models) ? provider.models : []).map(model => ({
+          id: String(model.id || ''),
+          name: String(model.name || model.id || ''),
+          efforts: (Array.isArray(model.reasoning?.efforts) ? model.reasoning.efforts : []).map(effort => String(effort.id || '')),
+          defaultEffort: String(model.reasoning?.defaultEffort || ''),
+        })),
+      })).filter(provider => provider.models.length > 0);
+      this.relayCatalogAt = Date.now();
+      this.publish();
+    } catch (error) {
+      this.relayCatalog = this.relayCatalog || null;
+    }
+    return this.relayCatalog;
   }
 
   /* ---- split workspace -------------------------------------------------- */
@@ -1086,6 +1496,15 @@ export class RadarController {
     if (list.length === 0) {
       const current = this.currentMainId();
       if (current !== undefined) list = [current];
+    }
+    if (list.length === 0) {
+      // Nothing pinned and no retained main view (an app just opened, or the
+      // conversation released): seed with the most recent session so the board
+      // always has something to show instead of silently refusing to open.
+      const recent = [...this.rows.values()]
+        .filter(row => !this.workspaceArchived.has(row.id))
+        .sort((left, right) => (Number(right.updatedAt) || 0) - (Number(left.updatedAt) || 0));
+      if (recent.length > 0) list = [recent[0].id];
     }
     if (list.length === 0) return false;
     this.split.ids = list.slice(0, SPLIT_MAX);
@@ -1110,7 +1529,15 @@ export class RadarController {
 
   /** Bring the split board into the center column, opening it if needed. */
   showSplit(ids) {
-    if (this.split.open !== true && this.openSplit(ids) !== true) return false;
+    if (this.split.open !== true && this.openSplit(ids) !== true) {
+      // No session at all to monitor: say so where the radar shows errors,
+      // rather than making the entry look broken.
+      if (this.rows.size === 0) {
+        this.error = '还没有可以分屏的会话，先在左侧打开一个会话';
+        this.publish();
+      }
+      return false;
+    }
     this.split.view = true;
     this.persistSplit();
     this.publish();
@@ -1143,6 +1570,151 @@ export class RadarController {
     return this.split.view === true ? this.hideSplit() : this.showSplit();
   }
 
+  /* ---- session switcher -------------------------------------------------- */
+
+  /**
+   * The cards the Ctrl+Tab overlay floats: sessions doing something first, then
+   * the pinned ones. Nothing else is listed - an unrelated session has no place
+   * in a switch list. Each card carries only what a glance needs: the title,
+   * the current round's clock, the tokens spent and the round count, plus the
+   * ring the reader uses to tell "running" from "finished, look at me".
+   */
+  switcherCards() {
+    const entries = Array.isArray(this.snapshot?.entries) ? this.snapshot.entries : [];
+    const capturedAt = Date.now();
+    const rows = switchOrder(entries, this.pinOrder).slice(0, SWITCHER_MAX);
+    return rows.map(function (row) {
+      const entry = row.entry;
+      return {
+        id: entry.id,
+        title: entry.title || entry.id,
+        workspace: entry.workspace || '',
+        ring: entryRing(entry, { stallMs: RING_STALL_MS }),
+        pinned: row.pinned === true,
+        active: row.active === true,
+        section: row.active === true ? 'active' : 'pinned',
+        running: entry.running === true,
+        status: entry.statusLabel || '',
+        turnTimeMs: Math.max(0, Number(entry.turnTimeMs) || 0),
+        tokens: Math.max(0, Number(entry.tokenTotal) || 0),
+        turns: Math.max(Number(entry.turn) || 0, Array.isArray(entry.turns) ? entry.turns.length : 0),
+        updatedAt: Number(entry.updatedAt) || 0,
+        capturedAt: capturedAt,
+      };
+    });
+  }
+
+  /** Open the switcher, or step it when a held modifier taps again. */
+  stepSwitcher(direction = 1) {
+    const delta = Number(direction) < 0 ? -1 : 1;
+    if (this.switcher.open === true) return this.advanceSwitcher(delta);
+    const cards = this.switcherCards();
+    if (cards.length === 0) return false;
+    const current = this.currentMainId();
+    const at = cards.findIndex(function (card) { return card.id === current; });
+    const count = cards.length;
+    // Windows behaviour: the first tap leaves the session you are in.
+    const index = at < 0
+      ? (delta > 0 ? 0 : count - 1)
+      : (at + delta + count) % count;
+    this.switcher = { open: true, cards: cards, index: index };
+    this.publish();
+    return true;
+  }
+
+  advanceSwitcher(direction = 1) {
+    if (this.switcher.open !== true) return false;
+    const count = this.switcher.cards.length;
+    if (count === 0) return false;
+    const step = Number(direction) < 0 ? -1 : 1;
+    this.switcher = { ...this.switcher, index: (this.switcher.index + step + count) % count };
+    this.publish();
+    return true;
+  }
+
+  /** Point the switcher at one card (pointer hover or a click). */
+  selectSwitcher(id) {
+    if (this.switcher.open !== true) return false;
+    const at = this.switcher.cards.findIndex(function (card) { return card.id === id; });
+    if (at < 0 || at === this.switcher.index) return false;
+    this.switcher = { ...this.switcher, index: at };
+    this.publish();
+    return true;
+  }
+
+  /** Commit the highlighted card: this is what switching actually does. */
+  commitSwitcher() {
+    if (this.switcher.open !== true) return false;
+    const card = this.switcher.cards[this.switcher.index];
+    this.switcher = { open: false, cards: [], index: 0 };
+    if (card === undefined) {
+      this.publish();
+      return false;
+    }
+    const id = card.id;
+    const at = this.split.view === true ? this.split.ids.indexOf(id) : -1;
+    if (at >= 0) {
+      // Already on the board: focusing its pane is the switch.
+      this.split.focusId = id;
+      this.persistSplit();
+      this.publish();
+      return true;
+    }
+    this.publish();
+    this.openSession(id);
+    return true;
+  }
+
+  cancelSwitcher() {
+    if (this.switcher.open !== true) return false;
+    this.switcher = { open: false, cards: [], index: 0 };
+    this.publish();
+    return true;
+  }
+
+  /* ---- pane configuration ------------------------------------------------ */
+
+  /** Put another session into one pane, keeping the board's shape. */
+  setPaneSession(paneId, sessionId) {
+    const ids = this.split.ids;
+    const at = ids.indexOf(paneId);
+    if (at < 0) return false;
+    if (typeof sessionId !== 'string' || sessionId === '' || !this.rows.has(sessionId) || this.workspaceArchived.has(sessionId)) return false;
+    if (sessionId === paneId) return true;
+    const existing = ids.indexOf(sessionId);
+    if (existing >= 0) {
+      // Already on the board: swap the two panes instead of duplicating it.
+      ids[existing] = paneId;
+      ids[at] = sessionId;
+      if (this.split.focusId === paneId) this.split.focusId = sessionId;
+      else if (this.split.focusId === sessionId) this.split.focusId = paneId;
+      if (this.split.solo === paneId) this.split.solo = sessionId;
+      else if (this.split.solo === sessionId) this.split.solo = paneId;
+    } else {
+      ids[at] = sessionId;
+      if (this.split.focusId === paneId) this.split.focusId = sessionId;
+      if (this.split.solo === paneId) this.split.solo = sessionId;
+      this.prepareSession(sessionId);
+    }
+    this.split.open = true;
+    this.persistSplit();
+    this.publish();
+    return true;
+  }
+
+  /** Move one pane to another pane's position (drag reorder). */
+  reorderPane(fromId, toId) {
+    const ids = this.split.ids;
+    const from = ids.indexOf(fromId);
+    const to = ids.indexOf(toId);
+    if (from < 0 || to < 0 || from === to) return false;
+    ids.splice(from, 1);
+    ids.splice(to, 0, fromId);
+    this.persistSplit();
+    this.publish();
+    return true;
+  }
+
   /**
    * The board is the only thing that knows whether it is on screen: the host can
    * swap the center panel without going through showSplit/hideSplit, so the
@@ -1150,6 +1722,8 @@ export class RadarController {
    */
   noteSplitView(visible) {
     const next = visible === true && this.split.open === true && this.split.ids.length > 0;
+    // Leaving the board by any other route (a host panel switch, an unmount on
+    // hot reload) still owes the workspace column its width back.
     if (this.split.view === next) return;
     this.split.view = next;
     this.publish();
@@ -1176,6 +1750,7 @@ export class RadarController {
     const index = this.split.ids.indexOf(id);
     if (index === -1) return false;
     this.split.ids.splice(index, 1);
+    if (this.split.spans && this.split.spans[id] !== undefined) delete this.split.spans[id];
     if (this.split.solo === id) this.split.solo = '';
     if (this.split.focusId === id) this.split.focusId = this.split.ids[Math.min(index, this.split.ids.length - 1)] || '';
     if (this.split.ids.length === 0) { this.split.open = false; this.split.view = false; }
@@ -1218,6 +1793,54 @@ export class RadarController {
     this.prefs.splitColumns = columns === 2 || columns === 3 ? columns : 0;
     this.persistPrefs();
     this.publish();
+  }
+
+  /**
+   * Store the track sizes the reader dragged. `axis` is 'cols' or 'rows'; the
+   * list arrives already normalised by the board, and is kept as-is so a resize
+   * of the window or a reload reproduces the same proportions.
+   */
+  setSplitRatios(axis, ratios) {
+    if (axis !== 'cols' && axis !== 'rows') return false;
+    const list = Array.isArray(ratios)
+      ? ratios.map(Number).filter(share => Number.isFinite(share) && share > 0).slice(0, SPLIT_MAX)
+      : [];
+    if (axis === 'cols') this.split.colRatios = list;
+    else this.split.rowRatios = list;
+    this.persistSplit();
+    this.publish();
+    return true;
+  }
+
+  /**
+   * Grow one pane to two tracks along one axis, or shrink it back. Tracks are
+   * shared, so this is what lets a single session claim a bigger cell without
+   * making every other pane pay for it.
+   */
+  setPaneSpan(id, axis) {
+    if (!this.split.ids.includes(id)) return false;
+    if (axis !== 'c' && axis !== 'r') return false;
+    const spans = this.split.spans || {};
+    const current = spans[id] || { c: 1, r: 1 };
+    const next = { c: current.c, r: current.r };
+    next[axis] = next[axis] === 2 ? 1 : 2;
+    if (next.c === 1 && next.r === 1) delete spans[id];
+    else spans[id] = next;
+    this.split.spans = spans;
+    this.persistSplit();
+    this.publish();
+    return true;
+  }
+
+  /** Back to equal panes. */
+  resetSplitLayout() {
+    const had = this.split.colRatios.length > 0 || this.split.rowRatios.length > 0 || Object.keys(this.split.spans || {}).length > 0;
+    this.split.colRatios = [];
+    this.split.rowRatios = [];
+    this.split.spans = {};
+    this.persistSplit();
+    this.publish();
+    return had;
   }
 
   setDockOpen(open) {
@@ -1490,15 +2113,24 @@ export class RadarController {
   async previewRollback(sessionId, turnIndex) {
     if (typeof sessionId !== 'string' || sessionId === '' || this.ui.rollback.status === 'running') return null;
     const index = Math.max(1, Math.floor(Number(turnIndex) || 0));
-    // Re-read the complete log before planning: the tree's cached view may only
-    // carry a tail refresh, and an inverse edit needs the full text baseline of
-    // every file touched after the chosen round.
+    const request = Symbol('rollback-preview');
+    this.rollbackRequest = request;
+    this.ui.rollback = { status: 'loading', sessionId, turnIndex: index, revertFiles: false, summary: null };
+    this.publish();
     let view = null;
-    try { view = await this.readRounds(sessionId); } catch { view = this.treeRounds.get(sessionId) || null; }
+    try {
+      view = await this.refreshRounds(sessionId);
+      // A tail-only write may depend on a read baseline outside that page.
+      // Recover it before deciding whether the dialog can offer file rollback.
+      if (view?.changes?.some(change => Number(change.turn) > index && change.kind === 'write' && change.invertible !== true && String(change.reason || '').includes('没有读到过'))) {
+        view = await this.ensureRounds(sessionId, { force: true });
+      }
+    } catch { view = this.treeRounds.get(sessionId) || null; }
     if (view !== null && view.status === 'ready') {
       // The plan needs the host's file list to name what cannot be undone.
       try { await this.hydrateWorkspaceChanges(sessionId, view); } catch { /* fall back to tool changes */ }
     }
+    if (this.rollbackRequest !== request) return null;
     if (view === null || view.status !== 'ready') {
       this.ui.rollback = { status: 'error', sessionId, turnIndex: index, revertFiles: false, childId: '', error: '还没有读到这一轮的记录，等会话树展开后再试。', report: null, summary: null };
       this.publish();
@@ -1525,8 +2157,16 @@ export class RadarController {
   async rollbackToRound(sessionId, turnIndex, options = {}) {
     if (typeof sessionId !== 'string' || sessionId === '' || this.ui.rollback.status === 'running') return null;
     const index = Math.max(1, Math.floor(Number(turnIndex) || 0));
+    this.ui.rollback = { ...this.ui.rollback, status: 'running', sessionId, turnIndex: index, revertFiles: options.revertFiles === true, error: '' };
+    this.publish();
     let view = null;
-    try { view = await this.readRounds(sessionId); } catch { view = this.treeRounds.get(sessionId) || null; }
+    try {
+      // File inverses need read/call pairs across page boundaries; validate a
+      // complete fresh log once when files will actually be written.
+      view = options.revertFiles === true
+        ? await this.ensureRounds(sessionId, { force: true })
+        : await this.refreshRounds(sessionId);
+    } catch { view = null; }
     if (view !== null && view.status === 'ready') {
       // The plan needs the host's file list to name what cannot be undone.
       try { await this.hydrateWorkspaceChanges(sessionId, view); } catch { /* fall back to tool changes */ }
@@ -1566,8 +2206,7 @@ export class RadarController {
         error: failed ? (report.error || '文件回退失败') : '', report, summary: this.rollbackSummary(plan),
       };
       this.publish();
-      Promise.resolve(this.sessions.refresh?.()).catch(() => {});
-      this.openSession(childId);
+      this.openTreeIn(childId);
       return { childId, report };
     } catch (error) {
       this.ui.rollback = {
@@ -1601,6 +2240,7 @@ export class RadarController {
   }
 
   clearRollback() {
+    this.rollbackRequest = null;
     this.rollbackPlan = null;
     this.ui.rollback = { status: 'idle', sessionId: '', turnIndex: 0, revertFiles: false, childId: '', error: '', report: null, summary: null };
     this.publish();
@@ -1977,16 +2617,9 @@ export class RadarController {
   setPref(key, value) {
     if (!Object.hasOwn(DEFAULT_PREFS, key)) return;
     if (key === 'defaultRange' && !['today', '7d', '30d', 'all'].includes(String(value))) return;
-    if (key === 'cardTexture' && !CARD_TEXTURE_VALUES.has(String(value))) return;
     if (key === 'stallMinutes') value = normalizeStallMinutes(value);
     if (key === 'activityRange') value = normalizeActivityRange(value);
     if (key === 'activityScope') value = normalizeActivityScope(value);
-    if (key === 'railPos') {
-      const pos = isRecord(value) ? value : null;
-      value = pos && Number.isFinite(Number(pos.x)) && Number.isFinite(Number(pos.y))
-        ? { x: Math.round(Number(pos.x)), y: Math.round(Number(pos.y)) }
-        : null;
-    }
     if (key === 'archiveAfterDays') {
       value = normalizeArchivePolicy({ archiveAfterDays: value, enabled: true, protectPinned: true }).archiveAfterDays;
     }
@@ -1997,7 +2630,8 @@ export class RadarController {
     }
     if (key === 'dockWidth') value = Math.max(300, Math.min(520, Math.round(Number(value) || 352)));
     if (key === 'splitColumns') value = [0, 2, 3].includes(Number(value)) ? Number(value) : 0;
-    if (key === 'tabBar' || key === 'dockOpen' || key === 'autoArchive' || key === 'protectPinned') value = value === true;
+    if (key === 'tabBar' || key === 'dockOpen' || key === 'autoArchive' || key === 'protectPinned'
+      || key === 'pinnedFab' || key === 'treeSubagents') value = value === true;
     this.prefs = { ...this.prefs, [key]: value };
     if (key === 'defaultRange') {
       const range = String(value);
@@ -2026,18 +2660,109 @@ export class RadarController {
     this.publish();
   }
 
+  /** Keep the two most recently opened host generations warm for a short round trip.
+   *  Two, not three: every warm generation holds a retained host session, so the
+   *  third slot cost memory without being reachable within a switch. */
+  warmSession(id) {
+    if (this.disposed || !id || typeof this.sessions.retain !== 'function') return;
+    const previous = this.warmSessions.get(id);
+    if (previous) { clearTimeout(previous.timer); this.warmSessions.delete(id); }
+    let reference = previous?.reference;
+    if (!reference) {
+      try { reference = this.sessions.retain(id, { source: 'controllerOperation' }); }
+      catch { return; }
+      Promise.resolve(reference.ready).catch(() => {
+        const warm = this.warmSessions.get(id);
+        if (warm?.reference === reference) { clearTimeout(warm.timer); this.warmSessions.delete(id); reference.release(); }
+      });
+    }
+    const timer = setTimeout(() => {
+      if (this.warmSessions.get(id)?.reference !== reference) return;
+      this.warmSessions.delete(id);
+      reference.release();
+    }, 45000);
+    this.warmSessions.set(id, { reference, timer });
+    while (this.warmSessions.size > 2) {
+      const key = this.warmSessions.keys().next().value;
+      const warm = this.warmSessions.get(key);
+      clearTimeout(warm.timer);
+      warm.reference.release();
+      this.warmSessions.delete(key);
+    }
+  }
+
   openSession(id) {
-    this.markRead(id);
+    // Cheap state first: the overlay must not survive the switch.
     this.ui.open = false;
     this.split.view = false;
     if (this.split.open && this.split.ids.includes(id)) this.split.focusId = id;
-    this.publish();
+    this.markRead(id);
+    // Hand the switch to the host *before* redrawing our board. Rendering the
+    // whole snapshot first only postpones the route change the click asked for;
+    // one coalesced publish afterwards is enough for every surface.
     try {
       this.ctx.uiWorkspace.openSession(id);
     } catch (error) {
       this.error = error instanceof Error ? error.message : String(error);
-      this.publish();
     }
+    this.warmSession(id);
+    this.publishSoon();
+  }
+
+  /** Open the source conversation, load its exact prefix, then reveal the turn. */
+  async jumpToRound(sessionId, turnIndex, firstSeq) {
+    const turn = Math.floor(Number(turnIndex));
+    if (!sessionId || !(turn > 0)) return false;
+    const request = Symbol('turn-jump');
+    this.turnJump = request;
+    this.openSession(sessionId);
+    this.setTreeNotice('busy', '正在定位第 ' + turn + ' 轮…');
+    let reference;
+    try {
+      reference = this.sessions.retain(sessionId, { source: 'controllerOperation' });
+      const binding = await reference.ready;
+      if (Number(firstSeq) > 0) await binding.session.loadThrough(Number(firstSeq));
+      if (this.turnJump !== request || this.disposed) return false;
+      const mainRoot = () => {
+        const marker = Array.from(document.querySelectorAll('[data-dsr-session-header]')).find(element =>
+          element.getAttribute('data-dsr-session-header') === sessionId && !element.closest('[data-dsr-pane]')
+          && element.getClientRects().length > 0 && !element.closest('[data-slot="sidebar.right.pane.tab"]'));
+        return marker?.closest('[data-slot="main.conversation"]');
+      };
+      const selectChat = () => {
+        const root = mainRoot();
+        const tab = root && Array.from(root.querySelectorAll('[role="tab"]')).find(element => /^(对话|Chat)$/.test(element.textContent.trim()));
+        if (tab && tab.getAttribute('aria-selected') !== 'true') tab.click();
+      };
+      selectChat();
+      const find = () => {
+        selectChat();
+        return Array.from(mainRoot()?.querySelectorAll('[data-chat-turn="' + turn + '"]') || []).find(element => element.getClientRects().length > 0);
+      };
+      const found = await new Promise(resolve => {
+        let observer;
+        let timer;
+        const finish = element => { observer?.disconnect(); clearTimeout(timer); resolve(element); };
+        const check = () => {
+          if (this.disposed || this.turnJump !== request || this.currentMainId() !== sessionId) { finish(null); return; }
+          const element = find();
+          if (element) finish(element);
+        };
+        observer = new MutationObserver(check);
+        observer.observe(document.body, { childList: true, subtree: true });
+        timer = setTimeout(() => finish(null), 4000);
+        check();
+      });
+      if (!found) throw new Error('未找到这一轮的对话位置，请切到「对话」视图后重试');
+      found.scrollIntoView({ block: 'start', behavior: 'instant' });
+      found.setAttribute('tabindex', '-1');
+      found.focus({ preventScroll: true });
+      this.setTreeNotice('done', '已定位到第 ' + turn + ' 轮');
+      return true;
+    } catch (error) {
+      if (this.turnJump === request) this.setTreeNotice('error', error instanceof Error ? error.message : String(error));
+      return false;
+    } finally { reference?.release(); }
   }
 
   startSession() {
@@ -2087,13 +2812,14 @@ export class RadarController {
     try {
       const childId = await this.sessions.fork({ sessionId: id, atSeq: seq, increaseTitle: true });
       const child = String(childId || '');
+      if (child === '') throw new Error('宿主没有返回分叉会话');
       // DSH records no source for an ordinary fork, so the round it was cut from
       // only survives if it is kept here; that is what the tree hangs it on.
       this.noteBranch(child, id, seq, Number(turnIndex) || 0);
       this.ui.fork = { status: 'done', sessionId: id, atSeq: seq, childId: child, error: '', turn: Number(turnIndex) || 0 };
       // Stay on the source session: the new branch shows up in its tree, and the
       // notice offers the jump, so the reader keeps the context they forked from.
-      await this.refresh();
+      this.publish();
       return child;
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error);
@@ -2210,9 +2936,10 @@ export class RadarController {
     if (options.keepView === true) this.markRead(target);
     else this.openSession(target);
     if (sidebar === undefined) return false;
+    const navigation = ++this.treeNavigation;
     let tries = 0;
     const attempt = () => {
-      if (this.disposed || tries >= 8) return;
+      if (this.disposed || navigation !== this.treeNavigation || tries >= 8) return;
       tries += 1;
       try {
         const tab = this.treeTab(target);
@@ -2223,9 +2950,9 @@ export class RadarController {
         }
         if (this.treeFocusedSession() === target) sidebar.openTabIn(target, TREE_TAB_KIND);
       } catch { /* adoption may still be in flight */ }
-      setTimeout(attempt, 180);
+      setTimeout(attempt, 40 + tries * 20);
     };
-    setTimeout(attempt, 120);
+    attempt();
     return true;
   }
 
@@ -2296,10 +3023,12 @@ export class RadarController {
   ensureRounds(id, options = {}) {
     if (this.disposed || typeof id !== 'string' || id === '') return null;
     const existing = this.treeRounds.get(id);
+    this.treeAccess.set(id, Date.now());
     if (existing !== undefined && existing.status === 'ready' && options.force !== true) return existing;
     const inFlight = this.treeLoading.get(id);
     if (inFlight !== undefined) return inFlight;
     this.treeRounds.set(id, {
+      ...existing,
       status: 'loading',
       turns: existing !== undefined && Array.isArray(existing.turns) ? existing.turns : [],
       error: '',
@@ -2309,10 +3038,11 @@ export class RadarController {
     this.publishSoon();
     const job = this.readRounds(id).catch(error => {
       const failed = {
+        ...existing,
         status: 'error',
-        turns: [],
+        turns: existing?.turns || [],
         error: error instanceof Error ? error.message : String(error),
-        telemetry: null,
+        telemetry: existing?.telemetry || null,
         at: Date.now(),
       };
       this.treeRounds.set(id, failed);
@@ -2380,6 +3110,8 @@ export class RadarController {
       telemetry,
       at: Date.now(),
       truncated: false,
+      sourceUpdatedAt: Number(row.updatedAt) || 0,
+      sourceRunning: row.running === true,
     };
     this.treeRounds.set(id, view);
     this.trimTreeRounds([id, this.ui.tree.sessionId]);
@@ -2395,7 +3127,17 @@ export class RadarController {
    * the deliverables plugin and may be absent in a trimmed build, in which case
    * the tool-argument diffs already attached to the rows stay in place.
    */
-  async hydrateWorkspaceChanges(id, view) {
+  hydrateWorkspaceChanges(id, view) {
+    const pending = this.treeHydrating.get(id);
+    if (pending?.view === view) return pending.job;
+    const job = this.loadWorkspaceChanges(id, view).finally(() => {
+      if (this.treeHydrating.get(id)?.job === job) this.treeHydrating.delete(id);
+    });
+    this.treeHydrating.set(id, { view, job });
+    return job;
+  }
+
+  async loadWorkspaceChanges(id, view) {
     if (this.disposed || view === null || view === undefined || !Array.isArray(view.turns)) return;
     const misses = new Set(Array.isArray(view.workspaceMiss) ? view.workspaceMiss : []);
     const candidates = view.turns
@@ -2533,11 +3275,12 @@ export class RadarController {
   trimTreeRounds(keepIds) {
     if (this.treeRounds.size <= TREE_ROUNDS_MAX) return;
     const keep = new Set((Array.isArray(keepIds) ? keepIds : []).filter(id => typeof id === 'string' && id !== ''));
-    const oldestFirst = [...this.treeRounds.entries()].sort((a, b) => (Number(a[1].at) || 0) - (Number(b[1].at) || 0));
+    const oldestFirst = [...this.treeRounds.entries()].sort((a, b) => (this.treeAccess.get(a[0]) || Number(a[1].at) || 0) - (this.treeAccess.get(b[0]) || Number(b[1].at) || 0));
     for (const [id] of oldestFirst) {
       if (this.treeRounds.size <= TREE_ROUNDS_MAX) break;
       if (keep.has(id)) continue;
       this.treeRounds.delete(id);
+      this.treeAccess.delete(id);
     }
   }
 
@@ -2545,16 +3288,44 @@ export class RadarController {
    * Cheap tail refresh for a session that is still running: the newest page is
    * merged into the rounds already read instead of re-reading the whole log.
    */
-  async refreshRounds(id) {
+  async refreshRounds(id, options = {}) {
     if (this.disposed) return null;
+    this.treeAccess.set(id, Date.now());
+    const loading = this.treeLoading.get(id);
+    if (loading) return loading;
+    const pending = this.treeRefreshing.get(id);
+    if (pending) {
+      const result = await pending;
+      if (options.strict === true && this.treeRounds.get(id)?.refreshError) throw new Error('无法确认最新文件改动，请重试');
+      return result;
+    }
+    const cached = this.treeRounds.get(id);
+    const row = this.rows.get(id);
+    // Catalog timestamps and the live stream invalidate an idle snapshot.
+    const unchanged = cached?.status === 'ready' && row?.running !== true
+      && cached.sourceRunning !== true
+      && (Number(row?.updatedAt) || 0) <= (Number(cached.sourceUpdatedAt) || 0)
+      && (this.telemetry.get(id)?.lastSeq || 0) <= (cached.telemetry?.lastSeq || 0);
+    if (options.force !== true && unchanged) return cached;
+    const job = this.loadRoundTail(id, options).finally(() => {
+      if (this.treeRefreshing.get(id) === job) this.treeRefreshing.delete(id);
+    });
+    this.treeRefreshing.set(id, job);
+    return job;
+  }
+
+  async loadRoundTail(id, options = {}) {
+    if (this.disposed) return null;
+    const sourceRow = this.rows.get(id);
     const cached = this.treeRounds.get(id);
     if (cached === undefined || cached.status !== 'ready' || cached.telemetry === null || cached.telemetry === undefined) {
       return this.ensureRounds(id, { force: true });
     }
     try {
       const result = await this.remote.session.events({ address: this.addressFor(id), maxMessages: 200 }, this.lifetime.signal);
-      if (result?.ok !== true || result.value === undefined) return cached;
-      const records = Array.isArray(result.value.records) ? result.value.records.slice() : [];
+      if (this.treeRounds.get(id) !== cached) return this.treeLoading.get(id) || this.treeRounds.get(id) || cached;
+      if (result?.ok !== true || result.value === undefined) throw new Error(result?.error?.message || '读取最新轮次失败');
+      let records = Array.isArray(result.value.records) ? result.value.records.slice() : [];
       const seqOf = record => {
         const event = isRecord(record) && isRecord(record.event) ? record.event : record;
         const seq = isRecord(event) ? Number(event.seq) : NaN;
@@ -2567,9 +3338,14 @@ export class RadarController {
         return this.ensureRounds(id, { force: true });
       }
       cached.telemetry.running = this.rows.get(id)?.running === true;
-      const knownTurns = cached.telemetry.turns.length;
+      const knownTurn = Number(cached.telemetry.turn) || 1;
+      const previousSeq = cached.telemetry.lastSeq;
       reduceEvents(cached.telemetry, records);
-      const collected = collectRoundChanges(records, { turn: knownTurns || 1 });
+      // Keep overlapping call/read records for pairing, but merge only new
+      // results so a call crossing the refresh boundary is not lost.
+      const collected = collectRoundChanges(records, { turn: knownTurn });
+      collected.changes = collected.changes.filter(change => change.seq > previousSeq);
+      collected.unknown = collected.unknown.filter(call => call.seq > previousSeq);
       const merged = this.trimChangeLog(this.mergeChangeLog(cached.changes, collected.changes));
       const unseen = collected.unknown.filter(call => !(Array.isArray(cached.unknown) ? cached.unknown : []).some(old => old.name === call.name && old.seq === call.seq));
       const next = {
@@ -2582,13 +3358,19 @@ export class RadarController {
         telemetry: cached.telemetry,
         at: Date.now(),
         truncated: cached.truncated === true,
+        sourceUpdatedAt: Number(sourceRow?.updatedAt) || 0,
+        sourceRunning: sourceRow?.running === true,
       };
       this.treeRounds.set(id, next);
       this.trimTreeRounds([id, this.ui.tree.sessionId]);
       this.hydrateWorkspaceChanges(id, next).catch(() => {});
       this.publishSoon();
       return next;
-    } catch {
+    } catch (error) {
+      if (options.strict === true) throw error;
+      if (this.treeRounds.get(id) !== cached) return this.treeLoading.get(id) || this.treeRounds.get(id) || cached;
+      this.treeRounds.set(id, { ...cached, error: error instanceof Error ? error.message : String(error), refreshError: true });
+      this.publishSoon();
       return cached;
     }
   }
@@ -2870,6 +3652,7 @@ export class RadarController {
         status: rounds.status,
         turns: Array.isArray(rounds.turns) ? rounds.turns : [],
         error: rounds.error || '',
+        refreshError: rounds.refreshError === true,
         truncated: rounds.truncated === true,
         at: Number(rounds.at) || 0,
       };
@@ -2887,11 +3670,22 @@ export class RadarController {
       const entry = byId.get(id);
       return entry !== undefined && entry.archived !== true;
     });
+    // Everything doing something rides the tab strip automatically, then the
+    // reader's own pins in their order. `autoTabIds` marks the unpinned ones so
+    // a tab knows whether its close affordance means anything.
+    const tabIds = tabOrderIds(entries, this.pinOrder);
+    const autoTabIds = tabIds.filter(id => !this.pins.has(id));
     return {
       entries,
       workspaces: workspaceGroups,
       archivedEntries,
       pinnedIds,
+      tabIds,
+      autoTabIds,
+      relays: this.relays.map(relay => ({ ...relay })),
+      relayJournal: this.relayJournal.slice(),
+      relayCatalog: this.relayCatalog,
+      ringStallMs: RING_STALL_MS,
       split: {
         open: this.split.open === true && this.split.ids.length > 0,
         view: this.split.view === true && this.split.open === true && this.split.ids.length > 0,
@@ -2899,7 +3693,11 @@ export class RadarController {
         focusId: this.split.focusId,
         solo: this.split.solo,
         columns: this.prefs.splitColumns,
+        colRatios: this.split.colRatios,
+        rowRatios: this.split.rowRatios,
+        spans: this.split.spans || {},
       },
+      switcher: this.switcher,
       archive: {
         policy: archivePolicy,
         protectedIds,

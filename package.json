@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-manager",
-  "version": "1.4.0",
+  "version": "1.8.0",
   "type": "module",
   "description": "Browser-style session windows for DSH: a top tab strip and a right dock for pinned sessions, a split board that monitors up to six live sessions side by side with real conversation and composer in every pane, a session tree in the right Sidebar with a per-round diff strip and rewind to any round (conversation only, or files too), plus auto archive with configurable inactivity and retention windows and per-session protection, on top of the session radar's live matrix, stall alerts, statistics and workspace history.",
   "icon": "icon.svg",
