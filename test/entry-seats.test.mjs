@@ -16,11 +16,23 @@ const observable = function (value) {
   return { getSnapshot: function () { return value; }, subscribe: function () { return noop; } };
 };
 
-/** Boot one fresh copy of the bundle and return its module face. */
-function boot() {
+/** A store the test can move, so a host service can go from empty to loaded. */
+const mutableObservable = function (initial) {
+  let value = initial;
+  const listeners = new Set();
+  return {
+    getSnapshot: function () { return value; },
+    subscribe: function (listener) { listeners.add(listener); return function () { listeners.delete(listener); }; },
+    set: function (next) { value = next; for (const listener of [...listeners]) listener(); },
+  };
+};
+
+/** Boot one fresh copy of the bundle and return its module face. `seed` fills the
+    Web Storage before the bundle reads it, standing in for a returning browser. */
+function boot(seed) {
   const source = fs.readFileSync(bundlePath, 'utf8');
   let factory = null;
-  const store = new Map();
+  const store = new Map(seed && typeof seed === 'object' ? Object.entries(seed) : []);
   const storage = {
     getItem: function (key) { return store.has(key) ? store.get(key) : null; },
     setItem: function (key, value) { store.set(key, String(value)); },
@@ -99,7 +111,7 @@ function host(options = {}) {
   };
   const ctx = {
     slots: slots,
-    sessions: {
+    sessions: Object.assign({
       list: observable({ phase: 'ready', ids: [], byId: {} }),
       onScreen: observable(undefined),
       currentMainId: function () { return null; },
@@ -107,9 +119,11 @@ function host(options = {}) {
       events: function () { return Promise.resolve({ events: [], hasMore: false }); },
       fork: function () { return Promise.resolve({ id: 'x' }); },
       delete: function () { return Promise.resolve(); },
-    },
+    }, options.sessions),
     workspaces: { list: observable({ ids: [], byId: {} }), refresh: function () { return Promise.resolve(); } },
-    remote: undefined,
+    // A roster that carries rows queues a metadata read per row, so a test that
+    // waits for the roster needs the namespace to answer.
+    remote: options.remote !== undefined ? options.remote : undefined,
     effect: function (callback) { const cleanup = callback(); if (typeof cleanup === 'function') cleanups.push(cleanup); return cleanup || noop; },
     get: function (name) { return services[name]; },
     inject: function (names, callback) { if (names.every(function (name) { return services[name] !== undefined; })) callback({ ...ctx, ...services }); },
@@ -1196,6 +1210,87 @@ test('split board: the span toggle stores one pane size and resets with the layo
     controller.setPaneSpan('b', 'c');
     controller.removeFromSplit('b');
     assert.deepEqual(controller.split.spans, {}, 'removing a pane forgets its size');
+  } finally {
+    controller.dispose();
+  }
+});
+
+/* ---- pins survive a restart ---------------------------------------------- */
+
+/** Rows a host would hand out for a few idle sessions. */
+function rosterRows(ids) {
+  const byId = {};
+  const now = Date.now();
+  for (const id of ids) byId[id] = { id: id, running: false, title: id, updatedAt: now };
+  return { phase: 'ready', ids: ids.slice(), byId: byId };
+}
+
+const settle = function () { return new Promise(function (resolve) { setTimeout(resolve, 120); }); };
+
+/** The session Remote namespace, answering "no data" for the metadata requests
+    a roster triggers. */
+const idleRemote = {
+  session: {
+    projections: function () { return Promise.resolve({ ok: false }); },
+    state: function () { return Promise.resolve({ ok: false }); },
+    events: function () { return Promise.resolve({ ok: false }); },
+  },
+};
+
+test('a restart keeps the pinned list while the catalog is still loading', async function () {
+  // A returning browser: the pins are on disk, the host has not listed anything
+  // yet. The first snapshot is exactly that empty catalog.
+  const Controller = boot({ 'dsh.sessionRadar.v1.pins': JSON.stringify(['a', 'b']) }).__components.RadarController;
+  const roster = mutableObservable({ phase: 'pending', ids: [], byId: {} });
+  const controller = new Controller(host({ sessions: { list: roster }, remote: idleRemote }).ctx);
+  try {
+    assert.deepEqual(controller.pinOrder, ['a', 'b'], 'an empty catalog retires nothing');
+    roster.set(rosterRows(['a', 'b', 'c']));
+    await settle();
+    assert.deepEqual(controller.pinOrder, ['a', 'b']);
+    const snapshot = controller.getSnapshot();
+    assert.deepEqual(snapshot.pinnedIds, ['a', 'b'], 'both pins are back on the tab strip');
+    assert.deepEqual(snapshot.tabIds, ['a', 'b']);
+    assert.deepEqual(snapshot.entries.filter(function (entry) { return entry.pinned; }).map(function (entry) { return entry.id; }), ['a', 'b']);
+    assert.deepEqual(JSON.parse(globalThis.localStorage.getItem('dsh.sessionRadar.v1.pins')), ['a', 'b']);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test('a loaded catalog that no longer carries a session retires that pin', async function () {
+  const Controller = boot({ 'dsh.sessionRadar.v1.pins': JSON.stringify(['gone', 'kept']) }).__components.RadarController;
+  const roster = mutableObservable({ phase: 'pending', ids: [], byId: {} });
+  const controller = new Controller(host({ sessions: { list: roster }, remote: idleRemote }).ctx);
+  try {
+    roster.set(rosterRows(['kept', 'other']));
+    await settle();
+    assert.deepEqual(controller.pinOrder, ['kept'], 'the deleted session is the only one dropped');
+    assert.deepEqual(JSON.parse(globalThis.localStorage.getItem('dsh.sessionRadar.v1.pins')), ['kept']);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test('an archived session keeps its pin on disk and reads as unpinned', function () {
+  const Controller = boot().__components.RadarController;
+  const controller = new Controller(host().ctx);
+  controller.rows = new Map([['a', { id: 'a', running: false, title: 'a', updatedAt: 1 }], ['b', { id: 'b', running: false, title: 'b', updatedAt: 2 }]]);
+  controller.ensureTelemetry(controller.rows.get('a'));
+  controller.ensureTelemetry(controller.rows.get('b'));
+  controller.pinOrder = ['a', 'b'];
+  controller.pins = new Set(controller.pinOrder);
+  try {
+    controller.workspaceArchived = new Set(['a']);
+    controller.publish();
+    const snapshot = controller.getSnapshot();
+    assert.deepEqual(snapshot.pinnedIds, ['b'], 'an archived session has no tab');
+    assert.equal(snapshot.entries.find(function (entry) { return entry.id === 'b'; }).pinned, true);
+    assert.equal(snapshot.counts.pinned, 1);
+    // Bring it back: the pin was never thrown away, so the tab returns with it.
+    controller.workspaceArchived = new Set();
+    controller.publish();
+    assert.deepEqual(controller.getSnapshot().pinnedIds, ['a', 'b']);
   } finally {
     controller.dispose();
   }

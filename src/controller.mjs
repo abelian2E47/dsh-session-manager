@@ -667,7 +667,6 @@ export class RadarController {
         this.stopWatch(id);
         this.telemetry.delete(id);
         this.metaAt.delete(id);
-        this.pins.delete(id);
         delete this.unread[id];
       }
     }
@@ -686,13 +685,27 @@ export class RadarController {
       }
       this.lastRunning.set(id, row.running === true);
     }
-    this.pinOrder = this.pinOrder.filter(id => nextRows.has(id) && !this.workspaceArchived.has(id));
-    this.pins = new Set(this.pinOrder);
+    // A pin is the reader's own bookkeeping, not a projection of this snapshot:
+    // the catalog is empty while it loads, and a restart starts exactly there,
+    // so an empty or still-warming roster must retire nothing. Only a catalog
+    // that actually arrived may drop the pins it does not carry.
+    if (snapshot.phase === 'ready' && nextRows.size > 0 && this.retireMissingPins(nextRows)) {
+      this.persistPins();
+    }
     this.ensureSplitSessions();
     this.reconcileArchiveStamps();
     this.ensureRecentMetadata();
     this.pruneBranches();
     this.publishSoon();
+  }
+
+  /** Drop pins whose session the loaded catalog no longer carries; true on change. */
+  retireMissingPins(roster) {
+    const next = this.pinOrder.filter(id => roster.has(id));
+    if (next.length === this.pinOrder.length) return false;
+    this.pinOrder = next;
+    this.pins = new Set(next);
+    return true;
   }
 
   finishSession(id, telemetry) {
@@ -3564,7 +3577,9 @@ export class RadarController {
       if (telemetry === undefined) continue;
       const entry = deriveEntry(row, telemetry, { now, workspace: this.workspaceFor(row), stallAfterMs: this.stallAfterMs() });
       entry.workspaceId = this.workspaceKeyFor(row);
-      entry.pinned = this.pins.has(row.id);
+      // An archived session has no tab, but it keeps its pin: unarchiving it
+      // puts the tab back where the reader left it.
+      entry.pinned = this.pins.has(row.id) && this.workspaceArchived.has(row.id) !== true;
       entry.unread = telemetry.unread === true;
       entry.archived = this.workspaceArchived.has(row.id);
       entry.archivedAt = Number(this.archiveState.archivedAt[row.id]) || 0;
