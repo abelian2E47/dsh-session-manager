@@ -36,8 +36,6 @@ const TREE_TAB_KIND = 'session-tree';
 const TREE_TAB_ID = 'dsh-session-manager.tree';
 /** Message budget per history page; the tree reads until history is exhausted. */
 const ROUND_PAGE_SIZE = 400;
-/** Cards one switcher shows; anything beyond this is a list, not a gesture. */
-const SWITCHER_MAX = 12;
 
 const DEFAULT_PREFS = {
   includeSubagents: true,
@@ -112,11 +110,24 @@ function sleep(ms, signal) {
       reject(signal.reason || new Error('aborted'));
       return;
     }
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener('abort', () => {
+    let handler = null;
+    const done = function () {
+      // A reconnect loop sleeps every few seconds; leaving the abort listener
+      // behind would accumulate one closure per attempt for the watch's life.
+      if (handler !== null && typeof signal?.removeEventListener === 'function') {
+        signal.removeEventListener('abort', handler);
+        handler = null;
+      }
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    handler = function () {
       clearTimeout(timer);
+      if (typeof signal?.removeEventListener === 'function') signal.removeEventListener('abort', handler);
+      handler = null;
       reject(signal.reason || new Error('aborted'));
-    }, { once: true });
+    };
+    signal?.addEventListener('abort', handler, { once: true });
   });
 }
 
@@ -429,6 +440,7 @@ export class RadarController {
     this.watches = new Map();
     this.workspaceItems = [];
     this.workspaceArchived = new Set();
+    this.workspacePhase = 'pending';
     this.pinOrder = loadPinOrder();
     this.pins = new Set(this.pinOrder);
     this.workspacePins = loadSet(STORAGE_KEYS.workspacePins);
@@ -447,9 +459,7 @@ export class RadarController {
     this.relayCatalog = null;
     this.relayCatalogAt = 0;
     this.relayBusy = false;
-    // The Windows-style session switcher: open flag, captured cards, selection.
-    this.switcher = { open: false, cards: [], index: 0 };
-    this.archiveRunning = false;
+        this.archiveRunning = false;
     this.rollbackPlan = null;
     this.treeRounds = new Map();
     this.treeLoading = new Map();
@@ -497,7 +507,9 @@ export class RadarController {
       // The relay editor holds a seed, not the live draft: typing stays local to
       // the dialog so a keystroke never republishes the whole radar.
       relayEditor: { open: false, seed: null },
-      dockTab: 'active',
+      dockTab: 'sessions',
+      // The quick-open palette (Alt+K): one floating search field over the page.
+      paletteOpen: false,
     };
     this.lastRunning = new Map();
     this.metaAt = new Map();
@@ -523,6 +535,11 @@ export class RadarController {
     if (typeof this.workspaces?.list?.subscribe === 'function') {
       this.unsubscribeWorkspaces = this.workspaces.list.subscribe(() => {
         this.syncWorkspaces();
+        // The archive ledger and the pane list both read this set, not only the
+        // session catalog: reconcile the moment it lands instead of waiting for
+        // the next roster change.
+        this.reconcileArchiveStamps();
+        this.ensureSplitSessions();
         this.publishSoon();
       });
     }
@@ -593,6 +610,12 @@ export class RadarController {
     const snapshot = this.workspaces?.list?.getSnapshot?.();
     this.workspaceItems = Array.isArray(snapshot?.items) ? snapshot.items : [];
     this.workspaceArchived = new Set(Array.isArray(snapshot?.archivedSessionIds) ? snapshot.archivedSessionIds : []);
+    // Both the archive ledger and the pane cleanup ask "is this session still
+    // archived?" — a question an unloaded workspace list cannot answer. A host
+    // that has no workspace service at all never claims to know.
+    this.workspacePhase = snapshot !== undefined && (snapshot.phase === undefined || snapshot.phase === 'ready')
+      ? 'ready'
+      : 'pending';
   }
 
   workspaceFor(row) {
@@ -662,12 +685,17 @@ export class RadarController {
       nextRows.set(id, row);
       this.ensureTelemetry(row);
     }
-    for (const id of [...this.telemetry.keys()]) {
-      if (!nextRows.has(id)) {
-        this.stopWatch(id);
-        this.telemetry.delete(id);
-        this.metaAt.delete(id);
-        delete this.unread[id];
+    // An empty roster during a refresh says nothing about a session having gone
+    // away: only a catalog that arrived may forget one, or a cold start would
+    // also drop the unread stamps the tab strip and the dock read.
+    if (snapshot.phase === 'ready') {
+      for (const id of [...this.telemetry.keys()]) {
+        if (!nextRows.has(id)) {
+          this.stopWatch(id);
+          this.telemetry.delete(id);
+          this.metaAt.delete(id);
+          delete this.unread[id];
+        }
       }
     }
     this.rows = nextRows;
@@ -752,6 +780,11 @@ export class RadarController {
 
   /** Stamp sessions archived elsewhere, and forget stamps for ones brought back. */
   reconcileArchiveStamps() {
+    // The catalog and the workspace list load on their own schedules. Reading
+    // "not in the archived set" as "restored" while that set is still empty
+    // wipes every stamp on startup, so each archive silently restarts its
+    // retention clock and a 30-day purge never happens.
+    if (this.workspacePhase !== 'ready') return;
     let changed = false;
     const now = Date.now();
     for (const id of this.workspaceArchived) {
@@ -779,17 +812,30 @@ export class RadarController {
     if (!this.historyLoaded.has(id) && !this.historyLoading.has(id)) this.queueHistory(id);
   }
 
-  /** Drop panes whose session disappeared and warm the ones that remain. */
+  /**
+   * Drop panes whose session disappeared and warm the ones that remain.
+   *
+   * The layout is stored bookkeeping like the pin order, so the same rule as
+   * 1.8.1 applies: a roster that has not arrived yet (or is still warming) must
+   * retire nothing. Only a loaded catalog can say a pane's session is gone —
+   * otherwise every cold start empties the board and the next save overwrites
+   * the layout the reader configured.
+   */
   ensureSplitSessions() {
-    const ids = this.split.ids.filter(id => this.rows.has(id) && !this.workspaceArchived.has(id));
-    if (ids.length !== this.split.ids.length) this.split.ids = ids;
-    if (!ids.includes(this.split.focusId)) this.split.focusId = ids[0] || '';
-    if (this.split.solo !== '' && !ids.includes(this.split.solo)) this.split.solo = '';
-    if (ids.length === 0) {
-      this.split.open = false;
-      this.split.view = false;
+    if (this.rosterPhase === 'ready' && this.rows.size > 0) {
+      const ids = this.split.ids.filter(id => this.rows.has(id) && !this.workspaceArchived.has(id));
+      if (ids.length !== this.split.ids.length) {
+        this.split.ids = ids;
+        this.persistSplit();
+      }
+      if (!ids.includes(this.split.focusId)) this.split.focusId = ids[0] || '';
+      if (this.split.solo !== '' && !ids.includes(this.split.solo)) this.split.solo = '';
+      if (ids.length === 0) {
+        this.split.open = false;
+        this.split.view = false;
+      }
     }
-    if (this.split.open) for (const id of ids) this.prepareSession(id);
+    if (this.split.open) for (const id of this.split.ids) this.prepareSession(id);
   }
 
   persistWorkspacePins() {
@@ -1166,7 +1212,19 @@ export class RadarController {
   }
 
   /**
-   * Alt+[ / ] walks the same list the switcher floats - sessions doing
+   * Drop one pin onto another by id. The surfaces only ever see a filtered view
+   * of the pin order (a pin whose session is archived or not yet in the catalog
+   * has no row), so an index taken there would land on the wrong slot.
+   */
+  reorderPinOnto(id, targetId) {
+    if (typeof targetId !== 'string' || targetId === '' || targetId === id) return false;
+    const to = this.pinOrder.indexOf(targetId);
+    if (to < 0) return false;
+    return this.reorderPin(id, to);
+  }
+
+  /**
+   * Alt+[ / ] walks the same list the tab strip orders - sessions doing
    * something first, then the pinned tabs - so the keyboard never lands on a
    * session that is neither.
    */
@@ -1435,12 +1493,36 @@ export class RadarController {
     this.persistRelays();
   }
 
-  /** Switch the dock's page; the choice sticks across open/close. */
+  /**
+   * Switch the dock's page; the choice sticks across open/close. `active` and
+   * `pinned` were pages of their own before 1.9 and still open the sessions
+   * page, so a hot reload with an old snapshot cannot land on a dead tab.
+   */
   setDockTab(tab) {
-    const next = typeof tab === 'string' ? tab : '';
-    if (['active', 'pinned', 'split', 'relay', 'archive'].indexOf(next) < 0) return false;
+    const raw = typeof tab === 'string' ? tab : '';
+    const next = raw === 'active' || raw === 'pinned' ? 'sessions' : raw;
+    if (['sessions', 'split', 'relay', 'archive'].indexOf(next) < 0) return false;
     if (this.ui.dockTab === next) return false;
     this.ui.dockTab = next;
+    this.publish();
+    return true;
+  }
+
+  /**
+   * Float the quick-open palette (Alt+K). Only the open flag lives here — the
+   * query and the highlighted row stay in the component, so typing never
+   * republishes the whole radar.
+   */
+  openPalette() {
+    if (this.ui.paletteOpen === true) return false;
+    this.ui.paletteOpen = true;
+    this.publish();
+    return true;
+  }
+
+  closePalette() {
+    if (this.ui.paletteOpen !== true) return false;
+    this.ui.paletteOpen = false;
     this.publish();
     return true;
   }
@@ -1583,108 +1665,6 @@ export class RadarController {
     return this.split.view === true ? this.hideSplit() : this.showSplit();
   }
 
-  /* ---- session switcher -------------------------------------------------- */
-
-  /**
-   * The cards the Ctrl+Tab overlay floats: sessions doing something first, then
-   * the pinned ones. Nothing else is listed - an unrelated session has no place
-   * in a switch list. Each card carries only what a glance needs: the title,
-   * the current round's clock, the tokens spent and the round count, plus the
-   * ring the reader uses to tell "running" from "finished, look at me".
-   */
-  switcherCards() {
-    const entries = Array.isArray(this.snapshot?.entries) ? this.snapshot.entries : [];
-    const capturedAt = Date.now();
-    const rows = switchOrder(entries, this.pinOrder).slice(0, SWITCHER_MAX);
-    return rows.map(function (row) {
-      const entry = row.entry;
-      return {
-        id: entry.id,
-        title: entry.title || entry.id,
-        workspace: entry.workspace || '',
-        ring: entryRing(entry, { stallMs: RING_STALL_MS }),
-        pinned: row.pinned === true,
-        active: row.active === true,
-        section: row.active === true ? 'active' : 'pinned',
-        running: entry.running === true,
-        status: entry.statusLabel || '',
-        turnTimeMs: Math.max(0, Number(entry.turnTimeMs) || 0),
-        tokens: Math.max(0, Number(entry.tokenTotal) || 0),
-        turns: Math.max(Number(entry.turn) || 0, Array.isArray(entry.turns) ? entry.turns.length : 0),
-        updatedAt: Number(entry.updatedAt) || 0,
-        capturedAt: capturedAt,
-      };
-    });
-  }
-
-  /** Open the switcher, or step it when a held modifier taps again. */
-  stepSwitcher(direction = 1) {
-    const delta = Number(direction) < 0 ? -1 : 1;
-    if (this.switcher.open === true) return this.advanceSwitcher(delta);
-    const cards = this.switcherCards();
-    if (cards.length === 0) return false;
-    const current = this.currentMainId();
-    const at = cards.findIndex(function (card) { return card.id === current; });
-    const count = cards.length;
-    // Windows behaviour: the first tap leaves the session you are in.
-    const index = at < 0
-      ? (delta > 0 ? 0 : count - 1)
-      : (at + delta + count) % count;
-    this.switcher = { open: true, cards: cards, index: index };
-    this.publish();
-    return true;
-  }
-
-  advanceSwitcher(direction = 1) {
-    if (this.switcher.open !== true) return false;
-    const count = this.switcher.cards.length;
-    if (count === 0) return false;
-    const step = Number(direction) < 0 ? -1 : 1;
-    this.switcher = { ...this.switcher, index: (this.switcher.index + step + count) % count };
-    this.publish();
-    return true;
-  }
-
-  /** Point the switcher at one card (pointer hover or a click). */
-  selectSwitcher(id) {
-    if (this.switcher.open !== true) return false;
-    const at = this.switcher.cards.findIndex(function (card) { return card.id === id; });
-    if (at < 0 || at === this.switcher.index) return false;
-    this.switcher = { ...this.switcher, index: at };
-    this.publish();
-    return true;
-  }
-
-  /** Commit the highlighted card: this is what switching actually does. */
-  commitSwitcher() {
-    if (this.switcher.open !== true) return false;
-    const card = this.switcher.cards[this.switcher.index];
-    this.switcher = { open: false, cards: [], index: 0 };
-    if (card === undefined) {
-      this.publish();
-      return false;
-    }
-    const id = card.id;
-    const at = this.split.view === true ? this.split.ids.indexOf(id) : -1;
-    if (at >= 0) {
-      // Already on the board: focusing its pane is the switch.
-      this.split.focusId = id;
-      this.persistSplit();
-      this.publish();
-      return true;
-    }
-    this.publish();
-    this.openSession(id);
-    return true;
-  }
-
-  cancelSwitcher() {
-    if (this.switcher.open !== true) return false;
-    this.switcher = { open: false, cards: [], index: 0 };
-    this.publish();
-    return true;
-  }
-
   /* ---- pane configuration ------------------------------------------------ */
 
   /** Put another session into one pane, keeping the board's shape. */
@@ -1757,6 +1737,31 @@ export class RadarController {
     this.prepareSession(id);
     this.publish();
     return true;
+  }
+
+  /**
+   * Fill the board from a candidate list, in order, up to the pane limit.
+   * Panes already on the board are kept where they are; returns how many were
+   * added, and opens the board when at least one landed.
+   */
+  fillSplit(ids) {
+    const list = Array.isArray(ids) ? ids : [];
+    const added = [];
+    for (const id of list) {
+      if (this.split.ids.length >= SPLIT_MAX) break;
+      if (typeof id !== 'string' || id === '' || this.split.ids.includes(id)) continue;
+      if (!this.rows.has(id) || this.workspaceArchived.has(id)) continue;
+      this.split.ids.push(id);
+      added.push(id);
+    }
+    if (added.length === 0) return 0;
+    this.split.open = true;
+    this.split.solo = '';
+    if (!this.split.ids.includes(this.split.focusId)) this.split.focusId = added[0];
+    this.persistSplit();
+    for (const id of added) this.prepareSession(id);
+    this.publish();
+    return added.length;
   }
 
   removeFromSplit(id) {
@@ -1937,8 +1942,13 @@ export class RadarController {
         done += 1;
         archived.push(id);
         this.archiveState.archivedAt[id] = Date.now();
-        this.pins.delete(id);
-        this.pinOrder = this.pinOrder.filter(item => item !== id);
+        // An explicit archive drops the pin (the reader asked for it); the
+        // timer sweep passes keepPins so an automatic move never destroys the
+        // bookkeeping that decides where a restored tab comes back to.
+        if (options.keepPins !== true) {
+          this.pins.delete(id);
+          this.pinOrder = this.pinOrder.filter(item => item !== id);
+        }
         this.split.ids = this.split.ids.filter(item => item !== id);
         if (this.split.focusId === id) this.split.focusId = this.split.ids[0] || '';
         if (this.split.solo === id) this.split.solo = '';
@@ -2051,7 +2061,7 @@ export class RadarController {
     return {
       policy,
       archive: archiveCandidates(entries, policy, now, { protected: protectedIds }),
-      delete: deleteCandidates(archived, this.archiveState.archivedAt, policy, now, { protected: protectedIds }),
+      delete: deleteCandidates(archived, this.archiveState.archivedAt, policy, now, { protected: protectedIds, pinned: [...this.pins] }),
       archivedTotal: archived.length,
       now,
     };
@@ -2076,7 +2086,7 @@ export class RadarController {
     this.publish();
     let failure = '';
     try {
-      if (archiveIds.length > 0) await this.archiveSessions(archiveIds, { quiet: true });
+      if (archiveIds.length > 0) await this.archiveSessions(archiveIds, { quiet: true, keepPins: true });
       if (deleteIds.length > 0) await this.deleteArchivedSessions(deleteIds, { quiet: true });
     } catch (error) {
       failure = error instanceof Error ? error.message : String(error);
@@ -2705,8 +2715,9 @@ export class RadarController {
   }
 
   openSession(id) {
-    // Cheap state first: the overlay must not survive the switch.
+    // Cheap state first: no floating surface may survive the switch.
     this.ui.open = false;
+    this.ui.paletteOpen = false;
     this.split.view = false;
     if (this.split.open && this.split.ids.includes(id)) this.split.focusId = id;
     this.markRead(id);
@@ -3711,9 +3722,7 @@ export class RadarController {
         colRatios: this.split.colRatios,
         rowRatios: this.split.rowRatios,
         spans: this.split.spans || {},
-      },
-      switcher: this.switcher,
-      archive: {
+      },      archive: {
         policy: archivePolicy,
         protectedIds,
         archivedAt: this.archiveState.archivedAt,

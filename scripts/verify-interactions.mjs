@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Interaction pass for the keyboard paths the chrome turns on: the Ctrl+Tab
- * card sheet, the board's drag reorder and the dock's per-pane configuration.
+ * Interaction pass for the keyboard paths the chrome turns on: the Ctrl+F
+ * quick-open field, and the dock's per-pane configuration / drag reorder.
  * Run once against a fresh build; it exits non-zero on the first broken
  * expectation.
  */
@@ -25,47 +25,46 @@ await withFixtureBrowser(async function ({ context }) {
     await settle(page);
   };
 
-  /* the sheet opens on Ctrl+Tab from a page without it already being up */
+  /* Ctrl+F floats the field from any page, and Enter jumps to the highlighted row */
   await open('mode=all');
-  assert.equal(await page.evaluate(function () { return window.__chromeState.switcher.open; }), false);
-  await page.keyboard.down('Control');
-  await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(function () { return window.__chromeState.ui.paletteOpen === true; }), false);
+  await page.keyboard.press('Control+f');
   await settle(page);
-  assert.equal(await page.evaluate(function () { return window.__chromeState.switcher.open; }), true);
-  assert.equal(await page.locator('.dsr-switcher__panel').count(), 1);
-  const cards = await page.evaluate(function () { return window.__chromeState.switcher.cards; });
-  assert.equal(await page.locator('.dsr-scard').count(), cards.length);
-  assert.equal(await page.locator('.dsr-scard.is-active').count(), 1);
-  const first = await page.evaluate(function () { return window.__chromeState.switcher.cards[window.__chromeState.switcher.index].id; });
-  await page.keyboard.press('Tab');
-  await settle(page);
-  const second = await page.evaluate(function () { return window.__chromeState.switcher.cards[window.__chromeState.switcher.index].id; });
-  assert.notEqual(first, second, 'Tab walks the selection while the modifier is held');
-  const box = await page.locator('.dsr-scard.is-active').boundingBox();
-  assert.ok(box && box.width > 100, 'the highlight is a real card, not a hairline');
-  await page.keyboard.up('Control');
-  await settle(page);
-  assert.equal(await page.evaluate(function () { return window.__chromeState.switcher.open; }), false);
-  assert.equal(await page.evaluate(function () { return window.__chromeState.currentId; }), second);
-  console.log('PASS switcher: Ctrl+Tab opens, Tab steps, releasing Control commits');
-
-  /* a card is pickable, and Escape leaves the reader where they were */
-  await open('mode=switch');
-  const lastId = await page.evaluate(function () {
-    const list = window.__chromeState.switcher.cards;
-    return list[list.length - 1].id;
+  assert.equal(await page.evaluate(function () { return window.__chromeState.ui.paletteOpen; }), true);
+  assert.equal(await page.locator('.dsr-palette__panel').count(), 1);
+  // The caret is already in the field, so typing filters without a click.
+  const probe = await page.evaluate(function () {
+    const entry = window.__chromeState.entries.find(item => !item.archived);
+    return String(entry.title || entry.id).slice(0, 2);
   });
-  await page.locator('.dsr-scard').last().click();
+  await page.keyboard.type(probe);
   await settle(page);
-  assert.equal(await page.evaluate(function () { return window.__chromeState.switcher.open; }), false);
-  assert.equal(await page.evaluate(function () { return window.__chromeState.currentId; }), lastId);
-  await open('mode=switch');
-  const beforeEsc = await page.evaluate(function () { return window.__chromeState.currentId; });
+  assert.ok(await page.locator('.dsr-palette__row').count() >= 1, 'typing filters the list');
+  const target = await page.evaluate(function () {
+    const node = document.querySelector('.dsr-palette__row.is-active');
+    return node === null ? '' : node.getAttribute('title').split(' · ')[0];
+  });
+  await page.keyboard.press('Enter');
+  await settle(page);
+  assert.equal(await page.locator('.dsr-palette').count(), 0, 'Enter closes the field');
+  const opened = await page.evaluate(function () {
+    const id = window.__chromeState.currentId;
+    const entry = window.__chromeState.entries.find(item => item.id === id);
+    return entry === undefined ? '' : String(entry.title || id);
+  });
+  assert.equal(opened, target, 'Enter opened the highlighted session');
+  console.log('PASS quick open: Ctrl+F floats the field, typing filters, Enter jumps and closes');
+
+  /* Escape leaves the reader where they were */
+  await open('mode=all');
+  const before = await page.evaluate(function () { return window.__chromeState.currentId; });
+  await page.keyboard.press('Control+f');
+  await settle(page);
   await page.keyboard.press('Escape');
   await settle(page);
-  assert.equal(await page.evaluate(function () { return window.__chromeState.switcher.open; }), false);
-  assert.equal(await page.evaluate(function () { return window.__chromeState.currentId; }), beforeEsc);
-  console.log('PASS switcher: card click switches, Escape cancels');
+  assert.equal(await page.evaluate(function () { return window.__chromeState.ui.paletteOpen; }), false);
+  assert.equal(await page.evaluate(function () { return window.__chromeState.currentId; }), before);
+  console.log('PASS quick open: Escape cancels without switching');
 
   /* board drag reorder lives in the dock now: the board itself has no chrome */
   await open('mode=split');

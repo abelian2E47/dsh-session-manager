@@ -329,14 +329,19 @@ function WorkspaceTabs(props) {
     if (id === currentId) return;
     controller.openSession(id);
   };
+  // Only a pinned tab can be closed here: a tab that rode in because its
+  // session is live has no × for a reason, and middle-click or Delete must not
+  // turn it into a permanent pin behind the reader's back.
   const remove = function (id) {
+    if (!pinned.includes(id)) return;
     controller.togglePin(id);
   };
   const drop = function (targetId) {
     if (dragId === '' || dragId === targetId) return;
-    const order = Array.isArray(state.pinnedIds) ? state.pinnedIds : [];
-    const to = order.indexOf(targetId);
-    if (to >= 0) controller.reorderPin(dragId, to);
+    // Resolve the target on the controller's own pin order: the visible ids can
+    // be a filtered view of it (a stale pin whose session is not in the catalog
+    // yet), and an index from the filtered list lands one slot off.
+    if (typeof controller.reorderPinOnto === 'function') controller.reorderPinOnto(dragId, targetId);
   };
   const autoIds = Array.isArray(state.autoTabIds) ? state.autoTabIds : [];
   const tabIds = Array.isArray(state.tabIds) && state.tabIds.length > 0 ? state.tabIds : pinned;
@@ -373,7 +378,9 @@ function WorkspaceTabs(props) {
       },
       onDragEnd: function () { setDragId(''); setOverId(''); },
       onDragOver: function (event) {
-        if (dragId === '' || dragId === id) return;
+        // An auto tab is not a drop target: it is not in the pin order, so a
+        // highlight there would promise a move the drop cannot keep.
+        if (auto || dragId === '' || dragId === id) return;
         event.preventDefault();
         try { event.dataTransfer.dropEffect = 'move'; } catch (error) { /* no-op */ }
         if (overId !== id) setOverId(id);
@@ -430,10 +437,10 @@ function WorkspaceTabs(props) {
       working > 0 ? h('span', { className: 'dsr-tabbar__working', key: 'work', title: working + ' 个会话正在运行' }, h('i', { className: 'dsr-tabbar__pulse', 'aria-hidden': 'true' }), String(working)) : null,
       reviewing > 0 ? h('span', { className: 'dsr-tabbar__review', key: 'review', title: reviewing + ' 个会话等你验收' }, h('i', { className: 'dsr-tabbar__reviewdot', 'aria-hidden': 'true' }), String(reviewing)) : null,
       h('button', {
-        type: 'button', key: 'switch', className: 'dsr-tabbar__tool',
-        title: '浮起所有活跃会话（Ctrl+Tab）', 'aria-label': '浮起活跃会话',
-        onClick: function () { controller.stepSwitcher(1); },
-      }, h(Icon, { name: 'layers', size: 13 })),
+        type: 'button', key: 'search', className: 'dsr-tabbar__tool',
+        title: '搜索会话（Ctrl+F）', 'aria-label': '搜索会话',
+        onClick: function () { controller.openPalette(); },
+      }, h(Icon, { name: 'search', size: 13 })),
       h('button', {
         type: 'button', key: 'tree', className: 'dsr-tabbar__tool',
         title: '打开会话树', 'aria-label': '打开会话树',
@@ -510,6 +517,9 @@ function WsSwitch(props) {
   return h('label', { className: cx('dsr-ws-switch', on && 'is-on', props.disabled && 'is-disabled'), title: props.title || '' }, [
     h('input', {
       type: 'checkbox', checked: on, disabled: props.disabled === true,
+      // A settings row puts its wording outside this label, so the input needs
+      // the name for a screen reader to announce anything at all.
+      'aria-label': props.ariaLabel || props.label || props.title || '开关',
       onChange: function (event) { if (typeof props.onChange === 'function') props.onChange(event.target.checked); },
       key: 'input',
     }),
@@ -704,7 +714,7 @@ function WsArchiveRow(props) {
   ]);
 }
 
-/** The same four states the tabs and the switcher use, for a dock row's rail. */
+/** The same four states the tabs use, for a dock row's rail. */
 function wsRing(entry) {
   if (entry.stalled === true) return 'stalled';
   if (entry.unread === true) return 'review';
@@ -773,8 +783,90 @@ function WsPinRow(props) {
   ]);
 }
 
-/** The dock's pages, in order: the last one you were on is where it reopens. */
-const DOCK_TABS = ['active', 'pinned', 'split', 'relay', 'archive'];
+/**
+ * The dock's pages, in order: the last one you were on is where it reopens.
+ * Live and pinned sessions share one page — they are the same question ("which
+ * session do I want?") and only differ in who put the row there, so the list
+ * splits into two blocks under one scroll instead of two tabs with their own
+ * scroll positions.
+ */
+const DOCK_TABS = ['sessions', 'split', 'relay', 'archive'];
+/** Pages that no longer exist keep opening the page their rows moved to. */
+const DOCK_TAB_ALIASES = { active: 'sessions', pinned: 'sessions' };
+
+function dockTabOf(value) {
+  const name = typeof value === 'string' ? value : '';
+  if (DOCK_TABS.indexOf(name) >= 0) return name;
+  const alias = DOCK_TAB_ALIASES[name];
+  return alias === undefined ? 'sessions' : alias;
+}
+
+/** The state filter above the session list; `all` is the default. */
+const DOCK_SCOPES = [
+  { value: 'all', label: '全部', title: '不筛选' },
+  { value: 'run', label: '在跑', title: '正在运行或调用工具的会话' },
+  { value: 'wait', label: '等你', title: '等你审批或补充信息的会话' },
+  { value: 'review', label: '待看', title: '跑完还没有人看过的会话' },
+];
+
+function wsScopeHit(entry, scope) {
+  if (entry === null || entry === undefined) return false;
+  if (scope === 'run') return entry.running === true || entry.status === 'tool';
+  if (scope === 'wait') return entry.status === 'approval' || entry.status === 'question';
+  if (scope === 'review') return entry.unread === true;
+  return true;
+}
+
+function wsQueryHit(entry, id, query) {
+  const needle = String(query === undefined || query === null ? '' : query).trim().toLowerCase();
+  if (needle === '') return true;
+  const hay = [wsTitle(entry, id), wsWorkspace(entry), wsStatus(entry), wsAction(entry)].join(' ').toLowerCase();
+  return hay.indexOf(needle) >= 0;
+}
+
+/**
+ * Triage order for the live block: whoever is blocked on you first, then the
+ * stalled ones, then whoever is working, and the quiet tail by recency.
+ */
+function wsTriage(a, b) {
+  const rank = function (entry) {
+    if (entry.status === 'approval' || entry.status === 'question') return 0;
+    if (entry.stalled === true) return 1;
+    if (entry.running === true || entry.status === 'tool') return 2;
+    return 3;
+  };
+  const delta = rank(a) - rank(b);
+  if (delta !== 0) return delta;
+  return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
+}
+
+/** One block header inside the dock; `divider` turns it into the rule between the two lists. */
+function WsGroupHead(props) {
+  const collapsed = props.collapsed === true;
+  return h('div', { className: cx('dsr-ws-grouphead', props.divider === true && 'is-divider') }, [
+    h('button', {
+      type: 'button', className: 'dsr-ws-grouphead__btn', key: 'btn',
+      'aria-expanded': collapsed ? 'false' : 'true',
+      title: (collapsed ? '展开「' : '收起「') + props.title + '」',
+      onClick: props.onToggle,
+    }, [
+      h(Icon, { key: 'chev', name: collapsed ? 'chevron-right' : 'chevron-down', size: 9 }),
+      h('span', { key: 't', className: 'dsr-ws-grouphead__title' }, props.title),
+      h('span', { key: 'c', className: 'dsr-ws-grouphead__count' }, String(props.count)),
+    ]),
+    props.hint ? h('span', { key: 'hint', className: 'dsr-ws-grouphead__hint' }, props.hint) : null,
+  ]);
+}
+
+/** The empty state every dock page shares: a glyph, what is missing, what to do. */
+function WsEmpty(props) {
+  return h('div', { className: 'dsr-ws-empty' }, [
+    h('span', { className: 'dsr-ws-empty__glyph', key: 'g' }, h(Icon, { name: props.icon, size: 18 })),
+    h('p', { className: 'dsr-ws-empty__title', key: 't' }, props.title),
+    props.text ? h('p', { className: 'dsr-ws-empty__text', key: 'x' }, props.text) : null,
+    props.label ? h('button', { type: 'button', className: 'dsr-ws-primary', key: 'b', onClick: props.onAction }, props.label) : null,
+  ]);
+}
 
 /** One relay in the dock: the hand-off, its state and its three actions. */
 function WsRelayRow(props) {
@@ -835,16 +927,19 @@ function SessionDock(props) {
   const relays = Array.isArray(state.relays) ? state.relays : [];
   const active = wsLive(state).filter(function (entry) {
     return entry.running === true || entry.status === 'tool' || entry.status === 'approval' || entry.status === 'question';
-  });
+  }).sort(wsTriage);
   // The chosen page outlives the panel: reopening the dock lands where you left it.
-  const tab = typeof (state.ui && state.ui.dockTab) === 'string' && DOCK_TABS.indexOf(state.ui.dockTab) >= 0
-    ? state.ui.dockTab
-    : 'active';
+  const tab = dockTabOf(state.ui && state.ui.dockTab);
   const setTab = function (value) { controller.setDockTab(value); };
   // Which pane row is showing its "put another session here" picker.
   const [panePicker, setPanePicker] = useState('');
   const [dragId, setDragId] = useState('');
   const [overId, setOverId] = useState('');
+  // The sessions page's own controls: a text filter, a state chip and two
+  // collapsible blocks. They live with the panel, so closing the dock starts over.
+  const [query, setQuery] = useState('');
+  const [scope, setScope] = useState('all');
+  const [folded, setFolded] = useState({});
   const now = useWsNow(open, false);
   const width = Math.max(300, Math.min(520, Number(prefs.dockWidth) || 352));
   const ref = useRef(null);
@@ -857,8 +952,28 @@ function SessionDock(props) {
       document.documentElement.style.removeProperty('--dsr-dock-w');
     };
   }, [open, width]);
+  // Esc is the way out of the dock, unless a dialog or a text field owns the key.
+  useEffect(function () {
+    if (!open) return undefined;
+    const onKey = function (event) {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      const target = event.target;
+      const tag = target && typeof target.tagName === 'string' ? target.tagName.toLowerCase() : '';
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || (target && target.isContentEditable === true)) return;
+      // The quick-open field is layered over the dock and owns Esc while it is up.
+      if (state.ui && state.ui.paletteOpen === true) return;
+      // A dialog opened over the dock owns Esc; closing the dock under it would
+      // leave the reader looking at a dialog with nothing behind it.
+      if (typeof document.querySelector === 'function'
+        && document.querySelector('.dsr-tabbar__picker, .dsr-mrelay, .dsr-rollback__panel') !== null) return;
+      controller.setDockOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return function () { window.removeEventListener('keydown', onKey); };
+  }, [open, controller]);
   const resize = function (event) {
     event.preventDefault();
+    const handle = event.currentTarget;
     const startX = event.clientX;
     const startWidth = width;
     const move = function (moveEvent) {
@@ -867,24 +982,81 @@ function SessionDock(props) {
     const up = function () {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      try { if (handle && typeof handle.releasePointerCapture === 'function') handle.releasePointerCapture(event.pointerId); } catch (error) { /* never captured */ }
     };
+    // Capture, so a release outside the window still ends the drag instead of
+    // leaving the pointermove listener resizing the dock forever.
+    try { if (handle && typeof handle.setPointerCapture === 'function') handle.setPointerCapture(event.pointerId); } catch (error) { /* no capture support */ }
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
   };
   if (!open) return null;
   const paneIds = Array.isArray(split.ids) ? split.ids : [];
+  // Pinned rows that are also live ride in the live block, so a session never
+  // shows up twice in one list; an archived session keeps its pin on disk but is
+  // not "pinned to the strip" any more, so it does not belong here either.
+  const liveIds = new Set(active.map(function (entry) { return entry.id; }));
+  const pinnedRows = pinned
+    .map(function (id) { return wsEntry(state, id); })
+    .filter(function (entry) { return entry !== null && entry.archived !== true && !liveIds.has(entry.id); });
+  const matches = function (entry) {
+    return wsScopeHit(entry, scope) && wsQueryHit(entry, entry.id, query);
+  };
+  const liveRows = active.filter(matches);
+  const pinRows = pinnedRows.filter(matches);
+  const filtering = query.trim() !== '' || scope !== 'all';
+  const sessionCount = liveRows.length + pinRows.length;
   const drop = function (targetId) {
     if (dragId === '' || dragId === targetId) return;
-    const to = pinned.indexOf(targetId);
-    if (to >= 0) controller.reorderPin(dragId, to);
+    if (pinned.indexOf(targetId) < 0) return;
+    // The pin order is the controller's; the rows here are a filtered view of it
+    // (archived pins and sessions still missing from the catalog are skipped),
+    // so the target is named, not indexed.
+    if (typeof controller.reorderPinOnto === 'function') controller.reorderPinOnto(dragId, targetId);
+  };
+  const toggleFold = function (group) {
+    setFolded(function (prev) {
+      const next = Object.assign({}, prev);
+      next[group] = prev[group] !== true;
+      return next;
+    });
+  };
+  const resetFilters = function () { setQuery(''); setScope('all'); };
+  /** One pinned row, wired for drag-reorder against the pin order. */
+  const pinRow = function (entry) {
+    const id = entry.id;
+    return h(WsPinRow, {
+      key: 'pin-' + id, entry: entry, state: state, controller: controller, now: now,
+      dragging: dragId === id, over: overId === id && dragId !== id,
+      onDragStart: function (event) {
+        setDragId(id);
+        try {
+          event.dataTransfer.effectAllowed = 'copyMove';
+          event.dataTransfer.setData('text/plain', 'dsr-session:' + id);
+        } catch (error) { /* older webview */ }
+      },
+      onDragEnd: function () { setDragId(''); setOverId(''); },
+      onDragOver: function (event) { if (dragId === '' || dragId === id) return; event.preventDefault(); setOverId(id); },
+      onDragLeave: function () { setOverId(''); },
+      onDrop: function (event) { event.preventDefault(); drop(id); setDragId(''); setOverId(''); },
+    });
   };
   return h('aside', { className: 'dsr-ws-dock', ref: ref, 'aria-label': '会话坞' }, [
-    h('div', { className: 'dsr-ws-dock__resize', key: 'resize', role: 'separator', 'aria-orientation': 'vertical', title: '拖动调整宽度', onPointerDown: resize }),
+    h('div', { className: 'dsr-ws-dock__resize', key: 'resize', role: 'separator', 'aria-orientation': 'vertical', title: '拖动调整宽度 · 双击恢复 352px', onPointerDown: resize, onDoubleClick: function () { controller.setDockWidth(352); } }),
     h('header', { className: 'dsr-ws-dock__head', key: 'head' }, [
       h('span', { className: 'dsr-ws-dock__mark', key: 'mark' }, h(Icon, { name: 'dock', size: 15 })),
       h('div', { className: 'dsr-ws-dock__copy', key: 'copy' }, [
         h('h2', { className: 'dsr-ws-dock__title', key: 't' }, '会话坞'),
-        h('p', { className: 'dsr-ws-dock__sub', key: 's' }, [active.length + ' 个活跃', pinned.length + ' 个固定', paneIds.length > 0 ? paneIds.length + ' 个分屏' : '', relays.length > 0 ? relays.length + ' 条接力' : '', archived.length > 0 ? archived.length + ' 个归档' : ''].filter(Boolean).join(' · ')),
+        // The tabs already count everything, so the line under the title says
+        // what needs you instead of repeating the numbers beside them.
+        h('p', { className: 'dsr-ws-dock__sub', key: 's' }, (function () {
+          const waiting = active.filter(function (entry) { return entry.status === 'approval' || entry.status === 'question'; }).length;
+          const working = active.filter(function (entry) { return entry.running === true && entry.status !== 'approval' && entry.status !== 'question'; }).length;
+          return [waiting > 0 ? waiting + ' 个等你处理' : '', working > 0 ? working + ' 个在跑' : '', relays.length > 0 ? relays.length + ' 条接力' : ''].filter(Boolean).join(' · ')
+            || '没有在跑或等你的会话';
+        })()),
       ]),
       h('div', { className: 'dsr-ws-dock__acts', key: 'acts' }, [
         h('button', {
@@ -899,8 +1071,7 @@ function SessionDock(props) {
       ]),
     ]),
     h('div', { className: 'dsr-ws-dock__tabs', key: 'tabs', role: 'tablist', 'aria-label': '会话坞分类' }, [
-      { value: 'active', label: '活跃', icon: 'pulse', count: active.length },
-      { value: 'pinned', label: '固定', icon: 'pin', count: pinned.length },
+      { value: 'sessions', label: '会话', icon: 'turn', count: active.length + pinnedRows.length },
       { value: 'split', label: '分屏', icon: 'split', count: paneIds.length },
       { value: 'relay', label: '接力', icon: 'relay', count: relays.length },
       { value: 'archive', label: '归档', icon: 'archive', count: archived.length },
@@ -912,59 +1083,81 @@ function SessionDock(props) {
       }, [h(Icon, { key: 'i', name: item.icon, size: 12 }), h('span', { key: 'l' }, item.label), h('span', { className: 'dsr-ws-dock__tabcount', key: 'c' }, String(item.count))]);
     })),
     h('div', { className: 'dsr-ws-dock__body', key: 'body' }, (function () {
-      if (tab === 'active') {
-        return [
-          h('div', { className: 'dsr-ws-sectionhead', key: 'head' }, [
-            h('span', { className: 'dsr-ws-sectionhead__title', key: 't' }, '活跃会话'),
-            h('span', { className: 'dsr-ws-sectionhead__hint', key: 'h' }, '无需固定，点击打开'),
+      if (tab === 'sessions') {
+        const nodes = [];
+        nodes.push(h('div', { className: 'dsr-ws-dock__filter', key: 'filter' }, [
+          h('label', { className: 'dsr-ws-search', key: 'q', title: '按标题、工作区或状态筛选 · 回车打开第一个' }, [
+            h(Icon, { name: 'search', size: 11, key: 'i' }),
+            h('input', {
+              type: 'text', value: query, placeholder: '筛选会话', 'aria-label': '筛选会话',
+              onChange: function (event) { setQuery(event.target.value); },
+              onKeyDown: function (event) {
+                if (event.key === 'Escape') { event.stopPropagation(); resetFilters(); return; }
+                if (event.key !== 'Enter') return;
+                const first = liveRows[0] || pinRows[0];
+                if (first === undefined) return;
+                event.preventDefault();
+                controller.openSession(first.id);
+              },
+            }),
+            query === '' ? null : h('button', {
+              type: 'button', className: 'dsr-ws-search__clear', key: 'c', title: '清空筛选', 'aria-label': '清空筛选',
+              onClick: resetFilters,
+            }, h(Icon, { name: 'close', size: 9 })),
           ]),
-          active.length === 0
-            ? h('div', { className: 'dsr-ws-empty', key: 'empty' }, [
-              h('span', { className: 'dsr-ws-empty__glyph', key: 'g' }, h(Icon, { name: 'turn', size: 18 })),
-              h('p', { className: 'dsr-ws-empty__title', key: 't' }, '暂无活跃会话'),
-              h('p', { className: 'dsr-ws-empty__text', key: 'x' }, '运行中或等待你审批、回答的会话会自动出现在这里。'),
-            ])
-            : active.map(function (entry) {
-              return h(WsPinRow, {
-                key: 'active-' + entry.id, entry: entry, state: state,
+          h('div', { className: 'dsr-ws-scopes', key: 'scopes', role: 'group', 'aria-label': '按状态筛选' }, DOCK_SCOPES.map(function (item) {
+            return h('button', {
+              type: 'button', key: item.value, className: cx('dsr-ws-scope', scope === item.value && 'is-active'),
+              title: item.title, 'aria-pressed': scope === item.value ? 'true' : 'false',
+              onClick: function () { setScope(item.value); },
+            }, item.label);
+          })),
+        ]));
+        if (sessionCount === 0) {
+          nodes.push(filtering
+            ? h(WsEmpty, {
+              key: 'nomatch', icon: 'search', title: '没有匹配的会话',
+              text: '换个词，或把筛选切回「全部」。', label: '清空筛选', onAction: resetFilters,
+            })
+            : h(WsEmpty, {
+              key: 'empty', icon: 'turn', title: '还没有活跃或固定的会话',
+              text: '运行中或等你的会话会自动上这里；固定过的会话排在下面的分栏里。',
+              label: '打开雷达', onAction: function () { controller.openOverview(); },
+            }));
+        } else {
+          nodes.push(h(WsGroupHead, {
+            key: 'livehead', title: '正在活跃', count: liveRows.length,
+            collapsed: folded.live === true, hint: '无需固定',
+            onToggle: function () { toggleFold('live'); },
+          }));
+          if (folded.live === true) {
+            // folded: the header alone stands in for the rows
+          } else if (liveRows.length === 0) {
+            nodes.push(h('p', { className: 'dsr-ws-groupnote', key: 'livenone' }, filtering ? '筛选里没有正在跑的会话。' : '现在没有正在跑或等你处理的会话。'));
+          } else {
+            for (const entry of liveRows) {
+              nodes.push(h(WsPinRow, {
+                key: 'live-' + entry.id, entry: entry, state: state,
                 controller: controller, now: now, reorderable: false,
-              });
-            }),
-        ];
-      }
-      if (tab === 'pinned') {
-        return [
-          h('div', { className: 'dsr-ws-sectionhead', key: 'head' }, [
-            h('span', { className: 'dsr-ws-sectionhead__title', key: 't' }, '固定会话'),
-            h('span', { className: 'dsr-ws-sectionhead__hint', key: 'h' }, '拖动排序'),
-          ]),
-          pinned.length === 0
-            ? h('div', { className: 'dsr-ws-empty', key: 'empty' }, [
-              h('span', { className: 'dsr-ws-empty__glyph', key: 'g' }, h(Icon, { name: 'pin', size: 18 })),
-              h('p', { className: 'dsr-ws-empty__title', key: 't' }, '还没有固定会话'),
-              h('p', { className: 'dsr-ws-empty__text', key: 'x' }, '点雷达里的图钉，或用顶部标签栏的 + 添加。'),
-              h('button', { type: 'button', className: 'dsr-ws-primary', key: 'b', onClick: function () { controller.openOverview(); } }, '去雷达挑一个'),
-            ])
-            : pinned.map(function (id) {
-              const entry = wsEntry(state, id);
-              if (entry === null) return null;
-              return h(WsPinRow, {
-                key: 'pin-' + id, entry: entry, state: state, controller: controller, now: now,
-                dragging: dragId === id, over: overId === id && dragId !== id,
-                onDragStart: function (event) {
-                  setDragId(id);
-                  try {
-                    event.dataTransfer.effectAllowed = 'copyMove';
-                    event.dataTransfer.setData('text/plain', 'dsr-session:' + id);
-                  } catch (error) { /* older webview */ }
-                },
-                onDragEnd: function () { setDragId(''); setOverId(''); },
-                onDragOver: function (event) { if (dragId === '' || dragId === id) return; event.preventDefault(); setOverId(id); },
-                onDragLeave: function () { setOverId(''); },
-                onDrop: function (event) { event.preventDefault(); drop(id); setDragId(''); setOverId(''); },
-              });
-            }),
-        ];
+              }));
+            }
+          }
+          nodes.push(h(WsGroupHead, {
+            key: 'pinhead', divider: true, title: '已固定', count: pinRows.length,
+            collapsed: folded.pinned === true, hint: pinRows.length > 1 ? '拖动排序' : '',
+            onToggle: function () { toggleFold('pinned'); },
+          }));
+          if (folded.pinned === true) {
+            // folded: the rule and its label are the whole block
+          } else if (pinRows.length === 0) {
+            nodes.push(h('p', { className: 'dsr-ws-groupnote', key: 'pinnone' }, pinnedRows.length > 0
+              ? '筛选里没有已固定的会话。'
+              : '还没有固定会话：点行尾的图钉，或用顶部标签栏的 + 挑一个。'));
+          } else {
+            for (const entry of pinRows) nodes.push(pinRow(entry));
+          }
+        }
+        return nodes;
       }
       if (tab === 'split') {
         return [
@@ -985,7 +1178,15 @@ function SessionDock(props) {
               h('button', {
                 type: 'button', className: 'dsr-ws-primary', key: 'open',
                 onClick: function () { controller.showSplit(); },
-              }, split.open ? '进入分屏面板' : '用固定会话开始分屏'),
+              }, split.open ? '进入分屏面板' : '打开分屏监控'),
+              h('button', {
+                type: 'button', className: 'dsr-ws-ghost', key: 'fill',
+                disabled: paneIds.length >= WS_MAX_PANES || active.length + pinnedRows.length === 0,
+                title: '把正在活跃、已固定的会话依次铺到空窗格里，最多 ' + WS_MAX_PANES + ' 格',
+                onClick: function () {
+                  controller.fillSplit(active.concat(pinnedRows).map(function (entry) { return entry.id; }));
+                },
+              }, '铺满活跃'),
               h('button', {
                 type: 'button', className: 'dsr-ws-ghost', key: 'add',
                 disabled: !state.currentId || paneIds.includes(state.currentId) || paneIds.length >= WS_MAX_PANES,
@@ -999,12 +1200,11 @@ function SessionDock(props) {
             ]),
           ]),
           paneIds.length === 0
-            ? h('div', { className: 'dsr-ws-empty', key: 'empty' }, [
-              h('span', { className: 'dsr-ws-empty__glyph', key: 'g' }, h(Icon, { name: 'split', size: 18 })),
-              h('p', { className: 'dsr-ws-empty__title', key: 't' }, '分屏是空的'),
-              h('p', { className: 'dsr-ws-empty__text', key: 'x' }, '窗格即完整会话，可以直接继续对话、批准操作。'),
-              h('button', { type: 'button', className: 'dsr-ws-primary', key: 'b', onClick: function () { controller.showSplit(); } }, '开始分屏'),
-            ])
+            ? h(WsEmpty, {
+              key: 'empty', icon: 'split', title: '分屏是空的',
+              text: '窗格即完整会话，可以直接继续对话、批准操作。',
+              label: '开始分屏', onAction: function () { controller.showSplit(); },
+            })
             : paneIds.map(function (id, index) {
               const entry = wsEntry(state, id);
               if (entry === null) return null;
@@ -1030,7 +1230,7 @@ function SessionDock(props) {
                     if (payload === null) return;
                     event.preventDefault();
                     if (payload.kind === 'pane') controller.reorderPane(payload.id, id);
-                    else if (payload.kind === 'session') controller.setPaneSession(id, payload.id);
+                    else if (payload.kind === 'session') { setPanePicker(''); controller.setPaneSession(id, payload.id); }
                   },
                 }, [
                   h('span', { className: 'dsr-ws-pane-row__index', key: 'i', title: '拖动可以换位置' }, String(index + 1)),
@@ -1074,7 +1274,9 @@ function SessionDock(props) {
                   }, h(Icon, { name: 'tall', size: 11 })),
                   h('button', {
                     type: 'button', className: 'dsr-ws-icon is-danger', title: '移出分屏',
-                    onClick: function () { controller.removeFromSplit(id); },
+                    // Close the picker with the row: the state is keyed by session
+                    // id, so a later "add it back" would otherwise reopen it.
+                    onClick: function () { setPanePicker(''); controller.removeFromSplit(id); },
                   }, h(Icon, { name: 'close', size: 10 })),
                 ]),
                 picking ? h('div', { className: 'dsr-ws-pane-pick', key: 'pick' }, [
@@ -1117,12 +1319,11 @@ function SessionDock(props) {
             }, '新建接力'),
           ]),
           relays.length === 0
-            ? h('div', { className: 'dsr-ws-empty', key: 'empty' }, [
-              h('span', { className: 'dsr-ws-empty__glyph', key: 'g' }, h(Icon, { name: 'relay', size: 18 })),
-              h('p', { className: 'dsr-ws-empty__title', key: 't' }, '还没有接力'),
-              h('p', { className: 'dsr-ws-empty__text', key: 'x' }, '一个会话跑完，可以自动把下一棒交给它自己，也可以交给另一个会话，并指定模型与思考强度。'),
-              h('button', { type: 'button', className: 'dsr-ws-primary', key: 'b', onClick: function () { controller.openRelayEditor({ sourceId: state.currentId || '' }); } }, '新建一条'),
-            ])
+            ? h(WsEmpty, {
+              key: 'empty', icon: 'relay', title: '还没有接力',
+              text: '一个会话跑完，可以自动把下一棒交给它自己，也可以交给另一个会话，并指定模型与思考强度。',
+              label: '新建一条', onAction: function () { controller.openRelayEditor({ sourceId: state.currentId || '' }); },
+            })
             : relays.map(function (relay) {
               return h(WsRelayRow, { key: 'relay-' + relay.id, relay: relay, state: state, controller: controller });
             }),
@@ -1144,11 +1345,7 @@ function SessionDock(props) {
           h('span', { className: 'dsr-ws-sectionhead__hint', key: 'h' }, archived.length > 0 ? '按归档时间从新到旧' : '空'),
         ]),
         archived.length === 0
-          ? h('div', { className: 'dsr-ws-empty', key: 'empty' }, [
-            h('span', { className: 'dsr-ws-empty__glyph', key: 'g' }, h(Icon, { name: 'archive', size: 18 })),
-            h('p', { className: 'dsr-ws-empty__title', key: 't' }, '归档是空的'),
-            h('p', { className: 'dsr-ws-empty__text', key: 'x' }, '沉默会话会按期限自动收进来。'),
-          ])
+          ? h(WsEmpty, { key: 'empty', icon: 'archive', title: '归档是空的', text: '沉默会话会按期限自动收进来。' })
           : archived
             .slice()
             .sort(function (a, b) {
@@ -1161,7 +1358,7 @@ function SessionDock(props) {
       ];
     })()),
     h('footer', { className: 'dsr-ws-dock__foot', key: 'foot' }, [
-      h('span', { className: 'dsr-ws-dock__foottext', key: 't' }, '30 分钟检查一次 · 运行中的会话不动'),
+      h('span', { className: 'dsr-ws-dock__foottext', key: 't' }, 'Esc 收起 · 30 分钟检查一次归档'),
       h('button', { type: 'button', className: 'dsr-ws-link', key: 'radar', onClick: function () { controller.openOverview(); } }, '打开雷达'),
     ]),
   ]);
@@ -1380,16 +1577,30 @@ const SplitPane = React.memo(function SplitPane(props) {
 
 /** How many columns of a readable width fit the board's track area right now. */
 function useBoardFit(columns) {
-  const ref = useRef(null);
   const [width, setWidth] = useState(0);
-  useEffect(function () {
-    const node = ref.current;
-    if (node === null || typeof ResizeObserver !== 'function') return undefined;
-    const observer = new ResizeObserver(function (entries) {
+  // A callback ref, not a mount-time effect: an empty board renders no grid at
+  // all, so the node this has to watch appears and disappears with the panes.
+  const observerRef = useRef(null);
+  const ref = useCallback(function (node) {
+    const observer = observerRef.current;
+    if (observer !== null) {
+      observer.disconnect();
+      observerRef.current = null;
+    }
+    if (node === null || typeof ResizeObserver !== 'function') return;
+    const next = new ResizeObserver(function (entries) {
       setWidth(Math.round(entries[0].contentRect.width));
     });
-    observer.observe(node);
-    return function () { observer.disconnect(); };
+    observerRef.current = next;
+    next.observe(node);
+  }, []);
+  useEffect(function () {
+    return function () {
+      if (observerRef.current !== null) {
+        observerRef.current.disconnect();
+        observerRef.current = null;
+      }
+    };
   }, []);
   const count = Math.max(1, Math.floor((width - (columns - 1) * SPLIT_DIVIDER_SIZE) / SPLIT_MIN_COL));
   return { ref: ref, columns: width > 0 ? count : columns };
@@ -1676,166 +1887,193 @@ function SplitEntryButton(props) {
   }, h(Icon, { name: 'split', size: 15 }));
 }
 
-/* ---- session switcher ----------------------------------------------------- */
+/* ---- quick open (Alt+K) --------------------------------------------------- */
+
+/** How many rows the palette renders; the footer reports the rest. */
+const PALETTE_MAX = 40;
 
 /**
- * Ctrl+Tab, the way a desktop window manager does it: hold the modifier, tap
- * Tab to walk the active sessions, release to switch. The list is captured when
- * the overlay opens, so it renders from a plain array and never churns while a
- * telemetry publish lands underneath it.
+ * How well one session matches the query: 0 title prefix, 1 title hit, 2
+ * workspace hit, 3 state or current-action hit, -1 no match. Archiving is the
+ * one exclusion — the palette is a way back into work, not a history browser.
  */
-function SessionSwitcher(props) {
-  const controller = props.controller;
-  const state = useRadar(controller);
-  const switcher = state.switcher || { open: false, cards: [], index: 0 };
-  const open = switcher.open === true;
-  const cards = Array.isArray(switcher.cards) ? switcher.cards : [];
-  const panelRef = useRef(null);
-  const openRef = useRef(open);
-  openRef.current = open;
-  const cardsRef = useRef(cards);
-  cardsRef.current = cards;
-  useEffect(function () {
-    const isModifier = function (key) { return key === 'Control' || key === 'Meta'; };
-    const onKeyDown = function (event) {
-      if (openRef.current) {
-        if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); controller.cancelSwitcher(); return; }
-        if (event.key === 'Enter') { event.preventDefault(); controller.commitSwitcher(); return; }
-        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') { event.preventDefault(); controller.advanceSwitcher(1); return; }
-        if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') { event.preventDefault(); controller.advanceSwitcher(-1); return; }
-        // A digit is a direct hit on that card, left to right, top to bottom.
-        if (/^[1-9]$/.test(event.key)) {
-          // Read the captured list off this render, not off the controller: the
-          // overlay is a frozen capture and the two must not disagree.
-          const card = cardsRef.current[Number(event.key) - 1];
-          if (card !== undefined) { event.preventDefault(); controller.selectSwitcher(card.id); controller.commitSwitcher(); }
-          return;
-        }
-      }
-      if (event.key !== 'Tab' || event.altKey) return;
-      if (!(event.ctrlKey || event.metaKey)) return;
-      // The host may refuse this binding; inside the app window the key still
-      // arrives, and swallowing it is what makes the gesture feel native.
-      event.preventDefault();
-      controller.stepSwitcher(event.shiftKey ? -1 : 1);
-    };
-    const onKeyUp = function (event) {
-      if (!openRef.current) return;
-      if (isModifier(event.key)) controller.commitSwitcher();
-    };
-    const onPointerDown = function (event) {
-      if (!openRef.current) return;
-      if (panelRef.current !== null && panelRef.current.contains(event.target)) return;
-      controller.cancelSwitcher();
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('keyup', onKeyUp, true);
-    window.addEventListener('pointerdown', onPointerDown, true);
-    return function () {
-      window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('keyup', onKeyUp, true);
-      window.removeEventListener('pointerdown', onPointerDown, true);
-    };
-  }, [controller]);
-  if (!open || cards.length === 0) return null;
-  const index = Math.max(0, Math.min(cards.length - 1, Number(switcher.index) || 0));
-  // One flat grid, read left to right, top to bottom: everything that is doing
-  // something first, then the pinned sessions. A section header is a row that
-  // spans the grid, so the order never has to be guessed.
-  const nodes = [];
-  let section = '';
-  cards.forEach(function (card, position) {
-    const next = card.active === true ? 'active' : 'pinned';
-    if (next !== section) {
-      section = next;
-      nodes.push(h('div', { className: 'dsr-scard__section', key: 'sec-' + next, 'data-section': next }, [
-        h(Icon, { name: next === 'active' ? 'radar' : 'pin-filled', size: 10, key: 'i' }),
-        h('span', { key: 't' }, next === 'active' ? '正在活跃' : '已固定'),
-        h('span', { className: 'dsr-scard__sechint', key: 'h' }, next === 'active' ? '运行中 / 等你处理 / 等你验收' : '按标签栏顺序'),
-      ]));
-    }
-    const ring = card.ring || 'idle';
-    nodes.push(h('button', {
-      type: 'button',
-      key: 'card-' + card.id,
-      className: cx('dsr-scard', position === index && 'is-active'),
-      'data-ring': ring,
-      'data-pinned': card.pinned === true ? 'true' : 'false',
-      style: { '--dsr-card-i': String(Math.min(position, 12)) },
-      'aria-current': position === index ? 'true' : undefined,
-      title: card.title + (card.workspace ? ' · ' + card.workspace : '') + ' · ' + (card.status || ''),
-      onPointerEnter: function () { controller.selectSwitcher(card.id); },
-      onClick: function () { controller.selectSwitcher(card.id); controller.commitSwitcher(); },
-    }, [
-      h('span', { className: 'dsr-scard__lamp', key: 'lamp', 'data-ring': ring, 'aria-hidden': 'true' }),
-      h('span', { className: 'dsr-scard__head', key: 'head' }, [
-        h('span', { className: 'dsr-scard__mark', key: 'm' }, wsMark({ title: card.title }, card.id)),
-        h('span', { className: 'dsr-scard__name', key: 'n' }, card.title),
-      ]),
-      h('span', { className: 'dsr-scard__facts', key: 'facts' }, [
-        h('span', { className: 'dsr-scard__fact', key: 'time', title: card.running === true ? '本轮已运行' : '本轮耗时' }, [
-          h(Icon, { name: 'clock', size: 9, key: 'i' }),
-          h(SwitcherClock, { ms: card.turnTimeMs, running: card.running === true, capturedAt: card.capturedAt, key: 'v' }),
-        ]),
-        h('span', { className: 'dsr-scard__fact', key: 'tokens', title: '这一支累计 token' }, [
-          h(Icon, { name: 'spark', size: 9, key: 'i' }),
-          h('span', { key: 'v' }, formatTokens(card.tokens || 0)),
-        ]),
-        h('span', { className: 'dsr-scard__fact', key: 'turns', title: '轮数' }, [
-          h(Icon, { name: 'turn', size: 9, key: 'i' }),
-          h('span', { key: 'v' }, String(card.turns || 0)),
-        ]),
-      ]),
-      card.pinned === true ? h('span', { className: 'dsr-scard__pin', key: 'pin', title: '已固定' }, h(Icon, { name: 'pin-filled', size: 8 })) : null,
-    ]));
+function paletteScore(entry, needle) {
+  const title = wsTitle(entry, entry.id).toLowerCase();
+  if (title.startsWith(needle)) return 0;
+  if (title.includes(needle)) return 1;
+  if (wsWorkspace(entry).toLowerCase().includes(needle)) return 2;
+  if (wsStatus(entry).toLowerCase().includes(needle) || wsAction(entry).toLowerCase().includes(needle)) return 3;
+  return -1;
+}
+
+/** Every non-archived session the query matches, best first. */
+function paletteMatches(entries, query) {
+  const needle = String(query === undefined || query === null ? '' : query).trim().toLowerCase();
+  const hits = [];
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (entry === null || entry === undefined || entry.archived === true) continue;
+    const score = needle === '' ? 0 : paletteScore(entry, needle);
+    if (score < 0) continue;
+    hits.push({ entry: entry, score: score });
+  }
+  // Strong matches first, then the dock's own triage order: whoever waits on
+  // you, then whoever is working, then the recent tail.
+  hits.sort(function (left, right) {
+    if (left.score !== right.score) return left.score - right.score;
+    return wsTriage(left.entry, right.entry);
   });
-  return h('div', { className: 'dsr-switcher', role: 'presentation' }, [
-    // The backdrop is its own layer: it blurs whatever the reader was looking
-    // at, so the cards read as a sheet floating in front of the desk.
-    h('div', { className: 'dsr-switcher__veil', key: 'veil', 'aria-hidden': 'true' }),
-    h('div', { className: 'dsr-switcher__panel', ref: panelRef, role: 'dialog', 'aria-modal': 'true', 'aria-label': '切换会话' }, [
-      h('div', { className: 'dsr-switcher__head', key: 'head' }, [
-        h('span', { className: 'dsr-switcher__glyph', key: 'i' }, h(Icon, { name: 'layers', size: 13 })),
-        h('span', { className: 'dsr-switcher__title', key: 't' }, '切换会话'),
-        h('span', { className: 'dsr-switcher__count', key: 'c' }, index + 1 + ' / ' + cards.length),
-      ]),
-      h('div', { className: 'dsr-switcher__grid', key: 'grid' }, nodes),
-      h('div', { className: 'dsr-switcher__foot', key: 'foot' }, [
-        h('kbd', { key: 'a' }, 'Ctrl'),
-        h('span', { key: 'b' }, '+'),
-        h('kbd', { key: 'c' }, 'Tab'),
-        h('span', { key: 'd' }, '走位'),
-        h('kbd', { key: 'e' }, 'Tab'),
-        h('span', { key: 'f' }, '继续'),
-        h('span', { className: 'dsr-switcher__sep', key: 'g' }, '·'),
-        h('span', { key: 'h' }, '松开进入'),
-        h('span', { className: 'dsr-switcher__sep', key: 'i' }, '·'),
-        h('kbd', { key: 'j' }, '1-9'),
-        h('span', { key: 'k' }, '直达'),
-        h('span', { className: 'dsr-switcher__sep', key: 'l' }, '·'),
-        h('kbd', { key: 'm' }, 'Esc'),
-        h('span', { key: 'n' }, '取消'),
-      ]),
-    ]),
-  ]);
+  return hits.map(function (hit) { return hit.entry; });
 }
 
 /**
- * A switcher card's clock keeps its own second: the panel is a frozen capture,
- * so a running card would otherwise show the value it had when it opened.
+ * Alt+K floats one search field over the page: type, ↑↓, Enter. It lists every
+ * session that is not archived, ranked so the row you most likely meant is
+ * already highlighted, and it reads like a dock row so a match looks the same
+ * in both places.
  */
-function SwitcherClock(props) {
-  const base = Math.max(0, Number(props.ms) || 0);
-  const running = props.running === true;
-  const [now, setNow] = useState(Date.now());
+function SessionPalette(props) {
+  const controller = props.controller;
+  const state = useRadar(controller);
+  const open = Boolean(state.ui && state.ui.paletteOpen === true);
+  const entries = Array.isArray(state.entries) ? state.entries : [];
+  const [query, setQuery] = useState('');
+  const [index, setIndex] = useState(0);
+  const inputRef = useRef(null);
+  const rowsRef = useRef(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const now = useWsNow(open, false);
+  const rows = useMemo(function () { return paletteMatches(entries, query); }, [entries, query]);
+  const shown = rows.slice(0, PALETTE_MAX);
+  const active = Math.max(0, Math.min(Math.max(0, shown.length - 1), index));
+  // Ctrl+F (⌘F) is the gesture a reader already knows, and the browser hands it
+  // to the page, so the field owns it itself instead of depending on the host's
+  // shortcut registry — a bare primary binding is not a legal Web default there.
   useEffect(function () {
-    if (!running) return undefined;
-    const timer = setInterval(function () { setNow(Date.now()); }, 1000);
-    return function () { clearInterval(timer); };
-  }, [running]);
-  const ms = base + (running ? Math.max(0, now - (Number(props.capturedAt) || now)) : 0);
-  if (ms <= 0) return h('span', { key: 'v' }, '—');
-  return h('span', { key: 'v' }, wsClock(ms));
+    const onKey = function (event) {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      if (event.code !== 'KeyF') return;
+      // Swallowing it is the point: find-in-page is not what this app means.
+      event.preventDefault();
+      if (openRef.current) return;
+      if (typeof controller.openPalette === 'function') controller.openPalette();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return function () { window.removeEventListener('keydown', onKey, true); };
+  }, [controller]);
+  // Opening starts a fresh search every time; closing throws it away.
+  useEffect(function () {
+    if (!open) {
+      setQuery('');
+      setIndex(0);
+      return undefined;
+    }
+    const timer = setTimeout(function () {
+      const node = inputRef.current;
+      if (node !== null && node !== undefined && typeof node.focus === 'function') node.focus();
+    }, 0);
+    // Esc works even when the focus moved off the field (a row was clicked, the
+    // footer got focus): the palette is the surface on screen, so it owns the key.
+    const onKey = function (event) {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (typeof controller.closePalette === 'function') controller.closePalette();
+    };
+    window.addEventListener('keydown', onKey);
+    return function () {
+      clearTimeout(timer);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open, controller]);
+  // Keep the highlighted row in view while the list is walked from the keyboard.
+  useEffect(function () {
+    if (!open || rowsRef.current === null) return;
+    const node = rowsRef.current.querySelector('[data-active="true"]');
+    if (node !== null && typeof node.scrollIntoView === 'function') node.scrollIntoView({ block: 'nearest' });
+  }, [open, active, query]);
+  if (!open) return null;
+  const pick = function (id) {
+    controller.closePalette();
+    controller.openSession(id);
+  };
+  const move = function (delta) {
+    const count = shown.length;
+    if (count === 0) return;
+    setIndex((active + delta + count) % count);
+  };
+  const onKey = function (event) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      // The dock also closes on Esc; the palette is the surface on screen.
+      event.stopPropagation();
+      controller.closePalette();
+      return;
+    }
+    if (event.key === 'ArrowDown') { event.preventDefault(); move(1); return; }
+    if (event.key === 'ArrowUp') { event.preventDefault(); move(-1); return; }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      const entry = shown[active];
+      if (entry !== undefined) pick(entry.id);
+    }
+  };
+  return h('div', { className: 'dsr-palette', role: 'presentation' }, [
+    h('div', { className: 'dsr-palette__veil', key: 'veil', 'aria-hidden': 'true', onClick: function () { controller.closePalette(); } }),
+    h('div', { className: 'dsr-palette__panel', role: 'dialog', 'aria-modal': 'true', 'aria-label': '搜索会话' }, [
+      h('label', { className: 'dsr-palette__field', key: 'field' }, [
+        h(Icon, { name: 'search', size: 13, key: 'icon' }),
+        h('input', {
+          ref: inputRef, key: 'input', type: 'text', value: query, autoComplete: 'off', spellCheck: false,
+          placeholder: '搜索会话并跳转', 'aria-label': '搜索未归档的会话',
+          onChange: function (event) { setQuery(event.target.value); setIndex(0); },
+          onKeyDown: onKey,
+        }),
+        h('kbd', { className: 'dsr-palette__hint', key: 'esc' }, 'Esc'),
+      ]),
+      h('div', { className: 'dsr-palette__list', key: 'list', ref: rowsRef, role: 'listbox', 'aria-label': '匹配的会话' }, shown.length === 0
+        ? h('p', { className: 'dsr-palette__empty', key: 'empty' }, query.trim() === ''
+          ? '没有未归档的会话。'
+          : '没有匹配「' + query.trim() + '」的会话。')
+        : shown.map(function (entry, position) {
+          const selected = position === active;
+          // When the query only hit the session's current action, show that
+          // action instead of the workspace — otherwise the row gives no clue
+          // why it matched at all.
+          const actionHit = query.trim() !== '' && paletteScore(entry, query.trim().toLowerCase()) >= 3;
+          const meta = actionHit
+            ? [wsStatus(entry), wsAction(entry)]
+            : [wsWorkspace(entry), wsStatus(entry), wsAgo(entry.updatedAt, now)];
+          return h('button', {
+            type: 'button', key: 'row-' + entry.id, role: 'option',
+            className: cx('dsr-palette__row', selected && 'is-active'),
+            'aria-selected': selected ? 'true' : 'false',
+            'data-active': selected ? 'true' : 'false',
+            'data-ring': wsRing(entry),
+            title: wsTitle(entry, entry.id) + ' · ' + wsStatus(entry),
+            onPointerEnter: function () { setIndex(position); },
+            onClick: function () { pick(entry.id); },
+          }, [
+            h('span', { className: 'dsr-palette__mark', key: 'mark', 'data-tone': wsTone(entry) }, wsMark(entry, entry.id)),
+            h('span', { className: 'dsr-palette__body', key: 'body' }, [
+              h('span', { className: 'dsr-palette__title', key: 'title' }, [
+                h('span', { key: 't' }, wsTitle(entry, entry.id)),
+                entry.pinned === true ? h('span', { className: 'dsr-palette__tag', key: 'pin', title: '已固定在标签栏' }, h(Icon, { name: 'pin-filled', size: 8 })) : null,
+                entry.id === state.currentId ? h('span', { className: 'dsr-palette__tag is-current', key: 'cur' }, '当前') : null,
+              ]),
+              h('span', { className: 'dsr-palette__meta', key: 'meta' }, meta.filter(Boolean).join(' · ')),
+            ]),
+            h('span', { className: 'dsr-palette__enter', key: 'enter', 'aria-hidden': 'true' }, selected ? '↵' : ''),
+          ]);
+        })),
+      h('footer', { className: 'dsr-palette__foot', key: 'foot' }, [
+        h('span', { key: 'count' }, rows.length === 0
+          ? '0 个匹配'
+          : rows.length > shown.length ? rows.length + ' 个匹配 · 显示前 ' + shown.length + ' 个' : rows.length + ' 个匹配'),
+        h('span', { className: 'dsr-palette__keys', key: 'keys' }, [
+          h('kbd', { key: 'a' }, '↑↓'), ' 选择 · ', h('kbd', { key: 'b' }, 'Enter'), ' 打开 · ', h('kbd', { key: 'c' }, 'Esc'), ' 关闭',
+        ]),
+      ]),
+    ]),
+  ]);
 }
 
 /* ---- rewind dialog -------------------------------------------------------- */
@@ -2338,6 +2576,14 @@ function RelayDialog(props) {
   const [draftKey, setDraftKey] = useState(seedKey);
   const form = draftKey === seedKey && draft !== null ? draft : base;
   const panelRef = useRef(null);
+  // A draft belongs to one opening of the dialog. Without this, cancelling an
+  // edit left the abandoned text alive in `draft`, and the next open of the same
+  // relay showed it as if it had been saved.
+  useEffect(function () {
+    if (open) return;
+    setDraft(null);
+    setDraftKey('');
+  }, [open]);
   useEffect(function () {
     if (!open) return;
     if (typeof controller.loadRelayCatalog === 'function') controller.loadRelayCatalog();

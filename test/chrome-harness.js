@@ -1,7 +1,7 @@
 /* Visual harness for the session chrome: the browser-style tab strip, the right
    dock, the split monitor, the settings sheet, the rewind dialog, the tree, the
    Ctrl+Tab card overlay, the pinned rail and the relay editor.
-   Modes: ?mode=tabs | dock | split | settings | tree | rollback | switcher | relay | pinfab | all */
+   Modes: ?mode=tabs | dock | split | settings | tree | rollback | palette | relay | pinfab | all */
 
 const base = __STATE__;
 const params = new URLSearchParams(location.search);
@@ -13,7 +13,7 @@ state.currentId = 's1';
 state.selected = null;
 // Three pins are live, one (s5) is idle, so the switch sheet has both sections.
 state.pinnedIds = ['s1', 's2', 's3', 's5'];
-// Freshness for the switcher's two sections: a couple of sessions touched
+// Freshness for the tab order: a couple of sessions touched
 // today, one deliberately left stale (it is pinned, so it still shows).
 (function freshen() {
   const minutesAgo = { s1: 6, s2: 40, s3: 30 * 60, s4: 3 * 60, s5: 15 * 60, s6: 2 * 60, s7: 9 * 60 };
@@ -162,30 +162,6 @@ const notify = function () {
   listeners.forEach(function (fn) { fn(); });
 };
 
-/** The switcher's card list: title, clock, tokens and rounds, nothing else. */
-const switcherCards = function () {
-  const capturedAt = Date.now();
-  return switchOrder().slice(0, 9).map(function (row) {
-    const entry = row.entry;
-    return {
-      id: entry.id,
-      title: entry.title || entry.id,
-      workspace: entry.workspace || '',
-      ring: ringOf(entry),
-      pinned: row.pinned === true,
-      active: row.active === true,
-      section: row.active === true ? 'active' : 'pinned',
-      running: entry.running === true,
-      status: entry.statusLabel || '',
-      turnTimeMs: Math.max(0, Number(entry.turnTimeMs) || 0),
-      tokens: Math.max(0, Number(entry.tokenTotal) || 0),
-      turns: Math.max(Number(entry.turn) || 0, Array.isArray(entry.turns) ? entry.turns.length : 0),
-      updatedAt: Number(entry.updatedAt) || 0,
-      capturedAt: capturedAt,
-    };
-  });
-};
-state.switcher = { open: false, cards: [], index: 0 };
 // Tabs mirror the controller: live sessions first, then the pins, and the
 // auto ones carry no close button.
 state.ringStallMs = RING_STALL_MS;
@@ -209,7 +185,7 @@ state.relayCatalog = [{
   ],
 }];
 state.ui = Object.assign({}, state.ui, {
-  dockTab: mode === 'relay' ? 'relay' : 'active',
+  dockTab: mode === 'relay' ? 'relay' : (params.get('docktab') || 'sessions'),
   relayEditor: mode === 'relay'
     ? { open: true, seed: { id: 'r1', sourceId: 's1', mode: 'other', targetId: 's2', trigger: 'done', prompt: '把刚才的设计稿接过来，补上暗色主题的那一版。', author: 'model', enabled: true, once: false } }
     : { open: false, seed: null },
@@ -263,7 +239,23 @@ const controller = {
   deleteArchivedSessions: function () { return Promise.resolve(true); },
   markRead: function () {},
   select: function (id) { state.selected = id; notify(); },
-  openSession: function (id) { state.currentId = id; notify(); },
+  openSession: function (id) {
+    // The real controller drops every floating surface on a switch.
+    state.currentId = id;
+    state.ui = Object.assign({}, state.ui, { paletteOpen: false });
+    notify();
+  },
+  openPalette: function () {
+    state.ui = Object.assign({}, state.ui, { paletteOpen: true });
+    notify();
+    return true;
+  },
+  closePalette: function () {
+    if (state.ui.paletteOpen !== true) return false;
+    state.ui = Object.assign({}, state.ui, { paletteOpen: false });
+    notify();
+    return true;
+  },
   openOverview: function () {},
   openDetail: function (id) { state.selected = id; notify(); },
   openFullDetail: function (id) { state.selected = id; notify(); },
@@ -286,6 +278,20 @@ const controller = {
   toggleSolo: function (id) { state.split = Object.assign({}, state.split, { solo: state.split.solo === id ? '' : id, focusId: id }); notify(); },
   focusPane: function (id) { state.split = Object.assign({}, state.split, { focusId: id }); notify(); },
   addToSplit: function (id) { state.split = Object.assign({}, state.split, { ids: state.split.ids.concat([id]) }); notify(); },
+  fillSplit: function (ids) {
+    const list = (state.split.ids || []).slice();
+    let added = 0;
+    for (const id of ids || []) {
+      if (list.length >= 6) break;
+      if (list.indexOf(id) >= 0) continue;
+      list.push(id);
+      added += 1;
+    }
+    if (added === 0) return 0;
+    state.split = Object.assign({}, state.split, { ids: list, open: true });
+    notify();
+    return added;
+  },
   removeFromSplit: function (id) { state.split = Object.assign({}, state.split, { ids: state.split.ids.filter(function (item) { return item !== id; }) }); notify(); },
   openTreeIn: function (id) { state.tree = Object.assign({}, state.tree, { sessionId: id, open: true }); notify(); },
   toggleTreeSidebar: function (id) { state.tree = Object.assign({}, state.tree, { sessionId: id, open: state.tree.open !== true }); notify(); },
@@ -317,9 +323,10 @@ const controller = {
   toggleDock: function () { controller.setDockOpen(state.prefs.dockOpen !== true); },
   setDockWidth: function (width) { state.prefs = Object.assign({}, state.prefs, { dockWidth: width }); notify(); },
   setDockTab: function (tab) {
-    if (['active', 'pinned', 'split', 'relay', 'archive'].indexOf(tab) < 0) return false;
-    if (state.ui.dockTab === tab) return false;
-    state.ui = Object.assign({}, state.ui, { dockTab: tab });
+    const next = tab === 'active' || tab === 'pinned' ? 'sessions' : tab;
+    if (['sessions', 'split', 'relay', 'archive'].indexOf(next) < 0) return false;
+    if (state.ui.dockTab === next) return false;
+    state.ui = Object.assign({}, state.ui, { dockTab: next });
     notify();
     return true;
   },
@@ -353,46 +360,6 @@ const controller = {
   deleteBranch: function () { return Promise.resolve(true); },
   forkFromTurn: function () { return Promise.resolve(null); },
   canFork: function () { return true; },
-  stepSwitcher: function (direction) {
-    const delta = Number(direction) < 0 ? -1 : 1;
-    if (state.switcher.open === true) {
-      const count = state.switcher.cards.length;
-      state.switcher = Object.assign({}, state.switcher, { index: (state.switcher.index + delta + count) % count });
-      notify();
-      return true;
-    }
-    const cards = switcherCards();
-    if (cards.length === 0) return false;
-    const at = cards.findIndex(function (card) { return card.id === state.currentId; });
-    const index = at < 0 ? (delta > 0 ? 0 : cards.length - 1) : (at + delta + cards.length) % cards.length;
-    state.switcher = { open: true, cards: cards, index: index };
-    notify();
-    return true;
-  },
-  advanceSwitcher: function (direction) { return controller.stepSwitcher(direction); },
-  selectSwitcher: function (id) {
-    if (state.switcher.open !== true) return false;
-    const at = state.switcher.cards.findIndex(function (card) { return card.id === id; });
-    if (at < 0 || at === state.switcher.index) return false;
-    state.switcher = Object.assign({}, state.switcher, { index: at });
-    notify();
-    return true;
-  },
-  commitSwitcher: function () {
-    if (state.switcher.open !== true) return false;
-    const card = state.switcher.cards[state.switcher.index];
-    state.switcher = { open: false, cards: [], index: 0 };
-    if (card === undefined) { notify(); return false; }
-    state.currentId = card.id;
-    notify();
-    return true;
-  },
-  cancelSwitcher: function () {
-    if (state.switcher.open !== true) return false;
-    state.switcher = { open: false, cards: [], index: 0 };
-    notify();
-    return true;
-  },
   setPaneSession: function (paneId, sessionId) {
     const ids = state.split.ids.slice();
     const at = ids.indexOf(paneId);
@@ -526,18 +493,19 @@ if (mode === 'pinfab') {
   document.body.appendChild(holder);
   mount(holder, createElement(parts.PinCurrentButton, { controller: controller }));
 }
-if (mode === 'switcher' || mode === 'switch') {
+if (mode === 'palette' || mode === 'all') {
+  // The quick-open field is an overlay occupant in the real host too: mounted
+  // everywhere, rendering nothing until Ctrl+F opens it.
+  if (mode === 'palette') {
+    state.prefs = Object.assign({}, state.prefs, { dockOpen: true });
+    state.ui = Object.assign({}, state.ui, { paletteOpen: true });
+  }
+  const dock = document.createElement('div');
+  if (mode === 'palette') {
+    document.body.appendChild(dock);
+    mount(dock, createElement(parts.SessionDock, { controller: controller }));
+  }
   const holder = document.createElement('div');
   document.body.appendChild(holder);
-  mount(holder, createElement(parts.SessionSwitcher, { controller: controller }));
-  controller.stepSwitcher(1);
-}
-if (mode === 'tabs' || mode === 'all' || mode === 'split' || mode === 'switcher' || mode === 'switch') {
-  // The switcher is an overlay occupant in the real host; keep it mounted so the
-  // Ctrl+Tab gesture can be exercised here too.
-  if (mode !== 'switcher' && mode !== 'switch') {
-    const holder = document.createElement('div');
-    document.body.appendChild(holder);
-    mount(holder, createElement(parts.SessionSwitcher, { controller: controller }));
-  }
+  mount(holder, createElement(parts.SessionPalette, { controller: controller }));
 }

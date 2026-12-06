@@ -11,9 +11,9 @@
 ### 功能
 
 - **顶部标签栏**：把你在盯的会话排成浏览器标签——**正在运行 / 等你处理 / 等你验收的会话自动上栏**，再往后是你固定的那些。每枚标签带一圈状态灯：运行中亮绿灯、工具调用超过 10 分钟转红灯、跑完还没看过的整圈淡黄并挂一个点；运行中的标签左侧是呼吸灯而不是静态圆点。固定的标签可以拖动换顺序、中键或 × 取消固定（活跃自动上栏的没有关闭键），`+` 搜索并固定新会话，右侧图标分别打开分屏和会话坞（会话树在右侧栏自己的标签里）。整条栏是 `-webkit-app-region: drag`，桌面版可以拖窗口。
-- **右侧会话坞**：活跃 / 固定 / 分屏 / 接力 / 归档五个页签，可拖动左缘调宽度，页签选择会记住，页签只用图标加短标签、计数只挂在当前页上（五个页签在 353px 宽里也排得下）。活跃页签直接列出正在跑和等你的会话（不用先固定，**点一行就进入那个会话**，眼睛图标才打开侧边详情）；行首一条 3px 状态轨——运行绿、卡住红、等验收淡黄、等你处理橙，八行也一眼扫得完，行尾三个图标是上分屏 / 上锁 / 固定。固定页签支持拖动排序；分屏页签控制列数与每个窗格的会话；接力页签编排「这一轮跑完之后下一棒交给谁」；归档页签放着自动归档策略和已归档列表（恢复、上锁、永久删除）。
+- **右侧会话坞**：会话 / 分屏 / 接力 / 归档四个页签，可拖动左缘调宽度（双击恢复 352px），页签选择会记住，页签只用图标加短标签、计数挂在每个页签上，`Esc` 直接收起。**会话页把「正在跑」和「固定」放在同一栏里**：上面一段是正在跑 / 等你的会话（不用先固定，**点一行就进入那个会话**），中间一条横向分割线，下面一段是剩下的固定会话；同时既是活跃又是固定的会话只出现一次。页签顶部一条筛选：搜索框（回车进入第一个匹配）+ 全部 / 在跑 / 等你 / 待看四个状态片，两段各自可折叠。行首一条 3px 状态轨——运行绿、卡住红、等验收淡黄、等你处理橙，八行也一眼扫得完，行尾三个图标是上分屏 / 上锁 / 固定；固定段内的行可以拖动排序。分屏页签控制列数与每个窗格的会话，另有「铺满活跃」把正在跑和已固定的会话依次铺进空窗格；接力页签编排「这一轮跑完之后下一棒交给谁」；归档页签放着自动归档策略和已归档列表（恢复、上锁、永久删除）。
 - **分屏**：最多 6 个会话并排，**只加分割线、不套新界面**：每格就是宿主原本的会话界面（`conversation.content` 工厂 + 独立的 SessionProvider），输入框、审批、流式输出、壁纸全都在；管理动作在会话坞的「分屏」页签，屏幕上不多一个按钮。点击窗格即聚焦，聚焦窗格有强调描边和左上角序号；`Alt` + `1–6` 直达，`Alt` + `[` `]` 前后切换。**布局自己调**：拖动窗格之间的分隔条改列宽 / 行高（方向键微调、双击恢复等宽），比例随分屏一起记住；列宽有可读下限，窗口不够宽时自动减少列数、把窗格往下排，而不是挤成一条。分屏**不再折叠左侧会话栏**，也不另开一层工作区：新分栏就开在右边，左栏照旧可用。
-- **`Ctrl`+`Tab` 浮起切换**：会话铺成一片卡片浮在当前页上，背景毛玻璃虚化，选中的卡片描边高亮；卡片只给四件事——标题、本轮耗时、累计 token、轮数。顺序是「正在活跃」在前、「已固定」在后，**无关的旧会话不出现**。按住修饰键连点 `Tab` 走位、松手进入，`1–9` 直达，`Esc` 取消。
+- **`Ctrl`+`F` 悬浮搜索**：一个浮在页面上的搜索框，列出**所有未归档的会话**（归档的不参与），按「标题前缀 → 标题包含 → 工作区 → 当前状态 / 正在做的事」排序，同一档里再按「等你处理 → 卡住 → 在跑 → 最近活动」排——所以一打开，最可能要的那一行已经高亮。输入即筛，`↑` `↓` 走位、`Enter` 进入（分屏开着且它在分屏里就聚焦那一格），`Esc` 或点背景关掉；行上带着状态轨、固定与「当前」标记，最多渲染 40 行，底栏报出总匹配数。顶部标签栏右侧的放大镜是同一个入口。
 - **固定当前会话按钮**：右下角一枚小按钮，点一下就固定（再点取消）你正在看的会话——全屏会话里顶端标签栏够不到时最有用；旁边的小角标是固定总数，灯光表示固定会话里有没有在跑的、有没有等你验收的。设置里可以关掉。
 - **会话接力**：编排「A 跑完 → 自动给 A 或 B 发下一轮」。可以写死提示词，也可以让上一轮的模型按你给的规范代写；还能指定下一棒用的模型与思考强度，支持只在跑完之后触发或等你验收之后触发，可以只跑一次。
 - **会话树**：右侧栏里的面板，这一支的每一轮都在——你的指令一行、AI 的回复一行、这一轮的摘要一行。每轮自带 **diff 条**：`+新增 / −删除 / 文件数` 的总量，加最多三个文件的小标签，点开就是逐文件的行级差异（本地解析，缺少行级数据时向宿主的 `api/changes.diff` 读取）。从某轮分出去的新分支挂回那一轮下面，面包屑显示从最早祖先到当前会话的路径。**子代理在独立分区**：树底「子代理工作轨迹」把子代理会话单独折叠列出（标着从哪个会话、第几轮派出），不混进普通分支；旁边的「显示」勾选框可以整套关掉，偏好会记住。
@@ -23,19 +23,16 @@
 - **会话管理器**（原「会话雷达」）：左栏入口已改名为「会话管理器」，雷达只是其中一块；页签依次是 雷达 / 工作区 / 用量 / 统计信息 / 搜索 / 接力。雷达页（原有能力）：从左栏「会话管理器」或快捷键打开，不再有浮在边缘的雷达按钮；进行中 / 等待你 / 待验收一目了然；卡片矩阵给出轮次、步数、工具、产物、token 与上下文占用；支持按状态、时间、工作区、模型筛选与排序；疑似卡住的判定区间可调；统计页支持任意区间、按轮次归属 token、按工作区或会话收窄范围。**点卡片 / 行就是进会话**，卡片和行上的眼睛图标才开侧边详情——想进去的时候不用先点开一层详情。
 - **工作区**：按工作区聚合历史会话，支持批量归档、恢复与永久删除（删除前二次确认）；左侧工作区栏可置顶。
 
-### 浮起切换（Ctrl+Tab）
+### 悬浮搜索（Ctrl+F）
 
-按住 `Ctrl` 连点 `Tab`，会话铺成一片卡片压在当前页上：背景立刻毛玻璃虚化，卡片从左到右、从上到下依次浮起，选中的那张描边高亮。松手 `Ctrl` 就进到高亮那一张，和 Windows 的窗口切换一个手感。
+`Ctrl`+`F`（macOS 上是 `⌘F`）在任何页面都能叫出一条搜索框，直接打字：候选是**所有未归档的会话**，按「标题前缀 → 标题包含 → 工作区 → 当前状态 / 正在做的事」排序，同档再按「等你处理 → 卡住 → 在跑 → 最近活动」排，所以一打开最可能要的那一行已经高亮，直接 `Enter` 就进去了。
 
-- **正在活跃**（上段）：正在跑、等你处理、等你验收的会话，等你的排最前，其余按最近活动排；
-- **已固定**（下段）：剩下的固定会话，按标签栏顺序排；
-- 其它会话（没在跑、没在等你、也没固定）**不进这张表**——切换列表不是历史记录。
+- `↑` `↓` 走位，`Enter` 进入，`Esc` 或点背景关掉；
+- 分屏开着、目标又在分屏里时，进入会聚焦那一格而不是退出分屏；
+- 行上带状态轨（运行绿 / 卡住红 / 等验收淡黄 / 等你处理橙）与「已固定」「当前」标记，最多渲染 40 行，底栏报出总匹配数；
+- 顶部标签栏右侧的放大镜是同一个入口；这条手势由界面自己接管，所以浏览器自带的页内查找在这个应用里让位给会话搜索。
 
-每张卡片只给四件事：**标题、本轮耗时、累计 token、轮数**，外加左上角一枚状态灯——运行中绿灯、工具调用超过 10 分钟红灯、跑完等你验收时整圈淡黄。`Ctrl`+`Shift`+`Tab` / `←` `→` 前后走，`1–9` 直达第几张，鼠标移过即选中、点一下立刻切，`Esc` 取消，`Enter` 立即进入。切换对象如果正在分屏里，会聚焦它那一格而不是跳出分屏。顶部标签栏右侧的层叠图标是同一条入口（浏览器会拦 `Ctrl`+`Tab` 时用它，网页版宿主绑定是 `Ctrl`+`Alt`+`Tab`）。
-
-它是纯键盘驱动的一层浮层：只在打开时挂载、列表在打开时就定好，不跟随时钟重渲染，进出只有一次 transform/opacity 动画。
-
-![浮起切换](docs/screenshots/session-switcher.png)
+![悬浮搜索](docs/screenshots/session-palette.png)
 
 ### 分屏怎么用
 
@@ -54,7 +51,7 @@
 | 换一个窗格操作 | 点窗格任意位置；聚焦的窗格只有一圈发丝内描边和一条顶部细线 |
 | 键盘换窗格 | `Alt`+`1…6` 直达第 N 个；`Alt`+`[` / `Alt`+`]` 前后循环 |
 | 调列宽 / 行高 | 直接拖两格之间的分隔线（悬停时变亮、拖动时变蓝）；方向键微调，双击恢复等宽 |
-| 加一格 | 会话坞 →「分屏」→「加入当前」，或从「固定」里把会话拖到某一格上 |
+| 加一格 | 会话坞 →「分屏」→「加入当前」，或「铺满活跃」一次把活跃与固定会话铺进去，也可以从「会话」页把会话拖到某一格上 |
 | 给某一格换会话 | 会话坞 →「分屏」→ 该行的换会话图标；已经在分屏里的会和它互换 |
 | 调整顺序 | 拖会话坞里的窗格行，放到另一行上 |
 | 让某一格更大 | 会话坞 →「分屏」→ 该行的宽 / 高图标，让一格吃掉邻格的位置 |
@@ -72,7 +69,7 @@
 
 | 操作 | 桌面版 | 网页版 |
 | --- | --- | --- |
-| 浮起所有活跃会话 | `Ctrl`+`Tab` | `Ctrl`+`Alt`+`Tab` |
+| 搜索并跳转到会话（未归档） | `Ctrl`+`F` | `Ctrl`+`F`（宿主未接管时用 `Ctrl`+`Alt`+`F`） |
 | 打开 / 关闭会话管理器 | `Alt`+`R` | `Ctrl`+`Alt`+`Shift`+`R` |
 | 打开或收起分屏监控 | `Alt`+`Shift`+`S` | `Ctrl`+`Alt`+`Shift`+`S` |
 | 聚焦第 N 个窗格 | `Alt`+`1…6` | `Ctrl`+`Alt`+`1…6` |
@@ -117,6 +114,23 @@
 
 ### 更新日志
 
+**1.9.0 — 会话坞合并成一栏 · 修一批久藏的问题 · 新顺手动作**
+
+- **活跃与固定合成一页**：五个页签收到四个（会话 / 分屏 / 接力 / 归档）。会话页上半是正在跑与等你的会话，一条横向分割线，下半是剩下的固定会话；既是活跃又是固定的会话只出现一次。旧快照里存着的 `active` / `pinned` 页签会自动落到「会话」，不会打开一个死页签。
+- **筛选与折叠**：会话页顶部加了搜索框（按标题、工作区、状态、当前动作匹配，回车直接进入第一个匹配）和 全部 / 在跑 / 等你 / 待看 四个状态片；两段标题都能点一下折起来，计数跟着筛选走。活跃段按「等你处理 → 卡住 → 在跑 → 其余」排，不再是原始顺序。
+- **`Ctrl`+`F` 悬浮搜索**：浮在页面上的一条搜索框，列出所有未归档会话——标题前缀优先，其次标题包含、工作区、当前状态与正在做的事；同一档内按「等你 → 卡住 → 在跑 → 最近」排，所以打开就能直接 `Enter`。`↑` `↓` 走位，`Enter` 进入，`Esc` 或点背景关掉；行上带状态轨、固定与「当前」标记，最多 40 行，底栏报总数。顶部标签栏的放大镜是同一条入口。
+- **`Ctrl`+`Tab` 卡片切换器下线**：会话坞合并之后，它和「会话页 + 搜索框」是同一件事的两种画法，留着只是多一套要维护的状态；删除整套浮层、卡片与它自己的快捷键，`Ctrl`+`Tab` 交回宿主。找会话统一走 `Ctrl`+`F`（原来那条 `Alt`+`K` 一并让位）。
+- **「铺满活跃」**：分屏页一次把正在活跃与已固定的会话依次铺进空窗格（上限 6 格），不用一格一格加。
+- **Esc 收起会话坞**，左缘双击把宽度还原成 352px。
+- **分屏布局跨重启保留**：冷启动时会话目录还是空的，旧代码拿这份空目录裁剪窗格 id，于是每次重启都会把分屏清空、下一次保存又把空布局写回 `localStorage`——和 1.8.1 修的固定列表同一类问题，这次轮到窗格；现在只有加载完成且非空的目录才有资格裁。
+- **归档账本不再自己重算**：会话目录与工作区归档集是分开加载的，归档集还没到时旧代码把「不在归档集里」当成「被恢复了」，于是每次启动都把归档时间清掉重打——归档永远到不了 30 天，永远不会被清理。现在归档集就绪前不动作，且自动归档不再清除固定记录（显式归档仍然清）。
+- **`apply_patch` 的改动终于看见了**：补丁把路径写在正文里，旧代码按「有没有 path 字段」筛，于是整次 `apply_patch` 被丢弃——那一轮的 diff 显示 0 个文件，勾上「同时回退文件」也提示没有可回退的内容。现在按补丁里的文件块统计，`*** Add File:` 的内容也能显示，并能反解成删除该文件（宿主回退接口新增 `delete-file`）。
+- **会话在重启后不再丢「待验收」角标**：加载中的空目录不再清空未读记录。
+- **归档后仍受固定保护**：删除候选读的是存储里的固定记录，而不是被投影成 `pinned:false` 的行。
+- **自动归档的定时清扫不再动固定记录**；「固定会话自动受保护」因此也覆盖了「在别处归档但还留着固定」的会话。
+- **小修**：`999500…999999` token 不再显示成 `1000k`；底部标签栏的中键 / `Delete` 只对固定标签生效（自动上栏的标签不再被「关」成固定）；拖动排序按目标 id 解析而不是按可见列表的下标；重连等待不再每次堆积一个 abort 监听；会话坞与分屏的指针捕获、窗格宽度观察器都会正确收尾；设置里的开关有了可读的名字（读屏器）。
+- **代码收拾**：五个页签的空状态收成一个 `WsEmpty`，两段的标题收成一个 `WsGroupHead`；快捷键注册里五段重复的「先声明浏览器绑定、被拒再退回桌面绑定」收成一条 `register()`。
+
 **1.8.1 — 固定的会话不再被重启清空**
 
 - **固定列表跨重启保留**：冷启动时会话目录还是空的，旧代码拿这份空目录去裁剪固定的 id 顺序，于是每次重启都把标签栏、会话坞、切换器里的固定列表就地清空——下一次点固定又把这个空结果写回 `localStorage`，看起来就是"固定被重置了"。现在只有**已经加载完成且非空**的目录才有资格裁掉它确实不再带的会话。
@@ -154,7 +168,7 @@
 - **分屏不再折叠左栏、不再共用聊天框**：删掉整套「折叠左栏 / 还原左栏」逻辑与统一输入框（`SplitComposer`、`SplitInputBridge`、`split.scope` 子槽）；每格使用宿主自己的输入框。列宽可拖，低于可读宽度时自动减少列数并往下排。
 - **会话接力**：新增接力引擎与编辑器——按「跑完 / 验收后」触发，投递到本会话或别的会话，可指定模型与思考强度，可让上一轮模型按规范代写提示词，支持一次性、停用、立即执行与执行日志。
 - **会话坞重排**：页签改为「活跃 / 固定 / 分屏 / 接力 / 归档」，页签选择跨开关记住（`setDockTab`）；活跃页签不再要求先固定，一行之内就能进入、固定、上锁、移出分屏。
-- **测试与验收**：`verify-chrome.mjs` 增加切换器 / 固定按钮 / 管理器 / 接力四段浏览器断言，`verify-switcher.mjs` 重写为键盘走位与窗格配置。
+- **测试与验收**：`verify-chrome.mjs` 增加切换器 / 固定按钮 / 管理器 / 接力四段浏览器断言，`verify-switcher.mjs`（现名 `verify-interactions.mjs`）重写为键盘走位与窗格配置。
 
 **1.4.4 — 统一外观 · 自定义分屏布局**
 
@@ -197,9 +211,8 @@
 
 <img alt="顶部标签栏" src="docs/screenshots/session-chrome.png" width="900" />
 
-<img alt="Ctrl+Tab 浮起切换" src="docs/screenshots/session-switcher.png" width="620" />
 
-<img alt="右侧会话坞：固定 / 分屏 / 归档" src="docs/screenshots/session-dock.png" width="340" />
+<img alt="右侧会话坞：活跃与固定同栏（分割线分开）/ 分屏 / 接力 / 归档" src="docs/screenshots/session-dock.png" width="340" />
 
 <img alt="会话树：逐轮指令、回复与这一轮的 diff" src="docs/screenshots/session-tree.png" width="340" />
 
@@ -280,7 +293,7 @@ A browser-like window system for parallel DSH sessions. A top tab strip pins the
 ### Features
 
 - **Top tab strip**: pinned sessions as browser tabs with state dots, unread badges and a split marker; drag to reorder, middle-click or × to unpin, `+` to search and pin, and two icons for the split board and the dock (the tree lives in the right Sidebar's own tab).
-- **Right dock**: active / pinned / split / relay / archive tabs with icon-only labels whose count belongs to the active page, a draggable left edge for width, and a 3px state rail on every row (green running, red stalled, pale yellow awaiting review, amber awaiting you). Clicking a row **enters that session**; the eye button opens the side detail instead. Pins drag to reorder; the archive tab holds the policy and the archived list (restore, lock, delete).
+- **Right dock**: four tabs — sessions / split / relay / archive — each with an icon, a short label and its own count; a draggable left edge (double-click resets to 352px) and `Esc` closes it. The **sessions page keeps live and pinned sessions in one column**: live sessions on top, a rule across the width, the rest of the pin order below, and a session that is both appears once. Above them sits a filter row — a search box (Enter opens the first match) and four state chips (all / running / waiting / unseen) — and both blocks fold from their headers. Every row carries the 3px state rail (green running, red stalled, pale yellow awaiting review, amber awaiting you); clicking a row **enters that session**, and the three icons on the right put it on the split board, lock it, or pin it. Pinned rows drag to reorder. The split tab sizes the board and adds panes ("fill" drops in every live and pinned session at once); the archive tab holds the policy and the archived list (restore, lock, delete).
 - **Split board**: up to six live sessions side by side, each rendered from the host's own `main.conversation` behind an explicit SessionProvider. Click to focus (`Alt`+`1–6`, `Alt`+`[` `]` to cycle), solo a pane, pick 2 or 3 columns, add or remove sessions at any time. **Your layout, your call**: drag the divider between panes to size columns and rows (arrow keys for fine steps, double-click for even tracks), and the ratios are remembered with the board.
 - **Session tree**: every round of the branch, one row each with the user's instruction and the agent's reply, plus a **diff strip** (`+added / −removed / files`, up to three file chips) that opens the real line diff per file. Forks hang under the round they were cut from and the breadcrumb keeps the path from the topmost ancestor. Sub-agent traces sit in their own collapsible section at the bottom, labelled with the session and round that spawned them, with a **Show** checkbox that switches the whole section off (remembered).
 - **Rewind to any round**: the dialog plans first — where it cuts, how many writes can be inverted, which files can only be viewed. It forks the conversation by default; ticking the box writes the workspace files back to the end of that round, newest first, with the originals backed up to the system temp directory and per-file failures reported instead of swallowed.
@@ -290,7 +303,7 @@ A browser-like window system for parallel DSH sessions. A top tab strip pins the
 
 ### Shortcuts
 
-`Alt`+`R` toggles the radar, `Alt`+`Shift`+`S` the split board, `Alt`+`1…6` focuses a pane, `Alt`+`[` `]` cycles, `Alt`+`P` pins the current session (desktop). Browsers reject `Alt` as a lone modifier, so the Web build uses `Ctrl`+`Alt` instead.
+`Alt`+`R` toggles the radar, `Alt`+`K` floats the quick-open search over every session that is not archived, `Alt`+`Shift`+`S` the split board, `Alt`+`1…6` focuses a pane, `Alt`+`[` `]` cycles, `Alt`+`P` pins the current session (desktop). Browsers reject `Alt` as a lone modifier, so the Web build uses `Ctrl`+`Alt` instead.
 
 ### Install
 
@@ -324,6 +337,22 @@ SHA-256: the value published on that version's Release page for `dsh-session-man
 Everything is stored in the browser's `localStorage` under `dsh.sessionRadar.v1.`.
 
 ### Changelog
+
+**1.9.0 — one dock column, a batch of old bugs, a few new gestures**
+
+- **Live and pinned share one page**: five dock tabs became four (sessions / split / relay / archive). The sessions page lists what is live on top, a full-width rule, then the rest of the pin order; a session that is both appears once. A stored `active` / `pinned` tab opens the sessions page instead of a dead one.
+- **Filter and fold**: a search box (title, workspace, state or current action; Enter opens the first match) and four state chips (all / running / waiting / unseen); both blocks fold from their headers and the counts follow the filter. The live block now sorts blocking-first, then stalled, then working, then the rest.
+- **Quick open (`Ctrl`+`F`)**: one floating search field over the page. It lists every session that is **not archived**, ranked title-prefix first, then title, workspace, and finally the state or the action it is running; ties fall back to the dock's triage order, so the row you most likely meant is already highlighted. `↑` `↓` walk, `Enter` jumps (and focuses the matching pane when the split board has it), `Esc` or a click on the backdrop closes it. Rows carry the state rail plus pinned/current tags; at most 40 render and the footer reports the full count. The field owns the gesture itself, so the browser's own find-in-page steps aside inside this app; the tab strip's magnifier opens the same field.
+- **"Fill"**: one click on the split tab drops every live and pinned session into the empty panes (up to six).
+- **Quick open (`Ctrl`+`F`)**: a floating field that searches every non-archived session — title prefix first, then title, workspace, state and current action — and jumps to the highlighted row with Enter.
+- **The `Ctrl`+`Tab` card sheet is gone**: once the dock merged live and pinned into one page, the sheet was a second way to draw the same question. Its overlay, cards and shortcut are removed and `Ctrl`+`Tab` goes back to the host; searching sessions is `Ctrl`+`F`.
+- **`Esc` closes the dock**; double-clicking its left edge restores the 352px width.
+- **The split layout survives a restart**: the stored panes were pruned against an empty catalog during boot, so every restart emptied the board and the next save wrote the empty layout back — the 1.8.1 pin bug, one call further down. Only a loaded, non-empty catalog may prune now.
+- **The archive ledger stops re-dating itself**: the session catalog and the workspace archive set load independently; an archive set that had not arrived was read as "restored", so every startup reset the stamp and no archive ever reached its 30-day purge. Reconciliation now waits for the loaded set, and the automatic sweep no longer drops pin records.
+- **`apply_patch` edits are finally visible**: a patch names its files inside the body, and the old path gate threw the call away — the round showed zero changed files and "rewind files too" claimed there was nothing to undo. Blocks are parsed now, `*** Add File:` content is counted, and a created file inverts to a delete (new `delete-file` op in the host rewind route).
+- **Unread badges survive a restart**, archived-but-pinned sessions stay protected from the purge, and the timer sweep no longer destroys pin bookkeeping.
+- **Smaller fixes**: token counts between 999,500 and 999,999 read `1M` instead of `1000k`; middle-click or `Delete` only closes pinned tabs (an auto tab was being turned into a pin); drag-reorder resolves its target by id instead of an index into a filtered list; the reconnect loop no longer leaks an abort listener per attempt; the dock drag and the board's width observer clean up after themselves; settings switches have accessible names.
+- **Tidied**: five page empty states became one `WsEmpty`, both block headers one `WsGroupHead`, and the shortcut declarations collapsed from five copies of the "web binding first, desktop fallback second" dance into one `register()`.
 
 **1.4.4 — one appearance, a layout you can drag**
 

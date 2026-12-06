@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Rough responsiveness check: how long the switcher and the board take to react.
+// Rough responsiveness check: how long the board and the quick-open field take to react.
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { withFixtureBrowser, settle } from './browser-fixtures.mjs';
@@ -29,19 +29,20 @@ await withFixtureBrowser(async function ({ context }) {
   });
   console.log('focus switch frame cost (ms): ' + focusTiming.join(', '));
 
-  await page.goto(base + '?mode=switch');
+  await page.goto(base + '?mode=all');
   await page.locator('#root > *').first().waitFor();
   await settle(page);
-  const switchTiming = await page.evaluate(async function () {
+  // Opening and closing the quick-open field must not repaint the page behind it.
+  const paletteTiming = await page.evaluate(async function () {
     const start = performance.now();
-    window.__chromeController.cancelSwitcher();
+    window.__dsrHarness.controller.openPalette();
     await new Promise(function (resolve) { requestAnimationFrame(resolve); });
-    const closed = performance.now();
-    window.__chromeController.stepSwitcher(1);
+    const opened = performance.now();
+    window.__dsrHarness.controller.closePalette();
     await new Promise(function (resolve) { requestAnimationFrame(resolve); });
-    return { close: Math.round(closed - start), open: Math.round(performance.now() - closed) };
+    return { open: Math.round(opened - start), close: Math.round(performance.now() - opened) };
   });
-  console.log('switcher close/open (ms): ' + JSON.stringify(switchTiming));
+  console.log('palette open/close (ms): ' + JSON.stringify(paletteTiming));
 
   const longTasks = await page.evaluate(async function () {
     const tasks = [];
@@ -50,7 +51,9 @@ await withFixtureBrowser(async function ({ context }) {
     });
     try { observer.observe({ entryTypes: ['longtask'] }); } catch (error) { return 'unsupported'; }
     for (let i = 0; i < 6; i += 1) {
-      window.__chromeController.stepSwitcher(1);
+      window.__dsrHarness.controller.openPalette();
+      await new Promise(function (resolve) { setTimeout(resolve, 60); });
+      window.__dsrHarness.controller.closePalette();
       await new Promise(function (resolve) { setTimeout(resolve, 60); });
     }
     await new Promise(function (resolve) { setTimeout(resolve, 120); });

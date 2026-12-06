@@ -173,7 +173,11 @@ export function formatTokens(value) {
   if (!Number.isFinite(number) || number <= 0) return '0';
   if (number < 1000) return String(Math.round(number));
   if (number < 10000) return trimZeros((number / 1000).toFixed(1)) + 'k';
-  if (number < 1000000) return Math.round(number / 1000) + 'k';
+  if (number < 1000000) {
+    const k = Math.round(number / 1000);
+    // 999,500 … 999,999 round to a four-digit "1000k"; that is a million.
+    return k >= 1000 ? '1M' : k + 'k';
+  }
   if (number < 999500000) return number < 10000000 ? trimZeros((number / 1000000).toFixed(2)) + 'M' : Math.round(number / 1000000) + 'M';
   const billions = number / 1000000000;
   if (billions < 10) return trimZeros(billions.toFixed(2)) + 'B';
@@ -2384,7 +2388,14 @@ export function parsePatchBlocks(patch) {
       block.hunks.push(hunk);
       continue;
     }
-    if (hunk === null) continue;
+    if (hunk === null) {
+      // A `*** Add File:` body is just the new content: no `@@` marker, every
+      // line prefixed with `+`. Opening an implicit hunk here is what makes a
+      // created file show up at all instead of vanishing into `hunks: []`.
+      if (block.kind !== 'add' && block.kind !== 'update') continue;
+      hunk = { oldText: '', newText: '', lines: [] };
+      block.hunks.push(hunk);
+    }
     const prefix = line[0];
     if (prefix !== '+' && prefix !== '-' && prefix !== ' ') continue;
     const text = line.slice(1);
@@ -2413,8 +2424,12 @@ export function toolChangeSummaries(name, argsText) {
   const tool = String(name || '');
   if (!FILE_MUTATING_TOOLS.has(tool)) return [];
   const args = asToolArgs(argsText);
+  const patch = String(args.patch ?? args.diff ?? args.input ?? '');
   const path = toolPath(args);
-  if (path === '') return [];
+  // apply_patch names its files inside the patch body and has no path field of
+  // its own, so gating on toolPath() first would report every patch as "no file
+  // changed" — the whole reason a round looked empty after an apply_patch edit.
+  if (path === '' && !(tool === 'apply_patch' && patch !== '')) return [];
   if (tool === 'write') {
     const content = typeof args.content === 'string' ? args.content : typeof args.text === 'string' ? args.text : '';
     if (content === '') return [];
@@ -2443,7 +2458,6 @@ export function toolChangeSummaries(name, argsText) {
     }
     return [];
   }
-  const patch = String(args.patch ?? args.diff ?? args.input ?? '');
   return parsePatchBlocks(patch).map(item => ({
     tool,
     path: item.path,
@@ -2694,7 +2708,12 @@ export function collectRoundChanges(records, options = {}) {
       if (text !== null) known.set(call.path, text);
       continue;
     }
-    if (!FILE_MUTATING_TOOLS.has(call.name) || call.path === '') continue;
+    const patchText = String(call.args.patch ?? call.args.diff ?? call.args.input ?? '');
+    // apply_patch carries its paths in the patch body: a path gate here would
+    // drop every patch edit before the block parser ever saw it.
+    if (call.name === 'apply_patch') {
+      if (patchText === '') continue;
+    } else if (!FILE_MUTATING_TOOLS.has(call.name) || call.path === '') continue;
     const before = known.get(call.path);
     const details = [];
     if (call.name === 'write') {
@@ -2729,7 +2748,7 @@ export function collectRoundChanges(records, options = {}) {
         }
       }
     } else if (call.name === 'apply_patch') {
-      const patch = String(call.args.patch ?? call.args.diff ?? call.args.input ?? '');
+      const patch = patchText;
       for (const block of parsePatchBlocks(patch)) {
         if (block.kind === 'update') {
           for (const hunk of block.hunks) {
@@ -2755,10 +2774,14 @@ export function collectRoundChanges(records, options = {}) {
         if (detail.newText === '') reason = '这一处改动删除了原文，无法安全反解';
         else if (!usable) reason = '改动文本过长，未保留完整内容';
         else invert = { kind: 'replace', path: detail.path, find: newCapped.text, replace: oldCapped.text, all: detail.all === true };
-      } else if (detail.kind === 'write' || detail.kind === 'add') {
+      } else if (detail.kind === 'write') {
         if (detail.oldText === null) reason = '这一轮之前没有读到过这个文件的完整内容，无法还原原文件';
         else if (!usable) reason = '改动文本过长，未保留完整内容';
         else invert = { kind: 'write', path: detail.path, content: oldCapped.text };
+      } else if (detail.kind === 'add') {
+        // A file this round created inverts to its removal. Writing an empty
+        // file back would leave a stray path behind in the workspace.
+        invert = { kind: 'delete-file', path: detail.path };
       } else if (detail.kind === 'patch') {
         if (!usable) reason = '补丁文本过长，未保留完整内容';
         else if (detail.newText === '') reason = '补丁只删除了内容，无法安全反解';
@@ -3090,12 +3113,16 @@ export function archiveCandidates(entries, policy, now = Date.now(), options = {
 export function deleteCandidates(entries, archivedAt, policy, now = Date.now(), options = {}) {
   const rules = normalizeArchivePolicy(policy);
   const protectedIds = new Set(Array.isArray(options.protected) ? options.protected : []);
+  // The stored pin list, not only the projected flag: an archived row always
+  // reads pinned:false, yet its pin record is exactly what proves the reader
+  // meant to keep the session when it comes back.
+  const pinnedIds = new Set(Array.isArray(options.pinned) ? options.pinned : []);
   const cutoff = Number(now) - rules.deleteAfterDays * 24 * 60 * 60 * 1000;
   const stamps = isRecord(archivedAt) ? archivedAt : {};
   return (Array.isArray(entries) ? entries : []).filter(entry => {
     if (!isRecord(entry) || typeof entry.id !== 'string' || entry.id === '') return false;
     if (protectedIds.has(entry.id)) return false;
-    if (rules.protectPinned && entry.pinned === true) return false;
+    if (rules.protectPinned && (entry.pinned === true || pinnedIds.has(entry.id))) return false;
     const stamp = Number(stamps[entry.id]) || 0;
     return stamp > 0 && stamp < cutoff;
   });
@@ -3148,7 +3175,7 @@ export function entryNeedsAttention(entry) {
 }
 
 /**
- * The one state a tab or a switcher card paints:
+ * The one state a tab or a dock row paints:
  *   run     working, tool call still inside the safe window (green light)
  *   stalled a tool call that ran past the stall window (red light)
  *   wait    waiting for an approval or an answer (amber light)

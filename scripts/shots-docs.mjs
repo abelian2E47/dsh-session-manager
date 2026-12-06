@@ -12,7 +12,7 @@ const base = pathToFileURL(path.join(root, 'test/chrome-harness.html')).href;
 
 const shots = [
   { name: 'split-monitor', query: 'mode=all&dock=0&right=0', width: 1440, height: 900 },
-  { name: 'session-switcher', query: 'mode=switch', width: 1440, height: 900, element: '.dsr-switcher__panel', maxHeight: 620 },
+  { name: 'session-palette', query: 'mode=palette', width: 1440, height: 900, element: '.dsr-palette__panel', maxHeight: 620 },
   { name: 'session-chrome', query: 'mode=all&dock=0&right=0', width: 1440, height: 900, clip: { x: 0, y: 0, width: 1440, height: 100 } },
   { name: 'session-dock', query: 'mode=dock', width: 1440, height: 900, element: '.dsr-ws-dock', maxHeight: 760 },
   { name: 'session-tree', query: 'mode=tree', width: 1440, height: 900, element: '.dsr-cv', maxHeight: 820 },

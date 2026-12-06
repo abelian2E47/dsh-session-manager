@@ -106,33 +106,68 @@ await withFixtureBrowser(async function ({ context }) {
   assert.equal((await page.evaluate(function () { return window.__chromeState.pinnedIds; })).length, pinnedBefore.length);
   console.log('PASS tab strip: live sessions ride along, close unpins, picker re-pins');
 
-  /* dock: active sessions do not require pinning; pinned and archive stay available */
+  /* dock: one page holds live and pinned sessions, split by a rule */
   await open('mode=dock');
   assert.equal(await page.locator('.dsr-ws-dock').count(), 1);
-  assert.equal(await page.getByRole('tab', { name: /活跃/ }).getAttribute('aria-selected'), 'true');
-  const activeIds = await page.evaluate(function () {
-    return window.__chromeState.entries.filter(e => !e.archived && (e.running === true || ['tool', 'approval', 'question'].includes(e.status))).map(e => e.id);
+  assert.equal(await page.getByRole('tab').count(), 4);
+  assert.equal(await page.getByRole('tab', { name: /会话/ }).getAttribute('aria-selected'), 'true');
+  const dockIds = await page.evaluate(function () {
+    const entries = window.__chromeState.entries;
+    const pinnedIds = window.__chromeState.pinnedIds;
+    const live = entries.filter(e => !e.archived && (e.running === true || ['tool', 'approval', 'question'].includes(e.status))).map(e => e.id);
+    const pinned = pinnedIds.filter(id => live.indexOf(id) < 0 && entries.some(e => e.id === id && !e.archived));
+    return { live, pinned };
   });
-  assert.equal(await page.locator('.dsr-ws-row').count(), activeIds.length);
+  assert.equal(await page.locator('.dsr-ws-row').count(), dockIds.live.length + dockIds.pinned.length);
+  // Both blocks sit in one scroll, in that order, and the rule between them is
+  // the pinned block's header.
+  const groups = page.locator('.dsr-ws-grouphead');
+  assert.equal(await groups.count(), 2);
+  assert.match(await groups.nth(0).innerText(), /正在活跃/);
+  assert.match(await groups.nth(1).innerText(), /已固定/);
+  assert.equal(await groups.nth(1).getAttribute('class').then(v => v.includes('is-divider')), true);
+  assert.equal(await page.locator('.dsr-ws-grouphead.is-divider').evaluate(n => getComputedStyle(n).borderTopWidth), '1px');
+  assert.equal(await page.locator('.dsr-ws-row').first().getAttribute('draggable'), 'false');
+  // The pin order still drives the second block: its rows are draggable.
+  assert.equal(await page.locator('.dsr-ws-row[draggable="true"]').count(), dockIds.pinned.length);
   const pinBefore = await page.evaluate(() => window.__chromeState.pinnedIds.slice());
-  const unpinnedId = activeIds.find(id => !pinBefore.includes(id));
-  assert.ok(unpinnedId, 'fixture includes an unpinned active session');
-  const activeRow = page.locator('.dsr-ws-row').nth(activeIds.indexOf(unpinnedId));
-  assert.equal(await activeRow.getAttribute('draggable'), 'false');
-  await activeRow.locator('.dsr-ws-row__main').click();
+  const unpinnedId = dockIds.live.find(id => !pinBefore.includes(id));
+  assert.ok(unpinnedId, 'fixture includes an unpinned live session');
+  const liveRow = page.locator('.dsr-ws-row').nth(dockIds.live.indexOf(unpinnedId));
+  await liveRow.locator('.dsr-ws-row__main').click();
   await settle(page);
   assert.equal(await page.evaluate(() => window.__chromeState.currentId), unpinnedId);
   assert.deepEqual(await page.evaluate(() => window.__chromeState.pinnedIds), pinBefore);
-  await activeRow.getByRole('button', { name: /^固定会话 / }).click();
+  await liveRow.getByRole('button', { name: /^固定会话 / }).click();
   await settle(page);
   assert.equal(await page.evaluate(id => window.__chromeState.pinnedIds.includes(id), unpinnedId), true);
-  await activeRow.getByRole('button', { name: /^取消固定 / }).click();
+  // A session that is both live and pinned keeps one row, in the live block.
+  assert.equal(await page.locator('.dsr-ws-row').count(), dockIds.live.length + dockIds.pinned.length, 'pinning never duplicates a row');
+  await liveRow.getByRole('button', { name: /^取消固定 / }).click();
   await settle(page);
-  assert.equal(await page.locator('.dsr-ws-row').count(), activeIds.length, 'unpinning does not remove active sessions');
-  await page.getByRole('tab', { name: /^固定/ }).click();
+  assert.deepEqual(await page.evaluate(() => window.__chromeState.pinnedIds), pinBefore);
+  // Filter: text narrows both blocks and the tab counts stay whole.
+  const search = page.locator('.dsr-ws-search input');
+  await search.fill('zzz-no-such-session');
   await settle(page);
-  const pinCount = await page.evaluate(function () { return window.__chromeState.pinnedIds.length; });
-  assert.equal(await page.locator('.dsr-ws-row').count(), pinCount);
+  assert.equal(await page.locator('.dsr-ws-row').count(), 0);
+  assert.match(await page.locator('.dsr-ws-empty').innerText(), /没有匹配的会话/);
+  await page.locator('.dsr-ws-search__clear').click();
+  await settle(page);
+  assert.equal(await page.locator('.dsr-ws-row').count(), dockIds.live.length + dockIds.pinned.length);
+  // State chips: "在跑" keeps only the live ones, "等你" only the blocked ones.
+  await page.getByRole('button', { name: '在跑', exact: true }).click();
+  await settle(page);
+  const running = await page.evaluate(() => window.__chromeState.entries.filter(e => e.running === true || e.status === 'tool').length);
+  assert.equal(await page.locator('.dsr-ws-row').count(), running);
+  await page.getByRole('button', { name: '全部', exact: true }).click();
+  await settle(page);
+  // Fold the live block away: the rows go, the second block stays.
+  await page.locator('.dsr-ws-grouphead__btn').first().click();
+  await settle(page);
+  assert.equal(await page.locator('.dsr-ws-row').count(), dockIds.pinned.length);
+  await page.locator('.dsr-ws-grouphead__btn').first().click();
+  await settle(page);
   await page.getByRole('tab', { name: /归档/ }).click();
   await settle(page);
   assert.equal(await page.locator('.dsr-ws-policy').count(), 1);
@@ -147,7 +182,7 @@ await withFixtureBrowser(async function ({ context }) {
   await page.locator('.dsr-ws-policy .dsr-ws-switch').first().click();
   await settle(page);
   assert.equal(await page.evaluate(function () { return window.__chromeState.archive.policy.enabled; }), false);
-  console.log('PASS dock: pinned rows, archive policy edits, archive list');
+  console.log('PASS dock: one sessions page, live over pinned under a rule, filter, chips, fold, archive policy');
 
   /* tree: per-round diff strip, expand a round, rewind confirmation */
   await open('mode=tree');
@@ -202,40 +237,6 @@ await withFixtureBrowser(async function ({ context }) {
   assert.equal(await page.locator('.dsr-ws-switch').count() >= 2, true);
   console.log('PASS settings: four tabs, split rows, archive policy');
 
-  /* switcher: a blurred sheet of cards, live first, then pinned */
-  await open('mode=switcher');
-  const cards = await page.evaluate(function () { return window.__chromeState.switcher.cards; });
-  assert.equal(await page.locator('.dsr-switcher__veil').count(), 1, 'the backdrop is its own layer so the page behind it blurs');
-  assert.equal(await page.locator('.dsr-scard').count(), cards.length);
-  // Left to right, top to bottom: every live card before the first pinned one.
-  const sections = await page.evaluate(function () {
-    return [...document.querySelectorAll('.dsr-scard')].map(function (node) { return node.dataset.pinned; });
-  });
-  assert.equal(sections.indexOf('true') < 0 || sections.lastIndexOf('false') < sections.indexOf('true'), true);
-  assert.equal(await page.locator('.dsr-scard__section').count(), 2, 'the grid is headed "active" then "pinned"');
-  // One highlight, and it follows the keyboard.
-  assert.equal(await page.locator('.dsr-scard.is-active').count(), 1);
-  const firstKey = await page.evaluate(function () { return window.__chromeState.switcher.cards[window.__chromeState.switcher.index].id; });
-  await page.keyboard.press('ArrowRight');
-  await settle(page);
-  const secondKey = await page.evaluate(function () { return window.__chromeState.switcher.cards[window.__chromeState.switcher.index].id; });
-  assert.notEqual(secondKey, firstKey, 'the arrow keys walk the cards');
-  assert.equal(await page.locator('.dsr-scard.is-active .dsr-scard__name').count(), 1);
-  // Only the title, the round's clock, the tokens and the rounds - plus the lamp.
-  const card = page.locator('.dsr-scard').first();
-  assert.equal(await card.locator('.dsr-scard__fact').count(), 3);
-  assert.equal(await card.locator('.dsr-scard__lamp').count(), 1);
-  assert.equal(await page.locator('.dsr-scard[data-ring="run"] .dsr-scard__lamp').count() > 0, true);
-  assert.equal(await page.locator('.dsr-scard[data-ring="stalled"]').count(), 1);
-  assert.equal(await page.locator('.dsr-scard[data-ring="review"]').count(), 1);
-  // A digit is a direct hit: the sheet closes and that session becomes current.
-  const third = cards[2].id;
-  await page.keyboard.press('3');
-  await settle(page);
-  assert.equal(await page.locator('.dsr-scard').count(), 0, 'picking a card closes the sheet');
-  assert.equal(await page.evaluate(function () { return window.__chromeState.currentId; }), third);
-  console.log('PASS switcher: blurred sheet, live-first order, one highlight, title/clock/tokens/rounds');
-
   /* pin button: one click keeps or drops the session you are in */
   await open('mode=pinfab');
   const fab = page.locator('.dsr-pinfab');
@@ -258,6 +259,46 @@ await withFixtureBrowser(async function ({ context }) {
   assert.equal(await page.locator('.dsr-pinfab').getAttribute('data-pinned'), startedPinned ? 'true' : 'false');
   assert.equal(await page.evaluate(function (id) { return window.__chromeState.pinnedIds.includes(id); }, current), startedPinned);
   console.log('PASS pin button: one click pins the current session, one click drops it');
+
+  /* quick open: one field over the page, ranked, keyboard-first */
+  await open('mode=palette');
+  assert.equal(await page.locator('.dsr-palette__panel').count(), 1);
+  // Every non-archived session is a candidate; the archived one is not.
+  const palettePlan = await page.evaluate(function () {
+    return {
+      live: window.__chromeState.entries.filter(e => !e.archived).map(e => e.title || e.id),
+      archived: window.__chromeState.entries.filter(e => e.archived).map(e => e.title || e.id),
+    };
+  });
+  assert.equal(await page.locator('.dsr-palette__row').count(), palettePlan.live.length);
+  const paletteBox = await page.locator('.dsr-palette__list').innerText();
+  for (const title of palettePlan.archived) assert.equal(paletteBox.includes(title), false, 'archived sessions stay out: ' + title);
+  // The first row is already highlighted, so Enter alone jumps somewhere.
+  assert.equal(await page.locator('.dsr-palette__row.is-active').count(), 1);
+  const first = await page.locator('.dsr-palette__row').first().innerText();
+  // A query taken from the fixture itself, so the check does not depend on
+  // which sessions that file happens to carry.
+  const probe = await page.evaluate(function () {
+    const entry = window.__chromeState.entries.find(item => !item.archived);
+    return String(entry.title || entry.id).slice(0, 2);
+  });
+  await page.locator('.dsr-palette input').fill(probe);
+  await settle(page);
+  const matches = await page.locator('.dsr-palette__row').count();
+  assert.ok(matches >= 1, 'querying ' + probe + ' finds at least one row');
+  assert.match(await page.locator('.dsr-palette__foot').innerText(), new RegExp(matches + ' 个匹配'));
+  // Arrow keys walk the list, Enter opens the highlighted row and closes the field.
+  await page.locator('.dsr-palette input').fill('');
+  await settle(page);
+  await page.locator('.dsr-palette input').press('ArrowDown');
+  await settle(page);
+  assert.equal(await page.locator('.dsr-palette__row').nth(1).getAttribute('data-active'), 'true');
+  await page.locator('.dsr-palette input').press('Enter');
+  await settle(page);
+  assert.equal(await page.locator('.dsr-palette').count(), 0, 'opening a session closes the palette');
+  const opened = await page.evaluate(function () { return window.__chromeState.currentId; });
+  assert.ok(typeof opened === 'string' && opened !== '');
+  console.log('PASS quick open: ranked rows without archives, arrows walk, Enter jumps and closes (' + first.trim().slice(0, 12) + '…)');
 
   /* session manager: radar is one section, relay is another */
   await open('mode=manager');
@@ -314,7 +355,7 @@ await withFixtureBrowser(async function ({ context }) {
 
   /* narrow viewport: nothing overflows sideways */
   await page.setViewportSize({ width: 390, height: 844 });
-  for (const query of ['mode=split', 'mode=tree', 'mode=rollback', 'mode=switcher', 'mode=relay', 'mode=pinfab']) {
+  for (const query of ['mode=split', 'mode=tree', 'mode=rollback', 'mode=palette', 'mode=relay', 'mode=pinfab']) {
     await open(query);
     assert.equal(await page.evaluate(function () { return document.documentElement.scrollWidth > window.innerWidth + 1; }), false, query + ' must not scroll sideways');
   }

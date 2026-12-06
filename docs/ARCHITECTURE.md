@@ -123,8 +123,8 @@ export function apply(ctx) { /* 注册两个 HTTP 路由 */ }
 
 1. `installRadarStyles()` —— 把两套 CSS 塞进 `<style data-plugin="dsh-session-manager">`；
 2. `new RadarController(ctx)` —— 建数据控制器，它立刻开始读 localStorage、拉会话列表；
-3. 往**插槽**里注册 10 个界面组件（下面 2.3 讲）；
-4. 注册 11 个快捷键命令；
+3. 往**插槽**里注册 11 个界面组件（下面 2.3 讲）；
+4. 注册 12 个快捷键命令；
 5. 往宿主的"工作区右键菜单"贡献一项"置顶工作区"；
 6. `ctx.effect(...)` 登记清理函数 —— 插件卸载或热重载时，把上面注册的一切反注册掉。
 
@@ -144,7 +144,7 @@ export function apply(ctx) { /* 注册两个 HTTP 路由 */ }
 | `shell.overlay` | `…dockfab` | `PinCurrentButton` | 右下角固定 / 取消固定当前会话按钮 |
 | `shell.overlay` | `…tabs` | `WorkspaceTabs` | 顶部标签栏 |
 | `shell.overlay` | `…rollback` | `RollbackDialog` | 回退确认对话框 |
-| `shell.overlay` | `…switcher` | `SessionSwitcher` | `Ctrl+Tab` 卡片切换器 |
+| `shell.overlay` | `…palette` | `SessionPalette` | `Ctrl+F` 悬浮搜索（未归档会话） |
 | `shell.overlay` | `…relay` | `RelayDialog` | 会话接力编辑器 |
 | `conversation.session.header.utilities` | `session-manager.split` | `SplitEntryButton` | 会话标题栏右侧的分屏图标 |
 | `sidebar.right.pane.tab` | `dsh-session-manager.tree` | `TreePanel` | 右侧栏的"会话树"页签 |
@@ -316,6 +316,14 @@ dsh.sessionRadar.v1.split           分屏布局（窗格 id、列数、比例�
 
 **`pins` 的保留规则**（1.8.1 修的一个坑）：固定列表是"读者的意图"，不是会话目录的投影。冷启动时 `syncRoster()` 拿到的是一份 `phase: 'pending'` 的空目录，用它裁剪 `pinOrder` 就等于每次重启把固定全清掉，下一次点固定还会把清空后的结果写回 storage。因此现在只有**`phase === 'ready' && 目录非空**的目录才会调 `retireMissingPins()` 淘汰它确实不再带的 id；归档不影响这份记录，只在 `buildSnapshot()` 里把 `entry.pinned` 投影成 false（取消归档后标签自己回来）。
 
+同一类坑在 1.9.0 又清了两处，规则可以记成一句话：**目录/归档集没到齐之前，任何"推导出来的真相"都不许覆盖存储里的记录。**
+
+| 位置 | 旧行为 | 现在的门 |
+| --- | --- | --- |
+| `ensureSplitSessions()` | 用空目录裁剪 `split.ids`，每次重启清空分屏，下一次 `persistSplit()` 把空布局写回 | `rosterPhase === 'ready' && rows.size > 0` 才裁剪 |
+| `reconcileArchiveStamps()` | 归档集还是空的时候就当成"全部被恢复"，删掉归档时间，下次又重打——归档永远到不了保留期 | `workspacePhase === 'ready'` 才动作；工作区订阅一落地就立刻对账 |
+| `syncRoster()` 的未读清理 | 加载中的空目录顺手删掉 `unread`，重启后"待验收"角标消失 | 只有 `phase === 'ready'` 才清 |
+
 **性能设计（这是本文件最值得学的部分）**
 
 - `publishSoon()` / `publish()` —— 发布**去抖**。多个数据源同时更新时只通知一次，避免一秒钟重渲染几十次；
@@ -368,16 +376,16 @@ dsh.sessionRadar.v1.split           分屏布局（窗格 id、列数、比例�
 
 ### 4.4 `src/workspace-ui.js` —— 窗口系统（2247 行）
 
-**定位**：浏览器式的窗口外壳 —— 顶部标签栏、右侧会话坞、分屏监控、`Ctrl+Tab` 切换器、回退对话框、归档设置。
+**定位**：浏览器式的窗口外壳 —— 顶部标签栏、右侧会话坞、分屏监控、`Ctrl+F` 悬浮搜索、回退对话框、归档设置。
 
 | 组件 | 作用 | 值得学的点 |
 | --- | --- | --- |
 | `WorkspaceTabs` | 顶部标签栏 | 拖动排序、中键取消、`+` 搜索固定 |
-| `SessionDock` / `PinCurrentButton` | 右侧会话坞 + 固定当前会话按钮 | 五页签（活跃 / 固定 / 分屏 / 接力 / 归档）图标化且计数只挂在当前页、拖动调宽度、页签选择记住；行首 3px 状态轨由 `wsRing(entry)` 决定（run / stalled / review / wait / idle），点行进会话、眼睛开详情；按钮单击切换固定，角标计数，灯点报告运行 / 待验收 |
+| `SessionDock` / `PinCurrentButton` | 右侧会话坞 + 固定当前会话按钮 | 四页签（会话 / 分屏 / 接力 / 归档），图标＋短标签＋各自计数、拖动调宽度（双击还原 352px）、`Esc` 收起、页签选择记住；会话页把活跃与固定放在一栏里，用 `.dsr-ws-grouphead.is-divider` 的横向分割线分开，活跃行按「等你 → 卡住 → 在跑 → 其余」排、固定行可拖动排序、同一会话只出现一次；顶部 `.dsr-ws-dock__filter`（搜索框＋四个状态片）；行首 3px 状态轨由 `wsRing(entry)` 决定（run / stalled / review / wait / idle），点行进会话、行尾三个图标是分屏 / 上锁 / 固定；按钮单击切换固定，角标计数，灯点报告运行 / 待验收 |
 | `SplitWorkspace` | 分屏面板主容器 | **只有 grid + 分隔条，没有任何头部 / 工具条 / 底栏**；列 / 行比例持久化、按可读宽度自动降列（`useBoardFit`）。管理动作（加格、换会话、换序、单屏、宽 / 高、移出、等宽、列数）全在会话坞「分屏」页签 |
 | `SplitPane` | 单个窗格 | 只渲染 `WsLiveConversation`（宿主内容），**不叠加任何自家 chrome**；`memo` + 标量 props；焦点与运行 / 卡住 / 等验收 / 待处理四个状态用伪元素细线画在边缘 |
 | `WsLiveConversation` | **窗格里的真会话** | 见下方专题 |
-| `SessionSwitcher` / `SwitcherClock` | `Ctrl+Tab` 卡片切换 | 毛玻璃 veil + 卡片交错入场、纯键盘驱动、只在打开时挂载；卡片左上角灯点 + 整圈状态环（run / stalled / review），数字键直接读本渲染的 `cardsRef` 而不是 controller |
+| `SessionPalette` | `Ctrl+F` 悬浮搜索 | 只有打开标志放在控制器里（`ui.paletteOpen`），输入与高亮行走组件本地 state，所以打字不会重新发布整个雷达；`paletteMatches()` / `paletteScore()` 是纯函数（标题前缀 0 / 标题 1 / 工作区 2 / 状态与当前动作 3 / 不匹配 -1），同分再按会话坞的 `wsTriage` 排；最多渲染 40 行，归档会话一律不参与 |
 | `WsRelayRow` / `RelayDialog` | 会话接力 | 每行一条接力；编辑器用 seed 派生表单，不靠 effect 填表 |
 | `RollbackDialog` | 回退对话框 | 先出计划再执行、文件回退要勾选 |
 | `SplitSettings` / `ArchiveSettings` | 设置页两组 | 表单 + 持久化 |
@@ -545,8 +553,8 @@ test/chrome-harness.html            一个自包含的 HTML（约 350 KB），�
 
 | 脚本 | 检查什么 |
 | --- | --- |
-| `verify-chrome.mjs` | 主验证：标签栏灯环、会话坞五页签、分屏（透明面板 + 分隔条拖拽 / 双击等宽、无面板 chrome）、设置、回退对话框、卡片切换器、固定当前会话按钮、会话管理器（雷达 / 接力分区）、接力、窄屏（`pnpm verify` 会跑它） |
-| `verify-switcher.mjs` | `Ctrl+Tab` 切换器的键盘走位、卡片点击、分屏只有分隔线的契约、坞内换会话与拖动换序 |
+| `verify-chrome.mjs` | 主验证：标签栏灯环、会话坞（合并后的会话页：分割线、去重、筛选、状态片、折叠）、分屏（透明面板 + 分隔条拖拽 / 双击等宽、无面板 chrome）、设置、回退对话框、卡片切换器、固定当前会话按钮、会话管理器（雷达 / 接力分区）、接力、窄屏（`pnpm verify` 会跑它） |
+| `verify-interactions.mjs` | `Ctrl+F` 悬浮搜索的键盘闭环（叫出、输入即筛、`Enter` 进入、`Esc` 取消）、分屏只有分隔线的契约、坞内换会话与拖动换序 |
 | `verify-tree-performance.mjs` | 1000 轮历史的增量挂载、浅色 / 深色 / 窄屏 |
 | `verify-diff-browser.mjs` | 逐文件 diff 的渲染 |
 | `perf-chrome.mjs` | 性能测量 |

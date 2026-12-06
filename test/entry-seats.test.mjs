@@ -120,7 +120,10 @@ function host(options = {}) {
       fork: function () { return Promise.resolve({ id: 'x' }); },
       delete: function () { return Promise.resolve(); },
     }, options.sessions),
-    workspaces: { list: observable({ ids: [], byId: {} }), refresh: function () { return Promise.resolve(); } },
+    workspaces: Object.assign({
+      list: observable({ ids: [], byId: {} }),
+      refresh: function () { return Promise.resolve(); },
+    }, options.workspaces),
     // A roster that carries rows queues a metadata read per row, so a test that
     // waits for the roster needs the namespace to answer.
     remote: options.remote !== undefined ? options.remote : undefined,
@@ -226,10 +229,10 @@ test('apply() seats both tree entries without the right Sidebar', { skip: !built
     'main#session-manager.split',
     'shell.overlay#session-manager.dock',
     'shell.overlay#session-manager.dockfab',
+    'shell.overlay#session-manager.palette',
     'shell.overlay#session-manager.relay',
     'shell.overlay#session-manager.rollback',
     'shell.overlay#session-manager.sessiondock',
-    'shell.overlay#session-manager.switcher',
     'shell.overlay#session-manager.tabs',
     'sidebar.panellist#session-manager',
   ]);
@@ -292,6 +295,7 @@ test('apply() declares a browser-legal binding for every shortcut', { skip: !bui
     mod.apply(scope.ctx);
     // Assert while the commands are live: disposing the scope unregisters them.
     assert.deepEqual(shortcuts.registered.map(function (command) { return command.id; }).sort(), [
+      'sessionRadar.palette',
       'sessionRadar.pane1',
       'sessionRadar.pane2',
       'sessionRadar.pane3',
@@ -302,7 +306,6 @@ test('apply() declares a browser-legal binding for every shortcut', { skip: !bui
       'sessionRadar.pinnedNext',
       'sessionRadar.pinnedPrev',
       'sessionRadar.split',
-      'sessionRadar.switcher',
       'sessionRadar.toggle',
     ]);
     for (const command of shortcuts.registered) {
@@ -312,8 +315,12 @@ test('apply() declares a browser-legal binding for every shortcut', { skip: !bui
       assert.ok(web.modifiers.length > 1, command.id + ' browser binding needs a second modifier');
       const desktop = command.defaults['desktop:windows'];
       assert.ok(desktop !== undefined && desktop.modifiers.length >= 1, command.id + ' needs a desktop binding');
-      assert.ok(desktop.code === 'Tab' ? desktop.modifiers.includes('ctrl') : desktop.modifiers.includes('alt'),
-        command.id + ' desktop binding uses a single held modifier');
+      if (command.id === 'sessionRadar.palette') {
+        // Ctrl+F: the find gesture, primary-only on purpose.
+        assert.deepEqual(desktop, { code: 'KeyF', modifiers: ['primary'] });
+      } else {
+        assert.ok(desktop.modifiers.includes('alt'), command.id + ' desktop binding holds Alt');
+      }
     }
     const pin = shortcuts.registered.find(function (command) { return command.id === 'sessionRadar.pinCurrent'; });
     assert.deepEqual(pin.defaults['desktop:windows'], { code: 'KeyP', modifiers: ['alt'] });
@@ -328,6 +335,7 @@ test('a host that refuses the browser binding still keeps the desktop shortcuts'
   try {
     mod.apply(scope.ctx);
     assert.deepEqual(shortcuts.registered.map(function (command) { return command.id; }).sort(), [
+      'sessionRadar.palette',
       'sessionRadar.pane1',
       'sessionRadar.pane2',
       'sessionRadar.pane3',
@@ -337,12 +345,17 @@ test('a host that refuses the browser binding still keeps the desktop shortcuts'
       'sessionRadar.pinCurrent',
       'sessionRadar.pinnedNext',
       'sessionRadar.pinnedPrev',
-      'sessionRadar.switcher',
+      'sessionRadar.split',
+      'sessionRadar.toggle',
     ]);
     for (const command of shortcuts.registered) {
       assert.equal(command.defaults['web:windows'], undefined);
       const modifiers = command.defaults['desktop:windows'].modifiers;
-      assert.deepEqual(modifiers, command.id === 'sessionRadar.switcher' ? ['ctrl'] : ['alt']);
+      // Ctrl+F is the one command whose desktop binding is not Alt-based.
+      const expected = command.id === 'sessionRadar.palette'
+        ? ['primary']
+        : command.id === 'sessionRadar.split' ? ['alt', 'shift'] : ['alt'];
+      assert.deepEqual(modifiers, expected, command.id + ' keeps its desktop-only binding');
     }
   } finally { scope.dispose(); }
 });
@@ -554,55 +567,6 @@ test('tail refresh fills a burst larger than its page instead of skipping rounds
 });
 
 
-test('the switcher floats what is running first, then the pinned sessions', function () {
-  const Controller = boot().__components.RadarController;
-  const controller = new Controller(host().ctx);
-  const now = Date.now();
-  const hour = 60 * 60 * 1000;
-  // Pinned (even if old), recently active, and one left alone for two days.
-  const rows = [
-    { id: 'pinB', running: false, title: '固定 B', updatedAt: now - 40 * hour },
-    { id: 'pinA', running: false, title: '固定 A', updatedAt: now - 50 * hour },
-    { id: 'fresh', running: false, title: '今天的', updatedAt: now - 2 * hour },
-    { id: 'run', running: true, title: '跑着的', updatedAt: now - 90 * hour },
-    { id: 'stale', running: false, title: '两天没动的', updatedAt: now - 48 * hour },
-  ];
-  for (const row of rows) {
-    controller.rows.set(row.id, row);
-    controller.ensureTelemetry(row);
-  }
-  controller.pinOrder = ['pinA', 'pinB'];
-  controller.pins = new Set(controller.pinOrder);
-  let opened = 0;
-  controller.openSession = function (id) { opened += 1; this.ui.selectedId = id; };
-  try {
-    controller.publish();
-    assert.equal(controller.switcher.open, false);
-    assert.equal(controller.stepSwitcher(1), true);
-    assert.deepEqual(controller.switcher.cards.map(function (card) { return card.id; }), ['run', 'pinA', 'pinB']);
-    assert.deepEqual(controller.switcher.cards.map(function (card) { return card.section; }), ['active', 'pinned', 'pinned']);
-    // A session that is not running and not pinned stays out of the quick
-    // switcher entirely, however recently it was touched.
-    assert.equal(controller.switcher.cards.some(function (card) { return card.id === 'stale'; }), false);
-    assert.equal(controller.switcher.cards.some(function (card) { return card.id === 'fresh'; }), false);
-    // Stepping walks the running session first, then crosses into the pinned ones.
-    assert.equal(controller.switcher.index, 0);
-    controller.advanceSwitcher(1);
-    assert.equal(controller.switcher.cards[controller.switcher.index].id, 'pinA');
-    assert.equal(controller.switcher.cards[controller.switcher.index].section, 'pinned');
-    controller.advanceSwitcher(1);
-    controller.advanceSwitcher(1);
-    assert.equal(controller.switcher.index, 0, 'wraps back to the running session');
-    assert.equal(controller.selectSwitcher('pinB'), true);
-    assert.equal(controller.commitSwitcher(), true);
-    assert.equal(opened, 1);
-    assert.equal(controller.ui.selectedId, 'pinB');
-    controller.stepSwitcher(1);
-    assert.equal(controller.cancelSwitcher(), true);
-    assert.equal(controller.switcher.open, false);
-    assert.equal(opened, 1);
-  } finally { controller.dispose(); }
-});
 
 test('a pane can be re-pointed at another session, which swaps instead of duplicating', function () {
   const Controller = boot().__components.RadarController;
@@ -739,10 +703,10 @@ test('a host without the workspace menu service still gets every other surface',
       'main#session-manager.split',
       'shell.overlay#session-manager.dock',
       'shell.overlay#session-manager.dockfab',
+      'shell.overlay#session-manager.palette',
       'shell.overlay#session-manager.relay',
       'shell.overlay#session-manager.rollback',
       'shell.overlay#session-manager.sessiondock',
-    'shell.overlay#session-manager.switcher',
       'shell.overlay#session-manager.tabs',
         'sidebar.panellist#session-manager',
     ]);
@@ -751,7 +715,7 @@ test('a host without the workspace menu service still gets every other surface',
 
 
 
-/* ---- workspace chrome: card switcher, rings, dock pages, relay editor ---- */
+/* ---- workspace chrome: rings, dock pages, relay editor, quick open ---- */
 
 /** Every element whose class list contains the given class token. */
 function byClass(node, token) {
@@ -768,7 +732,6 @@ function chromeSnapshot(over) {
     relays: [], relayJournal: [], relayCatalog: [], ringStallMs: 600000,
     prefs: {}, counts: {}, currentId: null,
     split: { open: false, view: false, ids: [], focusId: '', colRatios: [], rowRatios: [] },
-    switcher: { open: false, cards: [], index: 0 },
     ui: { dockTab: 'active', relayEditor: { open: false, seed: null } },
     tree: { sessionId: '', rounds: {} },
   }, over || {});
@@ -787,31 +750,6 @@ function chromeController(snapshot, extra) {
 }
 
 
-test('the switcher floats a veil of cards that say run, stalled and review', function () {
-  const parts = boot().__components;
-  const capturedAt = Date.now();
-  const cards = [
-    { id: 'a', title: '跑着的', section: 'active', active: true, ring: 'run', running: true, turnTimeMs: 65000, tokens: 1200, turns: 3, capturedAt: capturedAt },
-    { id: 'b', title: '卡住的', section: 'active', active: true, ring: 'stalled', running: true, turnTimeMs: 900000, tokens: 900, turns: 2, capturedAt: capturedAt },
-    { id: 'c', title: '等你验收', section: 'pinned', pinned: true, ring: 'review', running: false, turnTimeMs: 30000, tokens: 400, turns: 1, capturedAt: capturedAt },
-  ];
-  const controller = chromeController(chromeSnapshot({ switcher: { open: true, cards: cards, index: 0 } }));
-  const view = parts.SessionSwitcher({ controller: controller });
-  assert.equal(byClass(view, 'dsr-switcher__veil').length, 1);
-  const rendered = byClass(view, 'dsr-scard');
-  assert.equal(rendered.length, 3);
-  assert.deepEqual(rendered.map(function (card) { return card.props['data-ring']; }), ['run', 'stalled', 'review']);
-  assert.deepEqual(byClass(view, 'dsr-scard__lamp').map(function (lamp) { return lamp.props['data-ring']; }), ['run', 'stalled', 'review']);
-  assert.deepEqual(byClass(view, 'dsr-scard__section').map(treeText), ['正在活跃运行中 / 等你处理 / 等你验收', '已固定按标签栏顺序']);
-  assert.match(rendered[0].props.className, /is-active/);
-  const first = treeText(rendered[0]);
-  assert.match(first, /跑着的/);
-  // The clock is its own component: the tree carries the figure it was given.
-  const clocks = collect(rendered[0], function (node) { return node.type === parts.SwitcherClock; });
-  assert.equal(clocks.length, 1);
-  assert.equal(clocks[0].props.ms, 65000);
-  assert.equal(clocks[0].props.running, true);
-});
 
 
 test('the tab strip lights what runs and rings what waits for review', function () {
@@ -1008,7 +946,6 @@ test('the radar keeps no floating rail', function () {
       return {
         ui: { open: false, tab: 'live', query: '', selectedId: null, searchStatus: 'idle' },
         prefs: {}, entries: [], archivedEntries: [], counts: { active: 0, waiting: 0, unread: 0, pinned: 0 },
-        split: {}, switcher: { open: false, cards: [], index: 0 }, streaming: 'idle', phase: 'ready',
       };
     },
   };
@@ -1026,7 +963,7 @@ test('the split board lays out draggable dividers from the stored ratios', funct
       return {
         entries: entries, archivedEntries: [], pinnedIds: [], tree: { rounds: {} },
         split: { open: true, view: true, ids: ['a', 'b', 'c'], focusId: 'a', solo: '', columns: 3, colRatios: [0.6, 0.2, 0.2], rowRatios: [] },
-        prefs: {}, counts: {}, switcher: { open: false, cards: [], index: 0 },
+        prefs: {}, counts: {},
       };
     },
     noteSplitView: noop, focusPane: noop, addToSplit: noop, hideSplit: noop,
@@ -1294,4 +1231,227 @@ test('an archived session keeps its pin on disk and reads as unpinned', function
   } finally {
     controller.dispose();
   }
+});
+
+/* ---- stored bookkeeping survives a catalog that has not arrived ---------- */
+
+test('a cold start keeps the split layout while the catalog is still loading', async function () {
+  // The same trap the pins were rescued from in 1.8.1, one call further down:
+  // pruning the panes against an empty catalog threw the whole layout away, and
+  // the next save wrote the empty result back to disk.
+  const Controller = boot({
+    'dsh.sessionRadar.v1.split': JSON.stringify({ open: true, ids: ['a', 'b'], focusId: 'b', colRatios: [], rowRatios: [], spans: {} }),
+  }).__components.RadarController;
+  const roster = mutableObservable({ phase: 'pending', ids: [], byId: {} });
+  const controller = new Controller(host({ sessions: { list: roster }, remote: idleRemote }).ctx);
+  try {
+    assert.deepEqual(controller.split.ids, ['a', 'b'], 'an empty catalog drops no pane');
+    assert.equal(controller.split.open, true);
+    roster.set(rosterRows(['a', 'b', 'c']));
+    await settle();
+    assert.deepEqual(controller.split.ids, ['a', 'b'], 'both panes are still there once the catalog lands');
+    assert.equal(controller.split.focusId, 'b');
+    assert.deepEqual(JSON.parse(globalThis.localStorage.getItem('dsh.sessionRadar.v1.split')).ids, ['a', 'b']);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test('a loaded catalog still drops the pane whose session is gone', async function () {
+  const Controller = boot({
+    'dsh.sessionRadar.v1.split': JSON.stringify({ open: true, ids: ['gone', 'kept'], focusId: 'gone' }),
+  }).__components.RadarController;
+  const roster = mutableObservable({ phase: 'pending', ids: [], byId: {} });
+  const controller = new Controller(host({ sessions: { list: roster }, remote: idleRemote }).ctx);
+  try {
+    roster.set(rosterRows(['kept', 'other']));
+    await settle();
+    assert.deepEqual(controller.split.ids, ['kept'], 'only the deleted session loses its pane');
+    assert.equal(controller.split.focusId, 'kept');
+    assert.deepEqual(JSON.parse(globalThis.localStorage.getItem('dsh.sessionRadar.v1.split')).ids, ['kept']);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test('an archive stamp is not wiped by a workspace list that has not loaded', async function () {
+  const ninetyDaysAgo = Date.now() - 90 * 24 * 60 * 60 * 1000;
+  const Controller = boot({
+    'dsh.sessionRadar.v1.archive': JSON.stringify({ archivedAt: { a: ninetyDaysAgo }, protected: [], lastRun: null }),
+  }).__components.RadarController;
+  const roster = mutableObservable({ phase: 'pending', ids: [], byId: {} });
+  const workspaces = mutableObservable({ phase: 'pending', items: [], archivedSessionIds: [] });
+  const controller = new Controller(host({ sessions: { list: roster }, workspaces: { list: workspaces }, remote: idleRemote }).ctx);
+  try {
+    roster.set(rosterRows(['a', 'b']));
+    await settle();
+    // The catalog arrived before the archive set did: that is not proof of a
+    // restore, and dropping the stamp would restart a 30-day retention clock.
+    assert.equal(controller.archiveState.archivedAt.a, ninetyDaysAgo, 'the stamp survives');
+    workspaces.set({ phase: 'ready', items: [], archivedSessionIds: ['a'] });
+    await settle();
+    assert.equal(controller.archiveState.archivedAt.a, ninetyDaysAgo, 'a late-but-loaded archive set keeps the original date');
+    // Only a loaded set that no longer carries the session may retire it.
+    workspaces.set({ phase: 'ready', items: [], archivedSessionIds: [] });
+    await settle();
+    assert.equal(controller.archiveState.archivedAt.a, undefined, 'a restored session loses its stamp');
+  } finally {
+    controller.dispose();
+  }
+});
+
+test('a pending catalog keeps the unread badges it cannot see yet', async function () {
+  const stamp = Date.now() - 60 * 1000;
+  const Controller = boot({ 'dsh.sessionRadar.v1.unread': JSON.stringify({ a: stamp }) }).__components.RadarController;
+  const roster = mutableObservable({ phase: 'pending', ids: [], byId: {} });
+  const controller = new Controller(host({ sessions: { list: roster }, remote: idleRemote }).ctx);
+  try {
+    assert.deepEqual(Object.keys(controller.unread), ['a'], 'an empty catalog forgets nothing');
+    roster.set(rosterRows(['a']));
+    await settle();
+    const entry = controller.getSnapshot().entries.find(function (item) { return item.id === 'a'; });
+    assert.equal(entry.unread, true, 'the finished-but-unseen badge is still there');
+    assert.equal(JSON.parse(globalThis.localStorage.getItem('dsh.sessionRadar.v1.unread')).a, stamp);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test('the timer sweep keeps the pin record, the explicit archive drops it', async function () {
+  const Controller = boot().__components.RadarController;
+  const archived = [];
+  const controller = new Controller(host({
+    workspaces: {
+      list: observable({ phase: 'ready', ids: [], byId: {}, archivedSessionIds: [] }),
+      archiveSession: function (id) { archived.push(id); return Promise.resolve(); },
+      unarchiveSession: function () { return Promise.resolve(); },
+    },
+  }).ctx);
+  controller.rows = new Map([['a', { id: 'a', running: false, title: 'a', updatedAt: 1 }]]);
+  controller.ensureTelemetry(controller.rows.get('a'));
+  controller.pinOrder = ['a'];
+  controller.pins = new Set(controller.pinOrder);
+  try {
+    await controller.archiveSessions(['a'], { quiet: true, keepPins: true });
+    assert.deepEqual(archived, ['a']);
+    assert.deepEqual(controller.pinOrder, ['a'], 'an automatic archive keeps the reader bookkeeping');
+    assert.equal(controller.pins.has('a'), true);
+    // An explicit archive is the reader saying so: the pin goes with it.
+    await controller.archiveSessions(['a'], { quiet: true });
+    assert.deepEqual(controller.pinOrder, []);
+  } finally {
+    controller.dispose();
+  }
+});
+
+/* ---- quick open (Ctrl+F) -------------------------------------------------- */
+
+test('quick open ranks title hits above state hits and skips archived sessions', function () {
+  const { paletteMatches, paletteScore } = boot().__paletteHelpers;
+  const now = Date.now();
+  const entries = [
+    { id: 'fix-login', title: '修复登录', workspace: 'web-shell', running: false, status: 'idle', updatedAt: now - 5000 },
+    { id: 'doc', title: '整理文档', workspace: 'docs', running: false, status: 'idle', updatedAt: now },
+    { id: 'doing', title: '发布流水线', workspace: 'infra', running: true, status: 'running', lastAction: { detail: '修复构建脚本' }, updatedAt: now - 10 },
+    { id: 'archived', title: '修复旧版', archived: true, updatedAt: now },
+  ];
+  // A title hit beats an action hit; an archived session never competes.
+  assert.deepEqual(paletteMatches(entries, '修复').map(entry => entry.id), ['fix-login', 'doing']);
+  assert.equal(paletteScore(entries[0], '修复登录'), 0);
+  assert.equal(paletteScore(entries[1], '修复'), -1);
+  assert.equal(paletteScore(entries[2], '修复'), 3);
+  // No query lists the triage order: whoever is working first.
+  assert.deepEqual(paletteMatches(entries, '').map(entry => entry.id), ['doing', 'doc', 'fix-login']);
+  assert.deepEqual(paletteMatches([], 'x'), []);
+});
+
+test('the palette floats the matches, marks the highlighted one and counts them', function () {
+  const parts = boot().__components;
+  const now = Date.now();
+  const entries = [
+    { id: 'a', title: '重构登录', running: true, status: 'running', pinned: true, updatedAt: now },
+    { id: 'b', title: '归档了的', archived: true, updatedAt: now },
+  ];
+  const controller = chromeController(chromeSnapshot({
+    entries: entries,
+    archivedEntries: [entries[1]],
+    currentId: 'a',
+    ui: { dockTab: 'sessions', paletteOpen: true, relayEditor: { open: false, seed: null } },
+  }));
+  const view = parts.SessionPalette({ controller: controller });
+  const input = collect(view, function (node) { return node.type === 'input'; })[0];
+  assert.equal(input.props.placeholder, '搜索会话并跳转');
+  const rows = collect(view, function (node) { return Boolean(node.props) && node.props.role === 'option'; });
+  assert.deepEqual(rows.map(function (row) { return row.props['data-active']; }), ['true'], 'the first match is already highlighted');
+  assert.equal(byClass(rows[0], 'dsr-palette__tag').length, 2, 'pinned and current are both marked');
+  assert.match(treeText(view), /1 个匹配/);
+  // An empty catalog explains itself instead of showing an empty box.
+  const idle = parts.SessionPalette({ controller: chromeController(chromeSnapshot({
+    entries: [], archivedEntries: [],
+    ui: { dockTab: 'sessions', paletteOpen: true, relayEditor: { open: false, seed: null } },
+  })) });
+  assert.match(treeText(idle), /没有未归档的会话/);
+  assert.equal(collect(idle, function (node) { return Boolean(node.props) && node.props.role === 'option'; }).length, 0);
+});
+
+/* ---- the dock's one sessions page ---------------------------------------- */
+
+test('the dock lists live and pinned sessions on one page under a rule', function () {
+  const parts = boot().__components;
+  const now = Date.now();
+  const entries = [
+    { id: 'run-pin', title: '跑着而且固定', running: true, status: 'running', pinned: true, updatedAt: now - 1000 },
+    { id: 'wait', title: '等你审批', running: true, status: 'approval', updatedAt: now - 2000 },
+    { id: 'idle-pin', title: '闲着但固定', running: false, status: 'idle', pinned: true, updatedAt: now - 3000 },
+    { id: 'archived-pin', title: '归档了还留着固定记录', running: false, status: 'idle', archived: true, updatedAt: now - 4000 },
+  ];
+  const controller = chromeController(chromeSnapshot({
+    entries: entries,
+    pinnedIds: ['run-pin', 'idle-pin', 'archived-pin'],
+    archivedEntries: [entries[3]],
+    prefs: { dockOpen: true },
+    // A snapshot carried over from the two-page dock: it must land on the page
+    // its rows moved to instead of a dead tab.
+    ui: { dockTab: 'pinned', relayEditor: { open: false, seed: null } },
+  }));
+  const view = parts.SessionDock({ controller: controller });
+  const tabs = collect(view, function (node) { return Boolean(node.props) && node.props.role === 'tab'; });
+  assert.deepEqual(tabs.map(function (tab) { return treeText(tab); }), ['会话3', '分屏0', '接力0', '归档1']);
+  assert.equal(tabs[0].props['aria-selected'], true, 'the pinned page lands on 会话');
+  // Three row elements, in the live-then-pinned order: live two, pinned one, and
+  // the archived pin only in the archive page.
+  const rows = collect(view, function (node) { return node.type === parts.WsPinRow; });
+  assert.deepEqual(rows.map(function (row) { return row.props.entry.id; }), ['wait', 'run-pin', 'idle-pin']);
+  assert.deepEqual(rows.map(function (row) { return row.props.reorderable === false; }), [true, true, false],
+    'only the pinned rows are draggable');
+  assert.equal(rows.filter(function (row) { return row.props.entry.id === 'run-pin'; }).length, 1, 'a session that is both appears once');
+  const heads = collect(view, function (node) { return node.type === parts.WsGroupHead; })
+    .map(function (node) { return parts.WsGroupHead(node.props); });
+  assert.equal(heads.length, 2);
+  assert.match(treeText(heads[0]), /正在活跃2/);
+  assert.match(treeText(heads[1]), /已固定1/);
+  assert.match(heads[1].props.className, /is-divider/, 'the rule between the blocks is the pinned header');
+});
+
+test('the dock search and chips narrow the same list', function () {
+  const parts = boot().__components;
+  const now = Date.now();
+  const entries = [
+    { id: 'a', title: '重构登录', running: true, status: 'running', updatedAt: now },
+    { id: 'b', title: '整理文档', running: false, status: 'idle', pinned: true, unread: true, updatedAt: now - 10 },
+  ];
+  const controller = chromeController(chromeSnapshot({
+    entries: entries,
+    pinnedIds: ['b'],
+    prefs: { dockOpen: true },
+    ui: { dockTab: 'sessions', relayEditor: { open: false, seed: null } },
+  }));
+  const view = parts.SessionDock({ controller: controller });
+  const filter = byClass(view, 'dsr-ws-dock__filter');
+  assert.equal(filter.length, 1);
+  const input = collect(filter[0], function (node) { return node.type === 'input'; })[0];
+  assert.equal(input.props.placeholder, '筛选会话');
+  const scopes = byClass(view, 'dsr-ws-scope');
+  assert.deepEqual(scopes.map(treeText), ['全部', '在跑', '等你', '待看']);
+  assert.deepEqual(scopes.map(function (chip) { return chip.props['aria-pressed']; }), ['true', 'false', 'false', 'false']);
 });

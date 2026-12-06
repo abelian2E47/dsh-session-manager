@@ -3586,9 +3586,10 @@ function apply(ctx) {
   register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.dockfab' }, PinCurrentButton, function () { return { controller: controller }; });
   register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.tabs' }, WorkspaceTabs, function () { return { controller: controller }; });
   register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.rollback' }, RollbackDialog, function () { return { controller: controller }; });
-  // The Ctrl+Tab switcher: always mounted so it can own the key gesture, and it
-  // renders nothing at rest.
-  register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.switcher' }, SessionSwitcher, function () { return { controller: controller }; });
+  // Ctrl+F: one floating search field over every session that is not archived.
+  // Always mounted so the shortcut has somewhere to land; it renders nothing at
+  // rest.
+  register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.palette' }, SessionPalette, function () { return { controller: controller }; });
   // One visible way into the split board from inside a conversation, next to the
   // session title's own utilities; the tab strip and the dock carry the rest.
   register('conversation.session.header.utilities', { name: 'conversation.session.header.utilities', id: 'session-manager.split', order: 30 }, SplitEntryButton, function () { return { controller: controller }; });
@@ -3668,181 +3669,115 @@ function apply(ctx) {
   const shortcuts = ctx.get ? ctx.get('shortcuts') : undefined;
   if (shortcuts && shortcuts.register !== undefined) {
     let allRegistered = true;
-    try {
-      const dispose = shortcuts.register({
-        id: 'sessionRadar.toggle',
-        label: function () { return '切换会话雷达'; },
-        aliases: ['open session radar', 'toggle session radar'],
-        defaults: {
-          'desktop:windows': { code: 'KeyR', modifiers: ['alt'] },
-          'desktop:macos': { code: 'KeyR', modifiers: ['alt'] },
-          'desktop:linux': { code: 'KeyR', modifiers: ['alt'] },
-          'web:windows': { code: 'KeyR', modifiers: ['primary', 'alt', 'shift'] },
-          'web:macos': { code: 'KeyR', modifiers: ['primary', 'alt', 'shift'] },
-        },
-        regions: ['page', 'editable', 'terminal'],
-        modals: [],
-        resolve: function () { return { status: 'handled', run: function () { controller.toggle(); } }; },
-      });
-      disposers.push(dispose);
-    } catch (error) {
-      console.warn('[dsh-session-manager] shortcut registration failed:', error);
-      allRegistered = false;
-    }
-    const pinShortcuts = [
-      {
-        id: 'sessionRadar.pinnedNext', code: 'BracketRight',
-        label: '切换到下一个固定会话', aliases: ['next pinned session'],
-        run: function () { return controller.cyclePinned(1); },
-      },
-      {
-        id: 'sessionRadar.pinnedPrev', code: 'BracketLeft',
-        label: '切换到上一个固定会话', aliases: ['previous pinned session'],
-        run: function () { return controller.cyclePinned(-1); },
-      },
-      {
-        id: 'sessionRadar.pinCurrent', code: 'KeyP',
-        label: '固定或取消固定当前会话', aliases: ['pin current session', 'unpin current session'],
-        run: function () { return controller.togglePinnedCurrent(); },
-      },
-    ];
-    for (const spec of pinShortcuts) {
-      const declare = function (withWeb) {
-        const defaults = {
-          'desktop:windows': { code: spec.code, modifiers: ['alt'] },
-          'desktop:macos': { code: spec.code, modifiers: ['alt'] },
-          'desktop:linux': { code: spec.code, modifiers: ['alt'] },
-        };
-        // Alt alone is not a legal browser binding, and the host validates every declared
-        // runtime even when it runs the desktop one: an Alt-only web default makes
-        // register() throw on all hosts, so the command would vanish everywhere.
-        if (withWeb) {
-          defaults['web:windows'] = { code: spec.code, modifiers: ['primary', 'alt'] };
-          defaults['web:macos'] = { code: spec.code, modifiers: ['primary', 'alt'] };
-        }
-        return defaults;
-      };
-      const command = function (withWeb) {
-        return {
-          id: spec.id,
-          label: function () { return spec.label; },
-          aliases: spec.aliases,
-          defaults: declare(withWeb),
-          regions: ['page', 'editable'],
-          modals: [],
-          resolve: function () { return { status: 'handled', run: spec.run }; },
-        };
-      };
-      let dispose;
+    /**
+     * Register one command; if the host refuses it, retry with the desktop-only
+     * declaration. A host validates every runtime it is handed — even the ones
+     * it never runs — so an Alt-only browser binding throws for all of them and
+     * the whole command would silently disappear.
+     */
+    const register = function (build, label) {
       try {
-        dispose = shortcuts.register(command(true));
+        disposers.push(shortcuts.register(build(true)));
+        return true;
       } catch (error) {
         try {
-          dispose = shortcuts.register(command(false));
+          disposers.push(shortcuts.register(build(false)));
+          return true;
         } catch (retryError) {
-          console.warn('[dsh-session-manager] pinned shortcut registration failed:', spec.id, error, retryError);
+          console.warn('[dsh-session-manager] ' + label + ' shortcut registration failed:', error, retryError);
           allRegistered = false;
-          continue;
+          return false;
         }
       }
-      disposers.push(dispose);
+    };
+    /** Defaults for a command whose desktop binding is Alt+code. */
+    const altDefaults = function (code, desktopModifiers, webModifiers) {
+      const defaults = {
+        'desktop:windows': { code: code, modifiers: desktopModifiers },
+        'desktop:macos': { code: code, modifiers: desktopModifiers },
+        'desktop:linux': { code: code, modifiers: desktopModifiers },
+      };
+      if (webModifiers !== null) {
+        defaults['web:windows'] = { code: code, modifiers: webModifiers };
+        defaults['web:macos'] = { code: code, modifiers: webModifiers };
+      }
+      return defaults;
+    };
+    /** One shortcut spec, as the host wants it. */
+    const asCommand = function (spec, withWeb) {
+      return {
+        id: spec.id,
+        label: function () { return spec.label; },
+        aliases: spec.aliases,
+        defaults: altDefaults(spec.code, spec.desktopModifiers || ['alt'], withWeb ? spec.webModifiers : null),
+        regions: spec.regions || ['page', 'editable'],
+        modals: [],
+        resolve: spec.resolve,
+      };
+    };
+    register(function (withWeb) {
+      return asCommand({
+        id: 'sessionRadar.toggle', code: 'KeyR', webModifiers: ['primary', 'alt', 'shift'],
+        label: '切换会话雷达', aliases: ['open session radar', 'toggle session radar'],
+        regions: ['page', 'editable', 'terminal'],
+        resolve: function () { return { status: 'handled', run: function () { controller.toggle(); } }; },
+      }, withWeb);
+    }, 'radar');
+
+    for (const spec of [
+      {
+        id: 'sessionRadar.pinnedNext', code: 'BracketRight', webModifiers: ['primary', 'alt'],
+        label: '切换到下一个固定会话', aliases: ['next pinned session'],
+        resolve: function () { return { status: 'handled', run: function () { return controller.cyclePinned(1); } }; },
+      },
+      {
+        id: 'sessionRadar.pinnedPrev', code: 'BracketLeft', webModifiers: ['primary', 'alt'],
+        label: '切换到上一个固定会话', aliases: ['previous pinned session'],
+        resolve: function () { return { status: 'handled', run: function () { return controller.cyclePinned(-1); } }; },
+      },
+      {
+        id: 'sessionRadar.pinCurrent', code: 'KeyP', webModifiers: ['primary', 'alt'],
+        label: '固定或取消固定当前会话', aliases: ['pin current session', 'unpin current session'],
+        resolve: function () { return { status: 'handled', run: function () { return controller.togglePinnedCurrent(); } }; },
+      },
+      {
+        // Ctrl+F, the find gesture the reader already knows. The Web build's
+        // host refuses a bare primary binding, so the registered web default
+        // keeps Alt as well; the palette also listens for plain Ctrl+F itself,
+        // which is what the desktop app and the browser tab both deliver.
+        id: 'sessionRadar.palette', code: 'KeyF', desktopModifiers: ['primary'], webModifiers: ['primary', 'alt'],
+        label: '搜索并跳转到会话（Ctrl+F）', aliases: ['quick open session', 'search sessions', 'jump to session'],
+        regions: ['page', 'editable'],
+        resolve: function () { return { status: 'handled', run: function () { return controller.openPalette(); } }; },
+      },
+    ]) {
+      register(function (withWeb) { return asCommand(spec, withWeb); }, spec.id);
     }
     // Alt+1…6 jumps straight to the Nth split pane. The number is the pane's own
     // position on the board, so the gesture matches what the board shows.
     for (let slot = 1; slot <= 6; slot += 1) {
       const index = slot - 1;
-      const command = function (withWeb) {
-        const defaults = {
-          'desktop:windows': { code: 'Digit' + slot, modifiers: ['alt'] },
-          'desktop:macos': { code: 'Digit' + slot, modifiers: ['alt'] },
-          'desktop:linux': { code: 'Digit' + slot, modifiers: ['alt'] },
-        };
-        if (withWeb) {
-          defaults['web:windows'] = { code: 'Digit' + slot, modifiers: ['primary', 'alt'] };
-          defaults['web:macos'] = { code: 'Digit' + slot, modifiers: ['primary', 'alt'] };
-        }
-        return {
-          id: 'sessionRadar.pane' + slot,
-          label: function () { return '聚焦第 ' + slot + ' 个分屏窗格'; },
-          aliases: ['focus split pane ' + slot],
-          defaults,
-          regions: ['page', 'editable'],
-          modals: [],
+      register(function (withWeb) {
+        return asCommand({
+          id: 'sessionRadar.pane' + slot, code: 'Digit' + slot, webModifiers: ['primary', 'alt'],
+          label: '聚焦第 ' + slot + ' 个分屏窗格', aliases: ['focus split pane ' + slot],
           resolve: function () {
             const id = controller.splitIds()[index];
             if (id === undefined) return { status: 'ignored' };
             return { status: 'handled', run: function () { controller.focusPane(id); } };
           },
-        };
-      };
-      let dispose;
-      try {
-        dispose = shortcuts.register(command(true));
-      } catch (error) {
-        try {
-          dispose = shortcuts.register(command(false));
-        } catch (retryError) {
-          allRegistered = false;
-          continue;
-        }
-      }
-      disposers.push(dispose);
+        }, withWeb);
+      }, 'pane ' + slot);
     }
-    const splitCommand = {
-      id: 'sessionRadar.split',
-      label: function () { return '打开或收起分屏监控'; },
-      aliases: ['toggle split monitor', 'split sessions'],
-      defaults: {
-        'desktop:windows': { code: 'KeyS', modifiers: ['alt', 'shift'] },
-        'desktop:macos': { code: 'KeyS', modifiers: ['alt', 'shift'] },
-        'desktop:linux': { code: 'KeyS', modifiers: ['alt', 'shift'] },
-        'web:windows': { code: 'KeyS', modifiers: ['primary', 'alt', 'shift'] },
-        'web:macos': { code: 'KeyS', modifiers: ['primary', 'alt', 'shift'] },
-      },
-      regions: ['page', 'editable', 'terminal'],
-      modals: [],
-      resolve: function () { return { status: 'handled', run: function () { controller.toggleSplit(); } }; },
-    };
-    try {
-      disposers.push(shortcuts.register(splitCommand));
-    } catch (error) {
-      console.warn('[dsh-session-manager] split shortcut registration failed:', error);
-      allRegistered = false;
-    }
-    // Ctrl+Tab floats every active session. The overlay also listens for the
-    // gesture itself, so this binding is the discoverable half: it shows up in
-    // the host's shortcut list and survives a host that refuses Tab.
-    const switcherCommand = function (withWeb) {
-      const defaults = {
-        'desktop:windows': { code: 'Tab', modifiers: ['ctrl'] },
-        'desktop:macos': { code: 'Tab', modifiers: ['ctrl'] },
-        'desktop:linux': { code: 'Tab', modifiers: ['ctrl'] },
-      };
-      if (withWeb) {
-        // A browser refuses Tab on one modifier: primary+alt keeps it legal, and
-        // the overlay's own listener still catches the plain Ctrl+Tab gesture.
-        defaults['web:windows'] = { code: 'Tab', modifiers: ['primary', 'alt'] };
-        defaults['web:macos'] = { code: 'Tab', modifiers: ['primary', 'alt'] };
-      }
-      return {
-        id: 'sessionRadar.switcher',
-        label: function () { return '浮起所有活跃会话（Ctrl+Tab）'; },
-        aliases: ['session switcher', 'switch active sessions'],
-        defaults,
-        regions: ['page'],
-        modals: [],
-        resolve: function () { return { status: 'handled', run: function () { controller.stepSwitcher(1); } }; },
-      };
-    };
-    try {
-      disposers.push(shortcuts.register(switcherCommand(true)));
-    } catch (error) {
-      try {
-        disposers.push(shortcuts.register(switcherCommand(false)));
-      } catch (retryError) {
-        console.warn('[dsh-session-manager] switcher shortcut registration failed:', error, retryError);
-      }
-    }
+    register(function (withWeb) {
+      return asCommand({
+        id: 'sessionRadar.split', code: 'KeyS',
+        desktopModifiers: ['alt', 'shift'], webModifiers: ['primary', 'alt', 'shift'],
+        label: '打开或收起分屏监控', aliases: ['toggle split monitor', 'split sessions'],
+        regions: ['page', 'editable', 'terminal'],
+        resolve: function () { return { status: 'handled', run: function () { controller.toggleSplit(); } }; },
+      }, withWeb);
+    }, 'split');
     // Only claim host coverage when every command really registered: the in-page fallback
     // in Dock must stay armed while any of them is missing.
     controller.hasShortcut = allRegistered;

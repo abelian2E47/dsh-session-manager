@@ -1197,7 +1197,7 @@ html[data-omd-layout="glyph-motion"] .dsr-dock.dsr-dock button, html[data-omd-la
 }
 /* ---- hit areas: icon-sized controls that are comfortable to click ---------
    The board is a wall of small controls; none of them should be a 24px target.
-   Sizes live here so every surface (page, dock, split board, switcher) agrees. */
+   Sizes live here so every surface (page, dock, split board, palette) agrees. */
 .dsr-icon-btn { width: 34px; height: 34px; border-radius: 9px; }
 .dsr-card__headactions .dsr-icon-btn { width: 30px; height: 30px; border-radius: 8px; }
 .dsr-tab { height: 38px; display: inline-flex; align-items: center; gap: 7px; padding: 0 2px; }

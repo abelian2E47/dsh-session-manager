@@ -49,6 +49,8 @@ import {
   truncate,
   upsertDeliverable,
   planRevert,
+  collectRoundChanges,
+  toolChangeSummaries,
   splitColumns,
   normalizeSplitRatios,
   resizeSplitRatios,
@@ -959,6 +961,64 @@ test('delete candidates need an archive stamp older than the retention window', 
   const entries = [{ id: 'old' }, { id: 'new' }, { id: 'protected' }];
   const stamps = { old, new: now - 1000, protected: old };
   assert.deepEqual(deleteCandidates(entries, stamps, { deleteAfterDays: 30 }, now, { protected: ['protected'] }).map(entry => entry.id), ['old']);
+  // An archived row always projects pinned:false, so the purge rule has to read
+  // the stored pin list to honour "固定会话自动受保护".
+  const pinnedRows = [{ id: 'pinned-away' }, { id: 'plain' }];
+  const pinnedStamps = { 'pinned-away': old, plain: old };
+  assert.deepEqual(deleteCandidates(pinnedRows, pinnedStamps, { deleteAfterDays: 30 }, now, { pinned: ['pinned-away'] }).map(entry => entry.id), ['plain']);
+});
+
+test('an apply_patch round shows its files and inverts to a real edit', () => {
+  // apply_patch carries its paths inside the patch body, so a path gate dropped
+  // the whole call: the round reported no changed files and the rewind dialog
+  // claimed there was nothing to put back.
+  const update = [
+    '*** Begin Patch',
+    '*** Update File: src/a.txt',
+    '@@ -1 +1 @@',
+    '-old line',
+    '+new line',
+    '*** End Patch',
+  ].join('\n');
+  const args = JSON.stringify({ patch: update });
+  assert.deepEqual(toolChangeSummaries('apply_patch', args), [
+    { tool: 'apply_patch', path: 'src/a.txt', kind: 'patch', added: 1, removed: 1 },
+  ]);
+  const records = [
+    { type: 'tool/call', seq: 1, data: { name: 'read_file', callId: 'c0', arguments: JSON.stringify({ path: 'src/a.txt' }) } },
+    { type: 'tool/result', seq: 2, data: { callId: 'c0', message: { content: [{ type: 'text', text: '<content>\n1: old line\n(End of file - total 1 lines)\n</content>' }] } } },
+    { type: 'tool/call', seq: 3, data: { name: 'apply_patch', callId: 'c1', arguments: args } },
+    { type: 'tool/result', seq: 4, data: { callId: 'c1', message: { content: [{ type: 'text', text: 'Done!' }] } } },
+  ];
+  const log = collectRoundChanges(records, { turn: 1 });
+  assert.equal(log.changes.length, 1);
+  const change = log.changes[0];
+  assert.equal(change.path, 'src/a.txt');
+  assert.equal(change.kind, 'patch');
+  assert.equal(change.invertible, true);
+  assert.deepEqual(change.invert, { kind: 'replace', path: 'src/a.txt', find: 'new line', replace: 'old line', all: false });
+  assert.deepEqual(planRevert([{ index: 1, lastSeq: 0 }, { index: 2, lastSeq: 99 }], log.changes, 1).ops.map(op => op.path), ['src/a.txt']);
+
+  // A created file inverts to its removal, and its content still shows up even
+  // though an add block has no `@@` marker of its own.
+  const add = ['*** Begin Patch', '*** Add File: src/new.txt', '+first', '+second', '*** End Patch'].join('\n');
+  assert.deepEqual(toolChangeSummaries('apply_patch', JSON.stringify({ patch: add })), [
+    { tool: 'apply_patch', path: 'src/new.txt', kind: 'add', added: 2, removed: 0 },
+  ]);
+  const created = collectRoundChanges([
+    { type: 'tool/call', seq: 1, data: { name: 'apply_patch', callId: 'c1', arguments: JSON.stringify({ patch: add }) } },
+    { type: 'tool/result', seq: 2, data: { callId: 'c1', message: { content: [{ type: 'text', text: 'Done!' }] } } },
+  ], { turn: 1 });
+  assert.equal(created.changes.length, 1);
+  assert.equal(created.changes[0].newText, 'first\nsecond');
+  assert.deepEqual(created.changes[0].invert, { kind: 'delete-file', path: 'src/new.txt' });
+});
+
+test('a token count just under a million does not read as 1000k', () => {
+  assert.equal(formatTokens(999_499), '999k');
+  assert.equal(formatTokens(999_500), '1M');
+  assert.equal(formatTokens(999_999), '1M');
+  assert.equal(formatTokens(1_000_000), '1M');
 });
 
 test('a rewind plan inverts only changes after the chosen round, newest first', () => {
