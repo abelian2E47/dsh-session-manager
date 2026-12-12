@@ -1346,23 +1346,65 @@ test('the timer sweep keeps the pin record, the explicit archive drops it', asyn
 
 /* ---- quick open (Ctrl+F) -------------------------------------------------- */
 
-test('quick open ranks title hits above state hits and skips archived sessions', function () {
-  const { paletteMatches, paletteScore } = boot().__paletteHelpers;
+test('quick open ranks exact hits above fuzzy ones and skips archived sessions', function () {
+  const { paletteMatches, paletteScore, fuzzyHit } = boot().__paletteHelpers;
   const now = Date.now();
   const entries = [
     { id: 'fix-login', title: '修复登录', workspace: 'web-shell', running: false, status: 'idle', updatedAt: now - 5000 },
     { id: 'doc', title: '整理文档', workspace: 'docs', running: false, status: 'idle', updatedAt: now },
     { id: 'doing', title: '发布流水线', workspace: 'infra', running: true, status: 'running', lastAction: { detail: '修复构建脚本' }, updatedAt: now - 10 },
+    { id: 'fuzzy', title: '回归登录页', workspace: 'qa', running: false, status: 'idle', updatedAt: now - 20 },
     { id: 'archived', title: '修复旧版', archived: true, updatedAt: now },
   ];
   // A title hit beats an action hit; an archived session never competes.
   assert.deepEqual(paletteMatches(entries, '修复').map(entry => entry.id), ['fix-login', 'doing']);
-  assert.equal(paletteScore(entries[0], '修复登录'), 0);
+  assert.equal(paletteScore(entries[0], '修复登录'), 0, 'a title prefix costs nothing');
   assert.equal(paletteScore(entries[1], '修复'), -1);
-  assert.equal(paletteScore(entries[2], '修复'), 3);
-  // No query lists the triage order: whoever is working first.
-  assert.deepEqual(paletteMatches(entries, '').map(entry => entry.id), ['doing', 'doc', 'fix-login']);
+  assert.equal(paletteScore(entries[2], '修复'), 6, 'a prefix inside the action pays its field weight');
+  // Fuzzy: an exact substring costs less than a subsequence, and the gaps in
+  // the subsequence are what it pays for.
+  assert.equal(fuzzyHit('登录', '回归登录页'), 2);
+  assert.equal(fuzzyHit('归页', '回归登录页'), 22, 'a real subsequence pays one point per skipped character');
+  assert.equal(fuzzyHit('归页', '登录页'), -1, 'a missing character is not a match');
+  assert.equal(fuzzyHit('文', '整理文档'), 2, 'a one-letter needle only matches literally');
+  assert.deepEqual(paletteMatches(entries, '归页').map(entry => entry.id), ['fuzzy']);
+  assert.equal(paletteScore(entries[3], '登录'), 2);
+  assert.equal(paletteScore(entries[3], '归页'), 22);
+  assert.ok(paletteScore(entries[3], '登录') < paletteScore(entries[3], '归页'), 'exact beats fuzzy');
+  assert.deepEqual(paletteMatches(entries, '登录').map(entry => entry.id), ['fuzzy', 'fix-login']);
+  // Words are AND-ed: every word has to land somewhere.
+  assert.deepEqual(paletteMatches(entries, '文档 整理').map(entry => entry.id), ['doc']);
+  assert.deepEqual(paletteMatches(entries, '文档 流水线'), []);
+  // No query lists the triage order: whoever is working first, then recency.
+  assert.deepEqual(paletteMatches(entries, '').map(entry => entry.id), ['doing', 'doc', 'fuzzy', 'fix-login']);
   assert.deepEqual(paletteMatches([], 'x'), []);
+});
+
+test('quick open narrows to one workspace with @, fuzzily and by prefix', function () {
+  const { paletteMatches, paletteQueryOf, paletteWorkspaces } = boot().__paletteHelpers;
+  const now = Date.now();
+  const entries = [
+    { id: 'a', title: '修登录页', workspace: 'dsh-dev', running: false, status: 'idle', updatedAt: now },
+    { id: 'b', title: '补单测', workspace: 'dsh-dev', running: false, status: 'idle', updatedAt: now - 10 },
+    { id: 'c', title: '修构建', workspace: 'web-shell', running: true, status: 'running', updatedAt: now - 20 },
+    { id: 'd', title: '无归属', workspace: '', running: false, status: 'idle', updatedAt: now - 30 },
+    { id: 'e', title: '归档的', workspace: 'dsh-dev', archived: true, updatedAt: now },
+  ];
+  // @scoped: only that workspace, newest first inside it.
+  assert.deepEqual(paletteMatches(entries, '@dsh-dev').map(entry => entry.id), ['a', 'b']);
+  assert.deepEqual(paletteMatches(entries, '@dsh-dev 修').map(entry => entry.id), ['a']);
+  assert.deepEqual(paletteMatches(entries, '@web-shell').map(entry => entry.id), ['c']);
+  // The scope itself is fuzzy, so a typed prefix already narrows the list.
+  assert.deepEqual(paletteMatches(entries, '@dsh').map(entry => entry.id), ['a', 'b']);
+  assert.deepEqual(paletteMatches(entries, '@nope 修'), []);
+  // A scope never leaks the workspace into the words: the words search the
+  // title / state / action only.
+  assert.deepEqual(paletteMatches(entries, '@dsh-dev 构建'), []);
+  // The picker offers the workspaces that still hold sessions, busiest first.
+  assert.deepEqual(paletteWorkspaces(entries), [{ name: 'dsh-dev', count: 2 }, { name: 'web-shell', count: 1 }]);
+  assert.deepEqual(paletteQueryOf('@dsh'), { scope: 'dsh', typed: '', completing: true });
+  assert.deepEqual(paletteQueryOf('@dsh-dev 修 登录'), { scope: 'dsh-dev', typed: '修 登录', completing: false });
+  assert.deepEqual(paletteQueryOf('修 登录'), { scope: '', typed: '修 登录', completing: false });
 });
 
 test('the palette floats the matches, marks the highlighted one and counts them', function () {
@@ -1380,7 +1422,7 @@ test('the palette floats the matches, marks the highlighted one and counts them'
   }));
   const view = parts.SessionPalette({ controller: controller });
   const input = collect(view, function (node) { return node.type === 'input'; })[0];
-  assert.equal(input.props.placeholder, '搜索会话并跳转');
+  assert.match(input.props.placeholder, /@工作区/);
   const rows = collect(view, function (node) { return Boolean(node.props) && node.props.role === 'option'; });
   assert.deepEqual(rows.map(function (row) { return row.props['data-active']; }), ['true'], 'the first match is already highlighted');
   assert.equal(byClass(rows[0], 'dsr-palette__tag').length, 2, 'pinned and current are both marked');

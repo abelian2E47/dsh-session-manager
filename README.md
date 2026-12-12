@@ -13,7 +13,7 @@
 - **顶部标签栏**：把你在盯的会话排成浏览器标签——**正在运行 / 等你处理 / 等你验收的会话自动上栏**，再往后是你固定的那些。每枚标签带一圈状态灯：运行中亮绿灯、工具调用超过 10 分钟转红灯、跑完还没看过的整圈淡黄并挂一个点；运行中的标签左侧是呼吸灯而不是静态圆点。固定的标签可以拖动换顺序、中键或 × 取消固定（活跃自动上栏的没有关闭键），`+` 搜索并固定新会话，右侧图标分别打开分屏和会话坞（会话树在右侧栏自己的标签里）。整条栏是 `-webkit-app-region: drag`，桌面版可以拖窗口。
 - **右侧会话坞**：会话 / 分屏 / 接力 / 归档四个页签，可拖动左缘调宽度（双击恢复 352px），页签选择会记住，页签只用图标加短标签、计数挂在每个页签上，`Esc` 直接收起。**会话页把「正在跑」和「固定」放在同一栏里**：上面一段是正在跑 / 等你的会话（不用先固定，**点一行就进入那个会话**），中间一条横向分割线，下面一段是剩下的固定会话；同时既是活跃又是固定的会话只出现一次。页签顶部一条筛选：搜索框（回车进入第一个匹配）+ 全部 / 在跑 / 等你 / 待看四个状态片，两段各自可折叠。行首一条 3px 状态轨——运行绿、卡住红、等验收淡黄、等你处理橙，八行也一眼扫得完，行尾三个图标是上分屏 / 上锁 / 固定；固定段内的行可以拖动排序。分屏页签控制列数与每个窗格的会话，另有「铺满活跃」把正在跑和已固定的会话依次铺进空窗格；接力页签编排「这一轮跑完之后下一棒交给谁」；归档页签放着自动归档策略和已归档列表（恢复、上锁、永久删除）。
 - **分屏**：最多 6 个会话并排，**只加分割线、不套新界面**：每格就是宿主原本的会话界面（`conversation.content` 工厂 + 独立的 SessionProvider），输入框、审批、流式输出、壁纸全都在；管理动作在会话坞的「分屏」页签，屏幕上不多一个按钮。点击窗格即聚焦，聚焦窗格有强调描边和左上角序号；`Alt` + `1–6` 直达，`Alt` + `[` `]` 前后切换。**布局自己调**：拖动窗格之间的分隔条改列宽 / 行高（方向键微调、双击恢复等宽），比例随分屏一起记住；列宽有可读下限，窗口不够宽时自动减少列数、把窗格往下排，而不是挤成一条。分屏**不再折叠左侧会话栏**，也不另开一层工作区：新分栏就开在右边，左栏照旧可用。
-- **`Ctrl`+`F` 悬浮搜索**：一个浮在页面上的搜索框，列出**所有未归档的会话**（归档的不参与），按「标题前缀 → 标题包含 → 工作区 → 当前状态 / 正在做的事」排序，同一档里再按「等你处理 → 卡住 → 在跑 → 最近活动」排——所以一打开，最可能要的那一行已经高亮。输入即筛，`↑` `↓` 走位、`Enter` 进入（分屏开着且它在分屏里就聚焦那一格），`Esc` 或点背景关掉；行上带着状态轨、固定与「当前」标记，最多渲染 40 行，底栏报出总匹配数。顶部标签栏右侧的放大镜是同一个入口。
+- **`Ctrl`+`F` 悬浮搜索**：一个浮在页面上的搜索框，列出**所有未归档的会话**（归档的不参与）。匹配是**模糊**的：标题前缀 → 词首 → 包含 → 子序列（跳字也算，按跳过多少扣分），再按字段加权（标题 < 工作区 < 状态 < 正在做的事），同一档里再按「等你处理 → 卡住 → 在跑 → 最近活动」排——所以一打开，最可能要的那一行已经高亮。空格分开的多个词是**与**关系，越打越窄。输入 `@` 就变成**工作区选择器**：列出还有会话的工作区（带数量，`Tab` 补全第一个），选定后只在这一栏里搜（`@dsh-dev 雷达`），`@` 后面的工作区名本身也支持模糊（`@dsh` 就能落到 `dsh-dev`）。`↑` `↓` 走位、`Enter` 进入（分屏开着且它在分屏里就聚焦那一格），`Esc` 或点背景关掉；行上带着状态轨、固定与「当前」标记，最多渲染 40 行，底栏报出总匹配数与当前 `@` 范围。顶部标签栏右侧的放大镜是同一个入口。
 - **固定当前会话按钮**：右下角一枚小按钮，点一下就固定（再点取消）你正在看的会话——全屏会话里顶端标签栏够不到时最有用；旁边的小角标是固定总数，灯光表示固定会话里有没有在跑的、有没有等你验收的。设置里可以关掉。
 - **会话接力**：编排「A 跑完 → 自动给 A 或 B 发下一轮」。可以写死提示词，也可以让上一轮的模型按你给的规范代写；还能指定下一棒用的模型与思考强度，支持只在跑完之后触发或等你验收之后触发，可以只跑一次。
 - **会话树**：右侧栏里的面板，这一支的每一轮都在——你的指令一行、AI 的回复一行、这一轮的摘要一行。每轮自带 **diff 条**：`+新增 / −删除 / 文件数` 的总量，加最多三个文件的小标签，点开就是逐文件的行级差异（本地解析，缺少行级数据时向宿主的 `api/changes.diff` 读取）。从某轮分出去的新分支挂回那一轮下面，面包屑显示从最早祖先到当前会话的路径。**子代理在独立分区**：树底「子代理工作轨迹」把子代理会话单独折叠列出（标着从哪个会话、第几轮派出），不混进普通分支；旁边的「显示」勾选框可以整套关掉，偏好会记住。
@@ -25,14 +25,19 @@
 
 ### 悬浮搜索（Ctrl+F）
 
-`Ctrl`+`F`（macOS 上是 `⌘F`）在任何页面都能叫出一条搜索框，直接打字：候选是**所有未归档的会话**，按「标题前缀 → 标题包含 → 工作区 → 当前状态 / 正在做的事」排序，同档再按「等你处理 → 卡住 → 在跑 → 最近活动」排，所以一打开最可能要的那一行已经高亮，直接 `Enter` 就进去了。
+`Ctrl`+`F`（macOS 上是 `⌘F`）在任何页面都能叫出一条搜索框，直接打字：候选是**所有未归档的会话**。
 
+**匹配是模糊的**：标题前缀最靠前，其次是词首、包含，最后是**子序列**——`雷插` 能命中「会话雷达插件开发」，跳过几个字就多付几分，所以精确的永远排在瞎猜的前面。字段也有权重：标题 < 工作区 < 状态 < 正在做的事；命中的若是「正在做的事」，那一行会把这句显示出来，省得你猜它凭什么被选中。空格分开的多个词是与关系：`归 补写` 只会留下同时含这两段的那一条。
+
+- `@` 进入**工作区模式**：输入 `@` 立刻列出还有会话的工作区与各自数量，`Tab` 补全第一个，回车前就能看到范围（`@dsh-dev 雷达`）；`@` 后面的名字同样模糊（`@dsh` → `dsh-dev`）；
 - `↑` `↓` 走位，`Enter` 进入，`Esc` 或点背景关掉；
 - 分屏开着、目标又在分屏里时，进入会聚焦那一格而不是退出分屏；
 - 行上带状态轨（运行绿 / 卡住红 / 等验收淡黄 / 等你处理橙）与「已固定」「当前」标记，最多渲染 40 行，底栏报出总匹配数；
 - 顶部标签栏右侧的放大镜是同一个入口；这条手势由界面自己接管，所以浏览器自带的页内查找在这个应用里让位给会话搜索。
 
 ![悬浮搜索](docs/screenshots/session-palette.png)
+
+![按工作区搜索](docs/screenshots/session-palette-scoped.png)
 
 ### 分屏怎么用
 
@@ -113,6 +118,12 @@
 还能指定下一棒用哪个模型 / 思考强度（服务商 → 模型 → 强度三级联动，留空就沿用原设置）、只跑一次、随时停用。提示词里可以用 `{title}` `{turn}` `{summary}` `{workspace}` 占位符。每行有「立即跑一次」可以不等前面就先试一枪，页签底部保留最近几次执行的结果，失败会写明原因。
 
 ### 更新日志
+
+**1.9.1 — 搜索能猜词了，还能按工作区搜**
+
+- **模糊搜索**：不再只认字面子串。标题前缀 → 词首 → 包含 → 子序列（`雷插` 命中「会话雷达插件开发」），跳过几个字多付几分，所以精确命中的永远排前面；字段也加权（标题 < 工作区 < 状态 < 正在做的事），空格分开的多个词是与关系。
+- **`@工作区` 搜索**：输入 `@` 直接变成工作区选择器——列出还有会话的工作区及其数量，`Tab` 补全第一个，选定后只在这一栏里搜（`@dsh-dev 雷达`）；范围本身就是模糊的（`@dsh` → `dsh-dev`），底栏会挂着当前 `@` 范围与匹配数。
+- 行上的解释更准：只有当词真的没落在标题里时，副行才改显示状态 / 正在做的事（以前靠分数阈值判断，模糊匹配一进来就会误判）。
 
 **1.9.0 — 会话坞合并成一栏 · 修一批久藏的问题 · 新顺手动作**
 
@@ -338,13 +349,18 @@ Everything is stored in the browser's `localStorage` under `dsh.sessionRadar.v1.
 
 ### Changelog
 
+**1.9.1 — the search guesses, and takes a workspace**
+
+- **Fuzzy matching**: prefix, then word start, then substring, then subsequence (`雷插` finds 会话雷达插件开发), with a per-skipped-character penalty so exact hits stay on top; per-field weighting (title, workspace, status, current action) and space-separated words AND-ed together.
+- **`@workspace`**: typing `@` turns the field into a workspace picker with per-workspace counts, `Tab` completes the first one, and everything after the scope searches inside it (`@dsh-dev 雷达`). The scope is fuzzy too (`@dsh` finds `dsh-dev`) and the footer keeps showing it.
+- The row's explanation is accurate now: it falls back to the state / current action only when no word landed in the title.
 **1.9.0 — one dock column, a batch of old bugs, a few new gestures**
 
 - **Live and pinned share one page**: five dock tabs became four (sessions / split / relay / archive). The sessions page lists what is live on top, a full-width rule, then the rest of the pin order; a session that is both appears once. A stored `active` / `pinned` tab opens the sessions page instead of a dead one.
 - **Filter and fold**: a search box (title, workspace, state or current action; Enter opens the first match) and four state chips (all / running / waiting / unseen); both blocks fold from their headers and the counts follow the filter. The live block now sorts blocking-first, then stalled, then working, then the rest.
-- **Quick open (`Ctrl`+`F`)**: one floating search field over the page. It lists every session that is **not archived**, ranked title-prefix first, then title, workspace, and finally the state or the action it is running; ties fall back to the dock's triage order, so the row you most likely meant is already highlighted. `↑` `↓` walk, `Enter` jumps (and focuses the matching pane when the split board has it), `Esc` or a click on the backdrop closes it. Rows carry the state rail plus pinned/current tags; at most 40 render and the footer reports the full count. The field owns the gesture itself, so the browser's own find-in-page steps aside inside this app; the tab strip's magnifier opens the same field.
+- **Quick open (`Ctrl`+`F`)**: one floating search field over the page. It lists every session that is **not archived** and matches **fuzzily** — title prefix first, then a word start, a substring, and finally a subsequence (skipped characters cost points, so an exact hit always wins), weighted by field (title, then workspace, status, current action); words separated by spaces are AND-ed. Typing `@` turns the field into a workspace picker: it offers the workspaces that still hold sessions with their counts, `Tab` completes the first, and everything after the scope searches inside it (`@dsh-dev 雷达`) — the scope name is fuzzy too, so `@dsh` finds `dsh-dev`. Ties fall back to the dock's triage order, so the row you most likely meant is already highlighted. `↑` `↓` walk, `Enter` jumps (and focuses the matching pane when the split board has it), `Esc` or a click on the backdrop closes it. Rows carry the state rail plus pinned/current tags; at most 40 render and the footer reports the full count. The field owns the gesture itself, so the browser's own find-in-page steps aside inside this app; the tab strip's magnifier opens the same field.
 - **"Fill"**: one click on the split tab drops every live and pinned session into the empty panes (up to six).
-- **Quick open (`Ctrl`+`F`)**: a floating field that searches every non-archived session — title prefix first, then title, workspace, state and current action — and jumps to the highlighted row with Enter.
+- **Quick open (`Ctrl`+`F`)**: a floating field that searches every non-archived session — fuzzily (prefix, word start, substring, subsequence) with per-field weighting — and jumps to the highlighted row with Enter. `@workspace` narrows to one workspace, with `Tab` completing the picker.
 - **The `Ctrl`+`Tab` card sheet is gone**: once the dock merged live and pinned into one page, the sheet was a second way to draw the same question. Its overlay, cards and shortcut are removed and `Ctrl`+`Tab` goes back to the host; searching sessions is `Ctrl`+`F`.
 - **`Esc` closes the dock**; double-clicking its left edge restores the 352px width.
 - **The split layout survives a restart**: the stored panes were pruned against an empty catalog during boot, so every restart emptied the board and the next save wrote the empty layout back — the 1.8.1 pin bug, one call further down. Only a loaded, non-empty catalog may prune now.

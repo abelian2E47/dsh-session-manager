@@ -385,7 +385,7 @@ dsh.sessionRadar.v1.split           分屏布局（窗格 id、列数、比例�
 | `SplitWorkspace` | 分屏面板主容器 | **只有 grid + 分隔条，没有任何头部 / 工具条 / 底栏**；列 / 行比例持久化、按可读宽度自动降列（`useBoardFit`）。管理动作（加格、换会话、换序、单屏、宽 / 高、移出、等宽、列数）全在会话坞「分屏」页签 |
 | `SplitPane` | 单个窗格 | 只渲染 `WsLiveConversation`（宿主内容），**不叠加任何自家 chrome**；`memo` + 标量 props；焦点与运行 / 卡住 / 等验收 / 待处理四个状态用伪元素细线画在边缘 |
 | `WsLiveConversation` | **窗格里的真会话** | 见下方专题 |
-| `SessionPalette` | `Ctrl+F` 悬浮搜索 | 只有打开标志放在控制器里（`ui.paletteOpen`），输入与高亮行走组件本地 state，所以打字不会重新发布整个雷达；`paletteMatches()` / `paletteScore()` 是纯函数（标题前缀 0 / 标题 1 / 工作区 2 / 状态与当前动作 3 / 不匹配 -1），同分再按会话坞的 `wsTriage` 排；最多渲染 40 行，归档会话一律不参与 |
+| `SessionPalette` | `Ctrl+F` 悬浮搜索 | 只有打开标志放在控制器里（`ui.paletteOpen`），输入与高亮行走组件本地 state，所以打字不会重新发布整个雷达；`fuzzyHit()` 是纯函数（前缀 0 / 词首 1 / 包含 2 / 子序列 20+跳字，单字只认字面），`paletteScore()` 按字段加权（标题 0、工作区 3、状态 5、动作 6）并把空格分开的多个词按与关系累加；`@工作区 文本` 由 `paletteQueryOf()` 拆开，范围本身也走 `fuzzyHit`，范围内的词只看标题 / 状态 / 动作（`PALETTE_SCOPED_FIELDS`）；`paletteWorkspaces()` 给出还有会话的工作区与数量供 `@` 选择器用；最多渲染 40 行，归档会话一律不参与 |
 | `WsRelayRow` / `RelayDialog` | 会话接力 | 每行一条接力；编辑器用 seed 派生表单，不靠 effect 填表 |
 | `RollbackDialog` | 回退对话框 | 先出计划再执行、文件回退要勾选 |
 | `SplitSettings` / `ArchiveSettings` | 设置页两组 | 表单 + 持久化 |

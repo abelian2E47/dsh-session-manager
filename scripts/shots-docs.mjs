@@ -12,7 +12,8 @@ const base = pathToFileURL(path.join(root, 'test/chrome-harness.html')).href;
 
 const shots = [
   { name: 'split-monitor', query: 'mode=all&dock=0&right=0', width: 1440, height: 900 },
-  { name: 'session-palette', query: 'mode=palette', width: 1440, height: 900, element: '.dsr-palette__panel', maxHeight: 620 },
+  { name: 'session-palette', query: 'mode=palette', width: 1440, height: 900, element: '.dsr-palette__panel', maxHeight: 620, fill: '@' },
+  { name: 'session-palette-scoped', query: 'mode=palette', width: 1440, height: 900, element: '.dsr-palette__panel', maxHeight: 420, fill: '@dsh-dev' },
   { name: 'session-chrome', query: 'mode=all&dock=0&right=0', width: 1440, height: 900, clip: { x: 0, y: 0, width: 1440, height: 100 } },
   { name: 'session-dock', query: 'mode=dock', width: 1440, height: 900, element: '.dsr-ws-dock', maxHeight: 760 },
   { name: 'session-tree', query: 'mode=tree', width: 1440, height: 900, element: '.dsr-cv', maxHeight: 820 },
@@ -35,6 +36,12 @@ await withFixtureBrowser(async function ({ context }) {
     }
     if (shot.click) {
       await page.locator(shot.click).first().click();
+      await settle(page);
+    }
+    // A shot may pre-fill the quick-open field so the picture shows the state
+    // that matters (an `@` scope, a query) instead of an empty box.
+    if (shot.fill) {
+      await page.locator('.dsr-palette input').first().fill(shot.fill);
       await settle(page);
     }
     let clip = shot.clip;

@@ -300,6 +300,46 @@ await withFixtureBrowser(async function ({ context }) {
   assert.ok(typeof opened === 'string' && opened !== '');
   console.log('PASS quick open: ranked rows without archives, arrows walk, Enter jumps and closes (' + first.trim().slice(0, 12) + '…)');
 
+  /* quick open: @ narrows to one workspace, and Tab completes the picker */
+  await open('mode=palette');
+  const fixtureWorkspaces = await page.evaluate(function () {
+    const seen = [];
+    for (const entry of window.__chromeState.entries) {
+      if (entry.archived === true) continue;
+      const name = entry.workspace || '';
+      if (name !== '' && name !== '未分组' && !seen.includes(name)) seen.push(name);
+    }
+    return seen;
+  });
+  assert.ok(fixtureWorkspaces.length > 0, 'the fixture carries at least one workspace');
+  const field = page.locator('.dsr-palette input');
+  await field.fill('@');
+  await settle(page);
+  assert.equal(await page.locator('.dsr-palette__scope').count() > 0, true, 'typing @ offers the workspaces');
+  await field.fill('@' + fixtureWorkspaces[0].slice(0, 2));
+  await settle(page);
+  assert.equal(await page.locator('.dsr-palette__scope').count() > 0, true, 'a typed prefix narrows the picker');
+  await field.press('Tab');
+  await settle(page);
+  const completed = await field.inputValue();
+  assert.match(completed, /^@\S+ +$/, 'Tab completes the scope and leaves a space: ' + completed);
+  const scopedWorkspace = completed.trim().slice(1);
+  const scopedOk = await page.evaluate(function (name) {
+    const byId = new Map(window.__chromeState.entries.map(function (entry) { return [entry.id, entry]; }));
+    return [...document.querySelectorAll('.dsr-palette__row')].every(function (node) {
+      const entry = byId.get(node.getAttribute('data-session'));
+      return entry !== undefined && entry.workspace === name;
+    });
+  }, scopedWorkspace);
+  assert.equal(scopedOk, true, 'every row belongs to @' + scopedWorkspace);
+  assert.equal((await page.locator('.dsr-palette__footscope').innerText()).trim(), '@' + scopedWorkspace);
+  // A word after the scope searches inside it, so a nonsense word empties it.
+  await field.fill(completed + 'zzzz-no-such-word');
+  await settle(page);
+  assert.equal(await page.locator('.dsr-palette__row').count(), 0);
+  assert.match(await page.locator('.dsr-palette__empty').innerText(), /没有匹配/);
+  console.log('PASS quick open: @ picks a workspace, Tab completes it, rows and footer stay inside it');
+
   /* session manager: radar is one section, relay is another */
   await open('mode=manager');
   assert.equal((await page.locator('.dsr-page__title').innerText()).trim(), '会话管理器');
