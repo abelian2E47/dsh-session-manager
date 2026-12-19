@@ -49,7 +49,8 @@ export declare function apply(ctx: unknown): void;
 │                                                                   │
 │   lib/index.js  ← 插件的"宿主半边"。只做两件事：                    │
 │     ① POST /api/session-manager.delete  永久删除已归档会话的日志目录 │
-│     ② POST /api/session-manager.revert  把工作区文件回退到某一轮     │
+│     ② POST /api/session-manager.git     隔离 Git 快照/查阅/文件恢复  │
+│        （实现位于 lib/git-snapshots.js；监听 turn/end 自动逐轮提交）  │
 │                                                                   │
 └────────────────────────────────┬──────────────────────────────────┘
                                  │ DSH 连接通道（connection.fetch）
@@ -101,14 +102,18 @@ export function apply(ctx) { /* 注册两个 HTTP 路由 */ }
 | 路由 | 作用 | 为什么不能在浏览器做 |
 | --- | --- | --- |
 | `POST /api/session-manager.delete` | 删掉一个已归档会话的日志目录 | 浏览器没有文件系统权限；DSH 的持久化服务故意不提供删除 API，只能由调用方自己删 |
-| `POST /api/session-manager.revert` | 把工作区文件改回某一轮结束时的内容 | 同上；而且要先把原文件备份到系统临时目录 |
+| `POST /api/session-manager.git` | `status / enable / disable / tree / commit / restore` 私有工作区快照 | 同上；由 `GitSnapshots` 调本机 Git，但仓库在 DSH 数据目录，和工作区 `.git` 隔离 |
 
-这个文件里有大量**防御性检查**，很值得当安全教材读：
+旧的 `session-manager.revert` 反向编辑路由、逐条反解与临时备份已整体移除。现在的安全边界在 `lib/git-snapshots.js`：
 
-- `deleteOne()` 要求目录名必须包含会话 id、日志文件名必须含 `session`，否则拒绝删除 —— 防止路径算错时删掉别人的东西；
-- `guardRevertPath()` 拒绝写系统目录（`SystemRoot`、`Program Files`）、拒绝写磁盘根、拒绝写 `.git` —— 防止回退时被诱导改系统文件；
-- 回退的根目录 `root` **只能**来自宿主里记录的 `snapshot.header.cwd`，绝不接受请求体传来的路径 —— 否则这个需要鉴权的维护接口就变成了任意文件写入器（注释里明写了这一点）；
-- 写文件走 `writeRevertFile()`，先写同目录的临时文件再 rename，避免写到一半失败把原文件截断。
+- 浏览器只传 `workspaceId` 或 `sessionId`；路径只从宿主 `workspaceRegistry` / `sessionPersistence` 的记录解析，从不接受请求体里的文件系统根；
+- 每个工作区私有仓库位于 `DSH_HOME/session-manager/git/repos/<sha256(path)>`，不在工作区里；Git 调用剥离继承的 `GIT_*`、禁用系统/全局配置与钩子、使用私有 `hooksPath`，不会触碰用户自己的工作区 Git；
+- `enable` 先记录基线；Host 监听 `session/event` 的 `turn/end`，`recordTurn()` 串行 `add -A -f`（包含被 `.gitignore` 忽略的文件），无改动不提交，同一 session+turn 去重；
+- 私有数据目录若落在工作区内，强制添加时用逐项 literal pathspec 覆盖其余文件并剔除该目录，同时仍收录已跟踪文件的删除；
+- `restore` 先做 `safety` 提交备份当前工作树，再把目标 snapshot 通过 `read-tree --reset -u` 还原并追加 `restore` 提交；不回写、不重排私有仓库既有历史，也不改会话；
+- 提交、列表、差异与恢复都只接受私有 `main` 上可达的提交 ID，选项样式的字符串会被拒绝。
+
+这个文件里还有大量**防御性检查**，很值得当安全教材读：`deleteOne()` 要求目录名必须包含会话 id、日志文件名必须含 `session`，否则拒绝删除。
 
 ### 2.2 浏览器半边 `lib/client.js`
 
@@ -143,11 +148,10 @@ export function apply(ctx) { /* 注册两个 HTTP 路由 */ }
 | `shell.overlay` | `…sessiondock` | `SessionDock` | 右侧会话坞 |
 | `shell.overlay` | `…dockfab` | `PinCurrentButton` | 右下角固定 / 取消固定当前会话按钮 |
 | `shell.overlay` | `…tabs` | `WorkspaceTabs` | 顶部标签栏 |
-| `shell.overlay` | `…rollback` | `RollbackDialog` | 回退确认对话框 |
 | `shell.overlay` | `…palette` | `SessionPalette` | `Ctrl+F` 悬浮搜索（未归档会话） |
 | `shell.overlay` | `…relay` | `RelayDialog` | 会话接力编辑器 |
 | `conversation.session.header.utilities` | `session-manager.split` | `SplitEntryButton` | 会话标题栏右侧的分屏图标 |
-| `sidebar.right.pane.tab` | `dsh-session-manager.tree` | `TreePanel` | 右侧栏的"会话树"页签 |
+| `sidebar.right.pane.tab` | `dsh-session-manager.tree` | `TreePanel` | 右侧栏的"会话树 / Git"页签（pi 风格条目树与私有 Git 树切换） |
 
 `shell.overlay` 是个特殊插槽：它悬在整个界面之上，适合做标签栏、抽屉、对话框这类"浮层"。这也是为什么标签栏用 `position: fixed` 就能贴在顶部。
 
@@ -236,15 +240,15 @@ const bundle = [
 - `deriveEntry(row, telemetry, opts)` → 合成列表里要显示的那一行（状态、耗时、未读数、是否卡住）；
 - `deriveStatus()` / `phaseLabel()` / `activeTool()` / `isStalledEntry()` → 状态机细节。
 
-**(3) diff 与回退计划（和 `lib/index.js` 配对）**
+**(3) 轮次 diff（只展示，不再用于写回）**
 
 - `parsePatchBlocks()` / `toolChangeSummaries()` / `collectRoundChanges()` → 从工具调用里抽出"这一轮改了哪些文件、加减多少行"；
-- `lineDiff(oldText, newText)` → 自己实现的行级 diff（约 80 行，很值得读，既学算法也学 JS）；
-- `planRevert()` → 算出"要回退到第 N 轮，需要反解哪些写入、哪些文件只能看不能改"。这是**纯计算**，真正写文件的是宿主半边。
+- `lineDiff(oldText, newText)` → 自己实现的行级 diff；雷达/Diff 卡片仍用，宿主 `api/changes.summary/diff` 补充命令改动的统计；
+- `planRevert()` 与所有 `invert/invertible/reason` 反向编辑数据已删除；文件恢复由隔离的私有 Git 快照负责，见 `lib/git-snapshots.js`。
 
-**(4) 分支森林**
+**(4) 分支森林与会话树**
 
-会话可以从任意一轮"分叉"。`branchForest()` / `branchSubtreeIds()` / `branchFindNode()` / `branchSubtreeSize()` 把扁平的"谁从谁分出来"整理成树，`roundIndexForSeq()` 负责把事件序号映射到轮次。会话树那个面板就是靠这几个函数画的。
+`branchForest()` / `branchSubtreeIds()` / `branchFindNode()` / `branchSubtreeSize()` 先把 DSH 的 fork/子代理会话整理成会话森林。`collectConversationNodes()` 只抽取人类 user 消息和每轮 `turn/end` 时落定的最新带文本助手回复（工具调用、工具结果、推理块和过程消息都被跳过）；`mergeConversationNodes()` 合并尾部刷新并让同轮的新最终回复替换旧缓存；`buildConversationTree()` 把子会话继承的前缀解析到父会话已有的条目上，只把 fork cut 之后的新条目挂成兄弟分支，并标出当前会话的叶子与 active path；`flattenPiTree()` 做筛选、搜索、折叠与连接线行展开，供 `PiTreeView` 渲染。`rewindNeighbor()` 根据带 `kind: 'rewind'` 的分支记录找到当前会话的旧/新分支，供「回到旧分支 / 回到新分支」提示条使用。用户书签存在 `dsh.sessionRadar.v1.treeLabels`。
 
 **(5) 归档策略**
 
@@ -297,7 +301,7 @@ function useRadar(controller) {
 | `ctx.remote` / `remote.session` | token、上下文占用、计划、事件流 | `ensureWatch()` / `runEventStream()` |
 | `ctx.workspaces` | 工作区分组、归档状态 | `syncWorkspaces()` |
 | `localStorage` | 用户偏好、固定顺序、分屏布局、归档账本、分支记录 | 文件顶部 8 个 `STORAGE_KEYS` + 一组 `loadXxx()` |
-| 宿主 HTTP 路由（经 `lib/index.js`） | 删除归档、回退文件 | `deleteArchivedSessions()` / `requestRevert()` |
+| 宿主 HTTP 路由（经 `lib/index.js`） | 删除归档、隔离 Git 快照状态/树/详情/恢复 | `deleteArchivedSessions()` / `gitRequest()` / `loadGitStatus()` / `loadGitTree()` / `loadGitDetails()` / `setGitEnabled()` / `restoreGitCommit()` |
 
 **localStorage 的 8 个键**，全部在 `dsh.sessionRadar.v1.` 前缀下（`STORAGE_KEYS`，第 10 行）：
 
@@ -357,7 +361,7 @@ dsh.sessionRadar.v1.split           分屏布局（窗格 id、列数、比例�
 | 点击语义 | `openOrDetail(props, id)` | 1.7.0 起所有卡片 / 行 / 历史 / 用量卡的**主点击**都走它：宿主给了 `onOpen` 就进那个会话，没有才退回 `onSelect` 打开侧边详情；眼睛图标才是显式的「看详情」入口 |
 | 右侧雷达抽屉 | `Dock`、`SessionRow`、`SearchResultsPanel`、`DetailPanel`、`PrefsMenu`、`PrefsSidebar` | `Dock` 是主容器 |
 | 详情面板 | `DStat`、`CurrentState`、`PlanSection`、`DeliverablesSection`、`OutputSection` | 单会话的全部细节 |
-| 会话树 | `SessionTree`、`TreeSessionNode`、`TreeRoundRow`、`TreePanel`、`SessionTreeSection` | 逐轮 + diff 条 + 子代理分区 |
+| 会话树与 Git 树 | `SessionTree`（即 `PiTreeView`）、`PiTreeRow`、`GitTreePanel`、`TreePanel`、`SessionTreeSection` | 用户消息与每轮最终回复 + 回退按钮、旧分支提示条 + 书签/筛选/折叠；私有 Git 时间线、diff、启用开关与恢复确认；子代理分区 |
 | 雷达主页面 | `RadarPage`、`PageLiveView`、`SessionCard`、`DetailPanel` | 中间区域的"卡片矩阵" |
 | 工作区页 | `WorkspaceBoard`、`WorkspaceCard`、`HistorySessionCard`、`BulkBar` | 按工作区分组 + 批量操作 |
 | 统计页 | `ActivityView`、`UsageView`、`SignalTiles`、`CostStrip` | token / 耗时 / 模型分布 |
@@ -376,24 +380,32 @@ dsh.sessionRadar.v1.split           分屏布局（窗格 id、列数、比例�
 
 ### 4.4 `src/workspace-ui.js` —— 窗口系统（2247 行）
 
-**定位**：浏览器式的窗口外壳 —— 顶部标签栏、右侧会话坞、分屏监控、`Ctrl+F` 悬浮搜索、回退对话框、归档设置。
+**定位**：浏览器式的窗口外壳 —— 顶部标签栏、右侧会话坞、分屏监控、`Ctrl+F` 悬浮搜索、归档设置；文件恢复界面已移到 `ui.js` 的 `GitTreePanel`。
 
 | 组件 | 作用 | 值得学的点 |
 | --- | --- | --- |
 | `WorkspaceTabs` | 顶部标签栏 | 拖动排序、中键取消、`+` 搜索固定 |
 | `SessionDock` / `PinCurrentButton` | 右侧会话坞 + 固定当前会话按钮 | 四页签（会话 / 分屏 / 接力 / 归档），图标＋短标签＋各自计数、拖动调宽度（双击还原 352px）、`Esc` 收起、页签选择记住；会话页把活跃与固定放在一栏里，用 `.dsr-ws-grouphead.is-divider` 的横向分割线分开，活跃行按「等你 → 卡住 → 在跑 → 其余」排、固定行可拖动排序、同一会话只出现一次；顶部 `.dsr-ws-dock__filter`（搜索框＋四个状态片）；行首 3px 状态轨由 `wsRing(entry)` 决定（run / stalled / review / wait / idle），点行进会话、行尾三个图标是分屏 / 上锁 / 固定；按钮单击切换固定，角标计数，灯点报告运行 / 待验收 |
-| `SplitWorkspace` | 分屏面板主容器 | **只有 grid + 分隔条，没有任何头部 / 工具条 / 底栏**；列 / 行比例持久化、按可读宽度自动降列（`useBoardFit`）。管理动作（加格、换会话、换序、单屏、宽 / 高、移出、等宽、列数）全在会话坞「分屏」页签 |
+| `SplitWorkspace` | 分屏面板主容器 | **只有 grid + 分隔条，没有任何头部 / 工具条 / 底栏**；列 / 行比例持久化、按可读宽度自动降列（`useBoardFit`）。管理动作（加格、换会话、换序、单屏、宽 / 高、移出、等宽、列数）全在会话坞「分屏」页签。焦点跟着宿主走：`split.focusId` 一变就 `openSession(id)`，否则"在哪个窗格里打字"和"宿主的当前会话"会分叉 |
+| `WsSplitPresets` / `WsPresetCard` / `WsPresetGlyph` | 布局预设画廊（会话坞「分屏」页签） | 五套内置布局 + 自己存的；预设只存**位置**（第几个窗格跨几列几行）和轨道比例，不绑会话 id，所以对任意窗格数量都能重新贴合；点卡片按当前窗格补齐并按预设排版，把标签栏的会话拖到卡片上则"这个会话 + 这个版式"一步到位；拖分隔条 / 改跨度 / 改列数都会清掉"当前预设"标记 |
 | `SplitPane` | 单个窗格 | 只渲染 `WsLiveConversation`（宿主内容），**不叠加任何自家 chrome**；`memo` + 标量 props；焦点与运行 / 卡住 / 等验收 / 待处理四个状态用伪元素细线画在边缘 |
 | `WsLiveConversation` | **窗格里的真会话** | 见下方专题 |
 | `SessionPalette` | `Ctrl+F` 悬浮搜索 | 只有打开标志放在控制器里（`ui.paletteOpen`），输入与高亮行走组件本地 state，所以打字不会重新发布整个雷达；`fuzzyHit()` 是纯函数（前缀 0 / 词首 1 / 包含 2 / 子序列 20+跳字，单字只认字面），`paletteScore()` 按字段加权（标题 0、工作区 3、状态 5、动作 6）并把空格分开的多个词按与关系累加；`@工作区 文本` 由 `paletteQueryOf()` 拆开，范围本身也走 `fuzzyHit`，范围内的词只看标题 / 状态 / 动作（`PALETTE_SCOPED_FIELDS`）；`paletteWorkspaces()` 给出还有会话的工作区与数量供 `@` 选择器用；最多渲染 40 行，归档会话一律不参与 |
 | `WsRelayRow` / `RelayDialog` | 会话接力 | 每行一条接力；编辑器用 seed 派生表单，不靠 effect 填表 |
-| `RollbackDialog` | 回退对话框 | 先出计划再执行、文件回退要勾选 |
 | `SplitSettings` / `ArchiveSettings` | 设置页两组 | 表单 + 持久化 |
 | `WsRoundDiff` / `WsDiffFiles` / `WsDiffFile` | 逐轮 diff 展示 | 折叠、按文件名搜索、按需加载行级差异 |
 
 **关键专题：分屏 = 会话界面 + 分割线**
 
-1.8.0 起分屏不提供任何自己的界面：屏幕上只有若干份宿主会话界面和它们之间的分隔线，管理动作全在会话坞。因此 CSS 上有一条硬约束：`.dsr-split` / `.dsr-split__grid` / `.dsr-split-pane` / `.dsr-split-pane__slot` **必须保持透明**（`verify-chrome.mjs` 会逐层断言），宿主的壁纸才能在整块区域连续铺开一份，而不是每格各贴一次。定位到会话列左侧的浮层（标签栏、固定按钮）用 `useHostSidebarVar()` 量出的 `--dsr-center-left` / `--dsr-sidebar-w`，两者都由真实宿主列的 `ResizeObserver` 驱动。
+1.8.0 起分屏不提供任何自己的界面：屏幕上只有若干份宿主会话界面和它们之间的分隔线，管理动作全在会话坞。因此 CSS 上有一条硬约束：`.dsr-split` / `.dsr-split__grid` / `.dsr-split-pane` / `.dsr-split-pane__slot` **必须保持透明**（`verify-chrome.mjs` 会逐层断言），宿主的壁纸才能在整块区域连续铺开一份，而不是每格各贴一次。定位到会话列左侧的浮层（标签栏、固定按钮）用 `useHostSidebarVar()` 量出的 `--dsr-center-left` / `--dsr-sidebar-w` / `--dsr-center-top`，三者都由真实宿主列的 `ResizeObserver` 驱动；标签栏占用会话列的宽和高都**贴着实测值**，不按窗口顶部算，这样宿主自己在会话列上方画了标题栏时窗格不会压住它，宿主没有画时也不会多让出一段空白。
+
+**关键专题：在分屏里提问**
+
+每个窗格都是宿主自己的会话内容区（见下一节），所以输入框、附件、审批、模型选择本来就在。真正缺的是"焦点归属"：`focusSplitPane()`（`ui.js`）在任何入口点进某个窗格时同时做三件事 —— `focusPane(id)` 记住焦点、`openSession(id)` 把宿主的当前会话切过去（发送键、快捷键、回滚对话框都跟着走）、`revealPane(id)` 在单屏模式下先把这一格放回来（否则消息会写进一个看不见的窗格）。会话坞的窗格行和顶部标签栏都在面板之外，走的是同一个函数。
+
+**关键专题：布局预设**
+
+预设存在 `dsh.sessionRadar.v1.splitPresets`，结构是 `{id, name, columns, tracks, rows, spans[{index, c, r}]}`：只记"第几个窗格跨几列 / 几行"和轨道比例，不记会话 id。应用时用 `splitPresetSpans()` 按当前窗格重新贴合，窗格比预设画的列数少时列数会被压到窗格数（两格用三栏版式就是一行两个，而不是中间空一格）；单格的版式等价于 `auto`，存 0。
 
 **关键专题：分屏窗格为什么能显示"真正的会话"？**
 
@@ -442,7 +454,8 @@ export const RADAR_CSS = `
 | 文件 | 管什么 |
 | --- | --- |
 | `styles.mjs` → `RADAR_CSS` | 雷达抽屉、总览页、会话树、设置页 |
-| `workspace-css.mjs` → `WORKSPACE_CSS` | 窗口系统：标签栏、会话坞、分屏、回退、归档 |
+| `workspace-css.mjs` → `WORKSPACE_CSS` | 窗口系统：标签栏、会话坞、分屏、归档 |
+| `styles.mjs` 末尾 | `dsr-pi__*` 与 `dsr-git__*`：pi 风格条目树、私有 Git 时间线与恢复确认 |
 
 **改样式前必须知道的一条：这两张表是有先后顺序的。** 构建时 `RADAR_CSS` 先注入、`WORKSPACE_CSS` 后注入，所以**针对会话坞、标签栏、分屏、固定按钮的覆盖规则必须写在 `workspace-css.mjs` 末尾**（同选择器、同权重时后者胜）；写进 `styles.mjs` 会被前面的基础规则吃掉，看起来"改了没生效"。同理，页面级控件（卡片、行、页签、图标按钮）的基础尺寸写在 `styles.mjs` 的 `/* ---- hit areas` 一段，窗口级控件的尺寸写在 `workspace-css.mjs` 的 `/* ---- chrome sizes` 一段。
 
@@ -514,7 +527,8 @@ node --test --test-isolation=none test/core.test.mjs test/entry-seats.test.mjs t
 
 | 文件 | 测什么 |
 | --- | --- |
-| `core.test.mjs` | 内核纯函数：事件归约、轮次、diff、回退计划、归档策略、分屏比例 |
+| `core.test.mjs` | 内核纯函数：事件归约、轮次、diff（仅展示）、pi 风格条目树、归档策略、分屏比例 |
+| `git-snapshots.test.mjs` | 真实临时 Git：工作区逐轮提交/去重/停用重启用、与用户 `.git` 和 `GIT_*` 环境隔离、私有目录嵌套、恢复备份、宿主路由与 `turn/end` 事件 |
 | `entry-seats.test.mjs` | 注册行为：插槽座位抢占、热重载重试、快捷键、工作区菜单、各种"宿主没有某服务"的降级 |
 | `tree-performance.test.mjs` | 会话树的读取次数与缓存复用（"冷启动读 6 页、返回时不重复请求"这类断言） |
 
@@ -538,7 +552,7 @@ test/visual-harness.template.html   空壳模板（占位符 __TOKENS__ / __RADA
 test/visual-tokens.css              把宿主的 --dsw-* 变量"手抄"一份，脱离宿主也有主题
 test/visual-harness.css             预览台自己的样式
 test/chrome-harness.css             预览台的布局 / 背景补充
-test/chrome-harness.js              造一份假快照，按 ?mode= 挂不同组件（tabs|dock|split|settings|tree|rollback|all）
+test/chrome-harness.js              造一份假快照，按 ?mode= 挂不同组件（tabs|dock|split|settings|tree|git|all）
 test/visual-state.json              假的 controller 快照数据（会话列表、轮次、diff、模型…）
 test/vendor/react*.js               本地 React，离线可用
         ↓ build-chrome-harness.mjs 把上面全部内联
@@ -553,7 +567,7 @@ test/chrome-harness.html            一个自包含的 HTML（约 350 KB），�
 
 | 脚本 | 检查什么 |
 | --- | --- |
-| `verify-chrome.mjs` | 主验证：标签栏灯环、会话坞（合并后的会话页：分割线、去重、筛选、状态片、折叠）、分屏（透明面板 + 分隔条拖拽 / 双击等宽、无面板 chrome）、设置、回退对话框、卡片切换器、固定当前会话按钮、会话管理器（雷达 / 接力分区）、接力、窄屏（`pnpm verify` 会跑它） |
+| `verify-chrome.mjs` | 主验证：标签栏灯环、会话坞（合并后的会话页：分割线、去重、筛选、状态片、折叠）、分屏（透明面板 + 分隔条拖拽 / 双击等宽、无面板 chrome）、设置、会话树（筛选/折叠/书签/回退）、Git 树（详情/恢复确认/工作区启用开关）、卡片切换器、固定当前会话按钮、会话管理器（雷达 / 接力分区）、接力、窄屏 |
 | `verify-interactions.mjs` | `Ctrl+F` 悬浮搜索的键盘闭环（叫出、输入即筛、`Enter` 进入、`Esc` 取消）、分屏只有分隔线的契约、坞内换会话与拖动换序 |
 | `verify-tree-performance.mjs` | 1000 轮历史的增量挂载、浅色 / 深色 / 窄屏 |
 | `verify-diff-browser.mjs` | 逐文件 diff 的渲染 |
@@ -578,19 +592,29 @@ test/chrome-harness.html            一个自包含的 HTML（约 350 KB），�
               → PaneClock 自己那一秒的计时器继续独立跳
 ~~~
 
-**(B) 你点"回退到第 3 轮"**
+**(B) 你回退一条对话，再单独把文件恢复到某个快照**
 
 ~~~text
-RollbackDialog 打开 → controller.previewRollback()
-   → 读历史（controller.readRounds，按 ROUND_PAGE_SIZE 分页）
-   → core.planRevert() 算出计划：切在哪、多少处可反解、哪些只能看
-   → 界面显示计划，等你确认
+在会话树点某条用户消息/最终回复旁的「回退」→ controller.rewindFromNode(sessionId, node)
+   → 用户条目取 seq-1（在提问之前切），其他条目取 seq
+   → controller.rewindFromTurn() → sessions.fork({ sessionId, atSeq }) 新建 DSH 子会话
+   → archiveSessions([parent], { stopActivity: true, keepPins: true }) 把旧分支从 DSH 左侧栏收起
+   → noteBranch(child, parent, atSeq, turn, { kind: 'rewind' }) 记下回退关系
+   → openSession(child) 打开新分支；它是普通会话，会出现在 DSH 左侧栏
+   → PiTreeView ensureRounds(child) → collectConversationNodes() 只读用户消息与每轮最终回复
+   → buildConversationTree() 把子会话继承前缀并回父条目，只把 cut 后新条目挂为兄弟分支
+   → flattenPiTree() + PiTreeRow 画出连接线、当前叶子、书签、筛选
+   → 树顶提示条的「回到旧分支」→ controller.returnToBranch(old, child) 恢复旧分支、收起新分支
+   → 旧分支平时仍可从会话管理器「已归档」或会话树进入
 
-你勾上"同时回退文件"并确认 → controller.rollbackToRound()
-   → 切对话：调宿主的 fork
-   → 写文件：POST /api/session-manager.revert
-        → lib/index.js handleRevert()
-        → 校验根目录来自会话 header、备份原文件、逐条写回、逐条报结果
+想恢复文件时，在右侧栏切到「Git」→ GitTreePanel
+   → controller.loadGitStatus/loadGitTree() → POST /api/session-manager.git
+        → GitSnapshots.status()/listCommits() 读取 DSH 数据目录里的私有仓库
+   → 点开一个 commit → loadGitDetails() → getCommit() 返回文件列表与 unified diff
+   → 点「恢复工作区到此快照」→ 确认 → restoreGitCommit()
+        → GitSnapshots.restore()：先 safety 提交备份当前状态
+        → git read-tree --reset -u <目标快照> 只改工作区文件
+        → 追加 restore 提交 → 历史与对话都保留，工作区自己的 .git 完全没被碰
 ~~~
 
 **(C) 你把一个会话拖进分屏**

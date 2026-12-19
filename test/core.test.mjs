@@ -48,7 +48,11 @@ import {
   toolCategory,
   truncate,
   upsertDeliverable,
-  planRevert,
+  collectConversationNodes,
+  mergeConversationNodes,
+  rewindNeighbor,
+  buildConversationTree,
+  flattenPiTree,
   collectRoundChanges,
   toolChangeSummaries,
   splitColumns,
@@ -968,10 +972,9 @@ test('delete candidates need an archive stamp older than the retention window', 
   assert.deepEqual(deleteCandidates(pinnedRows, pinnedStamps, { deleteAfterDays: 30 }, now, { pinned: ['pinned-away'] }).map(entry => entry.id), ['plain']);
 });
 
-test('an apply_patch round shows its files and inverts to a real edit', () => {
-  // apply_patch carries its paths inside the patch body, so a path gate dropped
-  // the whole call: the round reported no changed files and the rewind dialog
-  // claimed there was nothing to put back.
+test('an apply_patch round shows its files and line diff without inverse edits', () => {
+  // apply_patch carries its paths inside the patch body, so the round's file
+  // diff must parse the blocks. File restoration itself belongs to private git.
   const update = [
     '*** Begin Patch',
     '*** Update File: src/a.txt',
@@ -995,12 +998,12 @@ test('an apply_patch round shows its files and inverts to a real edit', () => {
   const change = log.changes[0];
   assert.equal(change.path, 'src/a.txt');
   assert.equal(change.kind, 'patch');
-  assert.equal(change.invertible, true);
-  assert.deepEqual(change.invert, { kind: 'replace', path: 'src/a.txt', find: 'new line', replace: 'old line', all: false });
-  assert.deepEqual(planRevert([{ index: 1, lastSeq: 0 }, { index: 2, lastSeq: 99 }], log.changes, 1).ops.map(op => op.path), ['src/a.txt']);
+  assert.equal(change.added, 1);
+  assert.equal(change.removed, 1);
+  assert.equal(Object.hasOwn(change, 'invert'), false, 'display diffs no longer carry reverse-edit instructions');
+  assert.equal(Object.hasOwn(change, 'invertible'), false);
 
-  // A created file inverts to its removal, and its content still shows up even
-  // though an add block has no `@@` marker of its own.
+  // A created file still shows its content even though an add block has no `@@`.
   const add = ['*** Begin Patch', '*** Add File: src/new.txt', '+first', '+second', '*** End Patch'].join('\n');
   assert.deepEqual(toolChangeSummaries('apply_patch', JSON.stringify({ patch: add })), [
     { tool: 'apply_patch', path: 'src/new.txt', kind: 'add', added: 2, removed: 0 },
@@ -1011,7 +1014,7 @@ test('an apply_patch round shows its files and inverts to a real edit', () => {
   ], { turn: 1 });
   assert.equal(created.changes.length, 1);
   assert.equal(created.changes[0].newText, 'first\nsecond');
-  assert.deepEqual(created.changes[0].invert, { kind: 'delete-file', path: 'src/new.txt' });
+  assert.equal(Object.hasOwn(created.changes[0], 'invert'), false);
 });
 
 test('a token count just under a million does not read as 1000k', () => {
@@ -1021,21 +1024,119 @@ test('a token count just under a million does not read as 1000k', () => {
   assert.equal(formatTokens(1_000_000), '1M');
 });
 
-test('a rewind plan inverts only changes after the chosen round, newest first', () => {
-  const turns = [{ index: 1, lastSeq: 10 }, { index: 2, lastSeq: 20 }, { index: 3, lastSeq: 30 }];
-  const change = (turn, seq, path, invert) => ({ turn, seq, path, added: 2, removed: 1, invert, reason: '' });
-  const changes = [
-    change(2, 11, 'a.txt', { kind: 'write', path: 'a.txt', content: 'old-a' }),
-    change(2, 12, 'b.txt', null),
-    change(3, 21, 'c.txt', { kind: 'replace', path: 'c.txt', find: 'new', replace: 'old' }),
+test('conversation tree keeps only human prompts and each completed turn\'s final reply', () => {
+  const records = [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'first question' }] } },
+    { type: 'assistant/message', seq: 3, data: { message: { source: { model: 'm' }, content: [{ type: 'reasoning', text: 'hidden thought' }, { type: 'text', text: 'working on it' }] } } },
+    { type: 'tool/call', seq: 4, data: { name: 'read', arguments: { path: 'src/a.js' } } },
+    { type: 'tool/result', seq: 5, data: { callId: 'x', message: { content: [] } } },
+    { type: 'assistant/message', seq: 6, data: { message: { content: [{ type: 'text', text: '' }] } } },
+    { type: 'assistant/message', seq: 7, data: { message: { source: { model: 'm' }, content: [{ type: 'reasoning', text: 'still private' }, { type: 'text', text: 'final answer' }] } } },
+    { type: 'tool/call', seq: 8, data: { name: 'run_bash', arguments: { command: 'echo done' } } },
+    { type: 'turn/end', seq: 9, data: { turn: 1 } },
+    // A second human prompt in the same turn (steering) is still a user message.
+    { type: 'user/message', seq: 10, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'also check this' }] } },
+    { type: 'turn/end', seq: 11, data: { turn: 1 } },
+    // An unfinished turn buffers its assistant text until turn/end.
+    { type: 'turn/start', seq: 12, data: { turn: 2 } },
+    { type: 'user/message', seq: 13, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'second question' }] } },
+    { type: 'assistant/message', seq: 14, data: { message: { content: [{ type: 'text', text: 'draft not final' }] } } },
   ];
-  const plan = planRevert(turns, changes, 1, { unknown: [{ turn: 3, seq: 22, name: 'run_code' }] });
-  assert.equal(plan.cutSeq, 10);
-  assert.deepEqual(plan.ops.map(op => op.path), ['c.txt', 'a.txt']);
-  assert.deepEqual(plan.files.map(file => file.path).sort(), ['a.txt', 'b.txt', 'c.txt']);
-  assert.equal(plan.files.find(file => file.path === 'b.txt').revertible, false);
-  assert.equal(plan.warnings.some(line => line.includes('命令 / 脚本')), true);
-  assert.equal(planRevert(turns, changes, 3).ops.length, 0);
+  const nodes = collectConversationNodes(records, { sessionId: 'a' });
+  assert.deepEqual(nodes.map(node => [node.id, node.role, node.preview]), [
+    ['a:2', 'user', 'first question'],
+    ['a:7', 'assistant', 'final answer'],
+    ['a:10', 'user', 'also check this'],
+    ['a:13', 'user', 'second question'],
+  ]);
+  assert.equal(nodes[1].model, 'm');
+  assert.equal(nodes[1].turn, 1);
+  assert.ok(nodes.every(node => node.role !== 'tool'));
+  assert.ok(nodes.every(node => !node.text.includes('private') && !node.text.includes('hidden thought') && !node.text.includes('working on it')));
+  // Once committed, the next turn/end for the same turn cannot duplicate it.
+  const ended = collectConversationNodes(records.concat([
+    { type: 'assistant/message', seq: 15, data: { message: { content: [{ type: 'text', text: 'second answer' }] } } },
+    { type: 'turn/end', seq: 16, data: { turn: 2 } },
+  ]), { sessionId: 'a' });
+  assert.deepEqual(ended.slice(-2).map(node => [node.role, node.preview]), [['user', 'second question'], ['assistant', 'second answer']]);
+});
+
+test('a tail refresh replaces the cached final reply for a turn instead of adding a second one', () => {
+  const old = [
+    { id: 'a:2', sessionId: 'a', seq: 2, turn: 1, role: 'user', text: 'q', preview: 'q' },
+    { id: 'a:3', sessionId: 'a', seq: 3, turn: 1, role: 'assistant', text: 'old cached reply', preview: 'old cached reply' },
+    { id: 'a:4', sessionId: 'a', seq: 4, turn: 2, role: 'user', text: 'q2', preview: 'q2' },
+  ];
+  const merged = mergeConversationNodes(old, [
+    { id: 'a:3', sessionId: 'a', seq: 3, turn: 1, role: 'assistant', text: 'corrected reply', preview: 'corrected reply' },
+    { id: 'a:5', sessionId: 'a', seq: 5, turn: 1, role: 'assistant', text: 'newest reply', preview: 'newest reply' },
+    { id: 'a:6', sessionId: 'a', seq: 6, turn: 2, role: 'user', text: 'steer', preview: 'steer' },
+  ]);
+  assert.deepEqual(merged.map(node => node.id), ['a:2', 'a:4', 'a:5', 'a:6']);
+  assert.equal(merged.find(node => node.id === 'a:5').text, 'newest reply');
+});
+
+test('only rewind links participate in returning to the old branch', () => {
+  const branches = {
+    child: { parentId: 'old', atSeq: 7, turnIndex: 2, kind: 'rewind' },
+    forked: { parentId: 'old', atSeq: 7, turnIndex: 2 },
+  };
+  assert.equal(rewindNeighbor(branches, 'child').role, 'child');
+  assert.equal(rewindNeighbor(branches, 'child').otherId, 'old');
+  assert.equal(rewindNeighbor(branches, 'old').role, 'parent');
+  assert.equal(rewindNeighbor(branches, 'old').otherId, 'child');
+  assert.equal(rewindNeighbor(branches, 'forked'), null);
+  assert.equal(rewindNeighbor(branches, 'missing'), null);
+});
+
+test('forked DSH sessions share one ancestry and split at the cut entry', () => {
+  const base = [
+    { id: 'root:2', sessionId: 'root', seq: 2, turn: 1, role: 'user', text: 'q1', preview: 'q1' },
+    { id: 'root:3', sessionId: 'root', seq: 3, turn: 1, role: 'assistant', text: 'a1', preview: 'a1' },
+    { id: 'root:4', sessionId: 'root', seq: 4, turn: 2, role: 'user', text: 'q2 old', preview: 'q2 old' },
+    { id: 'root:5', sessionId: 'root', seq: 5, turn: 2, role: 'assistant', text: 'a2 old', preview: 'a2 old' },
+  ];
+  const childInherited = base.slice(0, 2).map(node => ({ ...node, id: 'child:' + node.seq, sessionId: 'child' }));
+  const childNew = [
+    ...childInherited,
+    { id: 'child:4', sessionId: 'child', seq: 4, turn: 2, role: 'user', text: 'q2 new', preview: 'q2 new' },
+    { id: 'child:5', sessionId: 'child', seq: 5, turn: 2, role: 'assistant', text: 'a2 new', preview: 'a2 new' },
+  ];
+  const tree = buildConversationTree({
+    sessions: [{ id: 'root', title: 'Root', nodes: base }, { id: 'child', title: 'Child', nodes: childNew }],
+    branches: { child: { parentId: 'root', atSeq: 3, turnIndex: 1 } }, currentId: 'child', labels: { 'root:2': 'start' },
+  });
+  assert.equal(tree.roots.length, 1);
+  const first = tree.roots[0];
+  assert.equal(first.text, 'q1');
+  assert.equal(first.label, 'start');
+  assert.equal(first.children.length, 1);
+  const cut = first.children[0];
+  assert.equal(cut.id, 'root:3');
+  assert.deepEqual(cut.children.map(node => node.text).sort(), ['q2 new', 'q2 old']);
+  assert.ok(!tree.activePath.includes('root:4') && tree.activePath.includes('child:4') && tree.activePath.includes('child:5'));
+  assert.deepEqual(tree.activePath, ['root:2', 'root:3', 'child:4', 'child:5']);
+  assert.equal(tree.totalNodes, 6, 'inherited child prefix is not duplicated: 4 root entries + 2 child entries');
+  assert.equal(tree.leafId, 'child:5');
+
+  const flat = flattenPiTree(tree, {});
+  assert.equal(flat.rows.length, 6);
+  assert.ok(flat.rows.find(row => row.id === 'child:4').prefix.includes('├─'));
+  assert.ok(flat.rows.find(row => row.id === 'child:5').prefix.includes('└─'));
+  const ids = flat.rows.map(row => row.id);
+  assert.ok(ids.indexOf('child:4') < ids.indexOf('root:4'), 'active branch is displayed before the abandoned branch');
+  const noTools = flattenPiTree(tree, { filter: 'user-only', query: 'q2' });
+  assert.deepEqual(noTools.rows.map(row => row.node.text), ['q2 new', 'q2 old']);
+  const labeled = flattenPiTree(tree, { filter: 'labeled-only' });
+  assert.deepEqual(labeled.rows.map(row => row.id), ['root:2']);
+  assert.equal(flattenPiTree(tree, { folded: ['root:3'] }).rows.some(row => row.id === 'child:4'), false);
+  // A child fork with no new entries still appears as an explicit branch marker.
+  const empty = buildConversationTree({
+    sessions: [{ id: 'root', nodes: base }, { id: 'fresh', nodes: [] }],
+    branches: { fresh: { parentId: 'root', atSeq: 3, turnIndex: 1 } }, currentId: 'fresh',
+  });
+  assert.ok(flattenPiTree(empty).rows.some(row => row.node.role === 'pending' && row.node.sessionId === 'fresh'));
 });
 
 test('split track ratios survive a pane-count change and never collapse a pane', () => {

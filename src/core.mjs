@@ -451,6 +451,26 @@ function openTurn(telemetry, index, at) {
   return turn;
 }
 
+// Full tree logs are append-only, unlike the rolling radar. An announcement
+// can refer to any earlier turn; index each one once, preserving the first
+// match even for repeated turn numbers. Eviction releases the index too.
+const historyTurnIndexes = new WeakMap();
+function workspaceTurn(telemetry, index) {
+  const turns = telemetry.turns;
+  if (telemetry.fullHistory !== true) return turns.find(turn => Number(turn.index) === index);
+  let lookup = historyTurnIndexes.get(turns);
+  if (!lookup) {
+    lookup = { count: 0, byIndex: new Map() };
+    historyTurnIndexes.set(turns, lookup);
+  }
+  while (lookup.count < turns.length) {
+    const turn = turns[lookup.count++];
+    const key = Number(turn.index);
+    if (!lookup.byIndex.has(key)) lookup.byIndex.set(key, turn);
+  }
+  return lookup.byIndex.get(index);
+}
+
 /** Turn an event belongs to; the tail read can start mid-turn, so create one. */
 function ensureTurn(telemetry, at) {
   return currentTurn(telemetry) || openTurn(telemetry, telemetry.turn || 1, at);
@@ -835,7 +855,7 @@ export function reduceEvent(telemetry, input) {
       // announcement's seq so the tree can ask the host for the real summary and
       // a line comparison without walking the repository itself.
       const changedTurnIndex = Number(data.turn) || 0;
-      const changedTurn = telemetry.turns.find(item => Number(item.index) === changedTurnIndex);
+      const changedTurn = workspaceTurn(telemetry, changedTurnIndex);
       if (changedTurn !== undefined && changedTurn !== null) {
         changedTurn.workspaceSeq = Number(seq) || 0;
         changedTurn.workspaceAt = time;
@@ -942,7 +962,8 @@ export function buildTurnViews(telemetry, now = Date.now()) {
   // A snapshot build walks every session, and most of them changed nothing
   // since the last one. The view array is rebuilt only when the log or the
   // deliverable set moved; a live round still gets a fresh duration each time.
-  const stamp = [telemetry.lastSeq, turns.length, deliverables.length].join(':');
+  // The roster can stop or resume an open turn before its next wire event.
+  const stamp = [telemetry.lastSeq, turns.length, deliverables.length, telemetry.running === true].join(':');
   const cached = telemetry._turnViews;
   if (cached !== undefined && cached.stamp === stamp && cached.views.length === turns.length) {
     const views = cached.views;
@@ -2210,6 +2231,359 @@ export function branchSubtreeSize(node, roundsOf) {
   return { sessions: ids.length, rounds, running };
 }
 
+/* ---- pi-style append-only conversation tree -----------------------------
+   DSH persists each session as an append-only event log and forks by copying
+   a prefix into a child session. Pi's session tree works the same way, but
+   exposes entries in one unified tree: shared prefix once, branches as sibling
+   children of the entry they were cut from, and a leaf pointer per session.
+   These pure helpers derive that view from raw events + fork records; the
+   private git snapshots are deliberately a separate tree from this one.
+   ------------------------------------------------------------------------ */
+
+function eventText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.map(part => (isRecord(part) && part.type === 'text' && typeof part.text === 'string' ? part.text : '')).join('');
+}
+
+/**
+ * Extract the entries the conversation tree displays: every human prompt and
+ * the final text-bearing assistant reply of each completed turn.
+ *
+ * DSH's own turn outline uses the same rule: the newest text-bearing
+ * `assistant/message` of a turn is buffered as a draft and only committed when
+ * that turn reaches `turn/end`. Tool calls, tool results, reasoning blocks and
+ * intermediate progress messages therefore never become tree rows, and a turn
+ * still in flight shows its prompt without a half-written reply.
+ */
+export function collectConversationNodes(records, options = {}) {
+  const sessionId = String(options.sessionId || '');
+  const list = (Array.isArray(records) ? records.slice() : []).map(record => (isRecord(record) && isRecord(record.event) ? record.event : record));
+  list.sort((left, right) => (Number(left?.seq) || 0) - (Number(right?.seq) || 0));
+  const nodes = [];
+  const drafts = new Map();
+  let turn = Math.max(1, Math.floor(Number(options.turn) || 1));
+  for (const event of list) {
+    if (!isRecord(event) || typeof event.type !== 'string') continue;
+    const seq = Number(event.seq);
+    if (!Number.isFinite(seq)) continue;
+    const data = isRecord(event.data) ? event.data : {};
+    const time = Number(event.time) || 0;
+    if (event.type === 'turn/start') {
+      const explicit = Number(data.turn);
+      if (Number.isFinite(explicit) && explicit > 0) turn = explicit;
+      continue;
+    }
+    if (event.type === 'user/message') {
+      const explicit = Number(data.turn);
+      if (Number.isFinite(explicit) && explicit > 0) turn = explicit;
+      if (data.source?.kind !== 'user') continue;
+      const text = eventText(data.content).trim();
+      if (text === '') continue;
+      nodes.push({ id: sessionId + ':' + seq, sessionId, seq, turn, time, role: 'user', text, preview: truncate(text.replace(/\s+/g, ' '), 200) });
+      continue;
+    }
+    if (event.type === 'assistant/message') {
+      const explicit = Number(data.turn);
+      if (Number.isFinite(explicit) && explicit > 0) turn = explicit;
+      const message = isRecord(data.message) ? data.message : {};
+      const text = eventText(message.content).trim();
+      if (text === '') continue;
+      const source = isRecord(message.source) ? message.source : {};
+      drafts.set(turn, {
+        id: sessionId + ':' + seq, sessionId, seq, turn, time, role: 'assistant', text,
+        preview: truncate(text.replace(/\s+/g, ' '), 200), model: typeof source.model === 'string' ? source.model : '',
+      });
+      continue;
+    }
+    if (event.type === 'turn/end') {
+      const explicit = Number(data.turn);
+      const ended = Number.isFinite(explicit) && explicit > 0 ? explicit : turn;
+      const final = drafts.get(ended);
+      if (final !== undefined) {
+        nodes.push(final);
+        drafts.delete(ended);
+      }
+    }
+  }
+  nodes.sort((left, right) => (Number(left.seq) || 0) - (Number(right.seq) || 0));
+  return nodes;
+}
+
+/**
+ * Merge a tail refresh into the cached conversation entries. A completed
+ * assistant reply is unique per turn, so a newer final reply for the same turn
+ * replaces the old cached one instead of leaving two replies in the tree.
+ */
+export function mergeConversationNodes(existing, incoming) {
+  const map = new Map((Array.isArray(existing) ? existing : [])
+    .filter(node => isRecord(node) && typeof node.id === 'string')
+    .map(node => [node.id, node]));
+  const next = (Array.isArray(incoming) ? incoming : []).filter(node => isRecord(node) && typeof node.id === 'string');
+  const latestIncoming = new Map();
+  for (const node of next) {
+    if (node.role === 'assistant') latestIncoming.set(Number(node.turn) || 0, node.id);
+  }
+  const replacedTurns = new Set(latestIncoming.keys());
+  if (replacedTurns.size > 0) {
+    for (const [id, node] of map) {
+      if (node.role === 'assistant' && replacedTurns.has(Number(node.turn) || 0)) map.delete(id);
+    }
+  }
+  for (const node of next) {
+    if (node.role === 'assistant' && latestIncoming.get(Number(node.turn) || 0) !== node.id) continue;
+    map.set(node.id, node);
+  }
+  return [...map.values()].sort((left, right) => (Number(left.seq) || 0) - (Number(right.seq) || 0));
+}
+
+function sessionNodeList(sessions) {
+  if (Array.isArray(sessions)) return sessions.filter(item => isRecord(item) && typeof item.id === 'string' && item.id !== '');
+  if (isRecord(sessions)) return Object.entries(sessions).filter(([, item]) => isRecord(item)).map(([id, item]) => ({ ...item, id: item.id || id }));
+  return [];
+}
+
+/**
+ * Build one unified pi-style tree across a DSH fork lineage. Inherited child
+ * prefix entries are not repeated: they resolve to the parent's entries. Only
+ * events after a fork boundary become children of the cut entry.
+ */
+export function buildConversationTree(input = {}) {
+  const list = sessionNodeList(input.sessions);
+  const branches = isRecord(input.branches) ? input.branches : {};
+  const labels = isRecord(input.labels) ? input.labels : {};
+  const currentId = typeof input.currentId === 'string' ? input.currentId : '';
+  const forest = branchForest(list.map(item => ({
+    ...(isRecord(item.entry) ? item.entry : {}), id: item.id, title: item.title || item.entry?.title || item.id,
+    updatedAt: item.updatedAt || item.entry?.updatedAt || 0, origin: item.origin || item.entry?.origin,
+    parentId: item.parentId || item.entry?.parentId, forkSource: item.forkSource || item.entry?.forkSource,
+  })), branches, currentId);
+  const empty = { roots: [], activePath: [], leafId: '', totalNodes: 0, forks: forest.forks || 0, subagents: forest.subagents || 0, rootId: forest.rootId || '', currentId, totalSessions: forest.total || 0 };
+  if (forest.root === null) return empty;
+  const byId = new Map(list.map(item => [item.id, item]));
+  const infos = new Map();
+  const visited = new Set();
+  const indexBranch = function (node, parentId) {
+    if (!isRecord(node) || visited.has(node.id)) return;
+    visited.add(node.id);
+    if (node.kind === 'subagent') return;
+    const record = isRecord(node.record) ? node.record : null;
+    const item = byId.get(node.id);
+    const own = Array.isArray(item?.nodes)
+      ? item.nodes.filter(entry => entry?.role === 'user' || entry?.role === 'assistant' || entry?.role === 'pending').sort((a, b) => Number(a.seq) - Number(b.seq))
+      : [];
+    const parentSid = parentId || '';
+    const cut = parentSid === '' ? -1 : Math.max(0, Number(record?.atSeq) || 0);
+    infos.set(node.id, { id: node.id, parentSid, cut, title: node.title || item?.title || node.id, item, nodes: own.filter(entry => entry.sessionId === undefined || entry.sessionId === node.id) });
+    for (const kid of Array.isArray(node.children) ? node.children : []) indexBranch(kid, node.id);
+    infos.get(node.id).children = (Array.isArray(node.children) ? node.children : []).filter(kid => kid.kind !== 'subagent' && infos.has(kid.id)).map(kid => kid.id);
+  };
+  indexBranch(forest.root, '');
+  const ownBySession = new Map();
+  for (const [id, info] of infos) {
+    ownBySession.set(id, info.parentSid === '' ? info.nodes : info.nodes.filter(node => Number(node.seq) > info.cut));
+  }
+  const ownMap = new Map();
+  const roots = [];
+  const parentById = new Map();
+  const attach = function (node, parentId) {
+    node.children = [];
+    if (typeof parentId === 'string' && parentId !== '' && ownMap.has(parentId)) ownMap.get(parentId).children.push(node);
+    else roots.push(node);
+    parentById.set(node.id, typeof parentId === 'string' ? parentId : '');
+    ownMap.set(node.id, node);
+  };
+  const findAt = function (sid, atSeq, depth = 0) {
+    if (depth > 64 || !infos.has(sid)) return '';
+    const info = infos.get(sid);
+    const own = ownBySession.get(sid) || [];
+    for (let index = own.length - 1; index >= 0; index -= 1) {
+      if (Number(own[index].seq) <= atSeq) return own[index].id;
+    }
+    if (info.parentSid !== '') return findAt(info.parentSid, Math.min(atSeq, info.cut), depth + 1);
+    return '';
+  };
+  const placeholders = new Map();
+  const processed = new Set();
+  const process = function (sid) {
+    if (processed.has(sid) || !infos.has(sid)) return;
+    processed.add(sid);
+    const info = infos.get(sid);
+    const own = ownBySession.get(sid) || [];
+    let previous = info.parentSid === '' ? '' : findAt(info.parentSid, info.cut);
+    for (const source of own) {
+      if (!isRecord(source) || typeof source.id !== 'string' || source.id === '') continue;
+      const node = { ...source, id: source.id, sessionId: sid, sessionTitle: info.title, children: [], label: typeof labels[source.id] === 'string' ? labels[source.id] : '' };
+      attach(node, previous);
+      previous = node.id;
+    }
+    if (info.parentSid !== '' && own.length === 0) {
+      const placeholder = {
+        id: 'branch:' + sid, sessionId: sid, sessionTitle: info.title, role: 'pending', kind: 'branch', pending: true,
+        seq: info.cut + 1, turn: 0, time: 0, text: '新分支', preview: '还没有新消息，点此打开这一支',
+        label: typeof labels['branch:' + sid] === 'string' ? labels['branch:' + sid] : '', children: [],
+      };
+      attach(placeholder, previous);
+      placeholders.set(sid, placeholder.id);
+    }
+    for (const childId of info.children || []) process(childId);
+  };
+  process(forest.rootId);
+  let leafId = '';
+  const ownCurrent = ownBySession.get(currentId);
+  if (Array.isArray(ownCurrent) && ownCurrent.length > 0) leafId = ownCurrent[ownCurrent.length - 1].id;
+  else if (placeholders.has(currentId)) leafId = placeholders.get(currentId);
+  else if (currentId === forest.rootId && roots.length > 0) {
+    let cursor = roots[0];
+    while (cursor.children.length === 1) cursor = cursor.children[0].children.length > 0 ? cursor.children[0] : cursor;
+    leafId = cursor.id;
+  }
+  const activePath = [];
+  const seen = new Set();
+  let cursorId = leafId;
+  while (cursorId && !seen.has(cursorId) && ownMap.has(cursorId)) {
+    seen.add(cursorId);
+    activePath.push(cursorId);
+    cursorId = parentById.get(cursorId) || '';
+  }
+  activePath.reverse();
+  const activeSet = new Set(activePath);
+  let totalNodes = 0;
+  const decorate = function (node) {
+    totalNodes += 1;
+    node.label = typeof labels[node.id] === 'string' ? labels[node.id] : (node.label || '');
+    node.currentLeaf = node.id === leafId;
+    node.active = activeSet.has(node.id);
+    node.currentSession = node.sessionId === currentId;
+    for (const child of node.children) decorate(child);
+  };
+  for (const root of roots) decorate(root);
+  return { roots, activePath, leafId, totalNodes, forks: forest.forks || 0, subagents: forest.subagents || 0, rootId: forest.rootId || '', currentId, totalSessions: forest.total || 0 };
+}
+
+export const PI_TREE_FILTERS = [
+  { value: 'default', label: '默认' },
+  { value: 'user-only', label: '仅提问' },
+  { value: 'labeled-only', label: '仅书签' },
+];
+
+function piNodeMatches(node, mode, tokens) {
+  const role = node.role;
+  // Tool calls and intermediate reasoning never belong in the conversation
+  // tree, including nodes cached by an older build of the plugin.
+  let shown = role === 'user' || role === 'assistant' || role === 'pending';
+  if (mode === 'user-only' && role !== 'user') shown = false;
+  if (mode === 'labeled-only') shown = typeof node.label === 'string' && node.label.trim() !== '';
+  if (!shown) return false;
+  if (tokens.length === 0) return true;
+  const haystack = [node.label, node.role, node.text, node.sessionTitle].filter(Boolean).join(' ').toLowerCase();
+  return tokens.every(token => haystack.includes(token));
+}
+
+/**
+ * The nearest rewind-related branch for a session: a session this one was
+ * rewound from, or the session that was rewound away from it. Ordinary forks
+ * are ignored because they keep both branches visible in the sidebar.
+ */
+export function rewindNeighbor(branches, currentId) {
+  const records = isRecord(branches) ? branches : {};
+  const current = typeof currentId === 'string' ? currentId : '';
+  if (current === '') return null;
+  for (const [childId, record] of Object.entries(records)) {
+    if (!isRecord(record) || record.kind !== 'rewind') continue;
+    if (record.parentId !== current || childId === current) continue;
+    return {
+      role: 'parent',
+      currentId: current,
+      otherId: childId,
+      record: { ...record },
+      title: typeof record.title === 'string' ? record.title : '',
+    };
+  }
+  const own = records[current];
+  if (isRecord(own) && own.kind === 'rewind' && typeof own.parentId === 'string' && own.parentId !== '' && own.parentId !== current) {
+    return {
+      role: 'child',
+      currentId: current,
+      otherId: own.parentId,
+      record: { ...own },
+      title: typeof own.title === 'string' ? own.title : '',
+    };
+  }
+  return null;
+}
+
+/** Flatten the pi tree into connector/gutter rows with filters, search and folds. */
+export function flattenPiTree(tree, options = {}) {
+  const rootsIn = Array.isArray(tree?.roots) ? tree.roots : [];
+  const mode = PI_TREE_FILTERS.some(item => item.value === options.filter) ? options.filter : 'default';
+  const tokens = String(options.query || '').toLowerCase().split(/\s+/).filter(Boolean);
+  const folded = options.folded instanceof Set ? options.folded : new Set(Array.isArray(options.folded) ? options.folded : []);
+  const active = new Set(Array.isArray(tree?.activePath) ? tree.activePath : []);
+  const containsActive = new Map();
+  const mark = function (node) {
+    let has = active.has(node.id) || node.id === tree?.leafId;
+    for (const raw of Array.isArray(node.children) ? node.children : []) if (mark(raw)) has = true;
+    containsActive.set(node.id, has);
+    return has;
+  };
+  for (const root of rootsIn) mark(root);
+  const ordered = node => (Array.isArray(node.children) ? node.children.slice().sort((a, b) => Number(containsActive.get(b.id)) - Number(containsActive.get(a.id)) || Number(a.seq) - Number(b.seq)) : []);
+  const visibilityOrder = function (node, parent, bucket) {
+    const shown = piNodeMatches(node, mode, tokens);
+    let next = parent;
+    if (shown) {
+      bucket.push(node);
+      next = node.id;
+    }
+    for (const child of ordered(node)) visibilityOrder(child, next, bucket);
+  };
+  const all = [];
+  const sortedRoots = rootsIn.slice().sort((a, b) => Number(containsActive.get(b.id)) - Number(containsActive.get(a.id)));
+  for (const root of sortedRoots) visibilityOrder(root, null, all);
+  const visible = new Map(all.map(node => [node.id, node]));
+  const childMap = new Map();
+  childMap.set(null, []);
+  const nearestVisibleParent = new Map();
+  for (const node of all) nearestVisibleParent.set(node.id, null);
+  // Recompute the nearest visible ancestor for each visible node; hidden
+  // intermediate entries reattach their visible descendants to the closest
+  // visible branch point, as pi's tree selector does.
+  const walkVisible = function (node, parentVisible) {
+    const visibleHere = visible.has(node.id);
+    const next = visibleHere ? node.id : parentVisible;
+    if (visibleHere) {
+      if (!childMap.has(node.id)) childMap.set(node.id, []);
+      if (!childMap.has(parentVisible)) childMap.set(parentVisible, []);
+      nearestVisibleParent.set(node.id, parentVisible);
+      if (!childMap.get(parentVisible).includes(node)) childMap.get(parentVisible).push(node);
+    }
+    for (const child of ordered(node)) walkVisible(child, next);
+  };
+  for (const root of sortedRoots) walkVisible(root, null);
+  const rows = [];
+  const emit = function (node, ancestorLast, isLast, isRoot) {
+    const children = childMap.get(node.id) || [];
+    const hasChildren = children.length > 0;
+    const isFolded = folded.has(node.id);
+    const multipleRoots = (childMap.get(null) || []).length > 1;
+    let prefix = '';
+    if (!isRoot || multipleRoots) {
+      prefix = ancestorLast.map(last => (last ? '   ' : '│  ')).join('') + (isLast ? '└─ ' : '├─ ');
+    }
+    rows.push({
+      id: node.id, node, depth: isRoot ? 0 : ancestorLast.length, prefix, isRoot: isRoot && !multipleRoots,
+      isLast, hasChildren, folded: isFolded && hasChildren, active: active.has(node.id), leaf: node.id === tree?.leafId,
+      role: node.role,
+    });
+    if (!hasChildren || isFolded) return;
+    children.forEach((child, index) => emit(child, [...ancestorLast, isLast], index === children.length - 1, false));
+  };
+  const top = childMap.get(null) || [];
+  top.forEach((root, index) => emit(root, [], index === top.length - 1, true));
+  return { rows, total: all.length, shown: rows.length };
+}
+
 const TURN_STATE_TEXT = { done: '已完成', running: '进行中', open: '已中断', error: '有失败' };
 
 const FILE_TOOL_TEXT = { write: '写入', edit: '编辑', apply_patch: '补丁', str_replace_editor: '编辑', present: '交付' };
@@ -2318,12 +2692,13 @@ export function shortPath(path) {
   return '…/' + parts.slice(-2).join('/');
 }
 
-/* ---- per-round changes, diffs, and rollback ------------------------------
+/* ---- per-round changes and diffs ----------------------------------------
    A round's diff is derived from the tool calls it made, because the host's
    event log carries no file-patch events of its own. The live telemetry only
    keeps a cheap summary (path + line counts) so a hundred monitored sessions
    cost nothing extra; the tree asks for the full change log when it reads a
-   session's rounds, and that is the only place a revert is planned from.
+   session's rounds. File recovery belongs to the isolated git snapshots, not
+   to reverse-applying these tool arguments.
    ------------------------------------------------------------------------ */
 
 /** Tools whose arguments name a file and the exact text they wrote. */
@@ -2331,14 +2706,12 @@ const FILE_MUTATING_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replac
 /** Tools that can change files without saying which: listed as unknown impact. */
 const SHELL_MUTATING_TOOLS = new Set(['run_code', 'bash', 'pwsh', 'terminal', 'computer_use']);
 
-/** Longest side of one recorded change text that is kept for a revert. */
+/** Longest side of one recorded change text that is kept for display. */
 export const MAX_CHANGE_TEXT = 96 * 1024;
 /** Changes kept per round in the live summary. */
 export const MAX_ROUND_CHANGES = 24;
 /** Lines a rendered diff may carry before it is folded. */
 export const MAX_DIFF_LINES = 140;
-/** Inverse edits one revert may carry. */
-export const MAX_REVERT_OPS = 240;
 
 function textLineCount(text) {
   if (typeof text !== 'string' || text === '') return 0;
@@ -2766,29 +3139,7 @@ export function collectRoundChanges(records, options = {}) {
     for (const detail of details) {
       const oldCapped = capChangeText(detail.oldText === null || detail.oldText === undefined ? '' : detail.oldText);
       const newCapped = capChangeText(detail.newText === null || detail.newText === undefined ? '' : detail.newText);
-      const usable = !oldCapped.truncated && !newCapped.truncated;
       const diff = lineDiff(oldCapped.text, newCapped.text);
-      let invert = null;
-      let reason = detail.reason || '';
-      if (detail.kind === 'edit') {
-        if (detail.newText === '') reason = '这一处改动删除了原文，无法安全反解';
-        else if (!usable) reason = '改动文本过长，未保留完整内容';
-        else invert = { kind: 'replace', path: detail.path, find: newCapped.text, replace: oldCapped.text, all: detail.all === true };
-      } else if (detail.kind === 'write') {
-        if (detail.oldText === null) reason = '这一轮之前没有读到过这个文件的完整内容，无法还原原文件';
-        else if (!usable) reason = '改动文本过长，未保留完整内容';
-        else invert = { kind: 'write', path: detail.path, content: oldCapped.text };
-      } else if (detail.kind === 'add') {
-        // A file this round created inverts to its removal. Writing an empty
-        // file back would leave a stray path behind in the workspace.
-        invert = { kind: 'delete-file', path: detail.path };
-      } else if (detail.kind === 'patch') {
-        if (!usable) reason = '补丁文本过长，未保留完整内容';
-        else if (detail.newText === '') reason = '补丁只删除了内容，无法安全反解';
-        else invert = { kind: 'replace', path: detail.path, find: newCapped.text, replace: oldCapped.text, all: false };
-      } else if (detail.kind === 'delete') {
-        reason = detail.reason || '会话日志没有保存被删除文件的内容';
-      }
       changes.push({
         callId: call.id,
         tool: call.name,
@@ -2802,9 +3153,6 @@ export function collectRoundChanges(records, options = {}) {
         diff,
         added: diff.added,
         removed: diff.removed,
-        invert,
-        invertible: invert !== null,
-        reason,
       });
     }
   }
@@ -2838,9 +3186,6 @@ export function attachRoundChanges(turns, changeLog) {
       removed: change.removed,
       diff: change.diff,
       truncated: change.truncated,
-      invert: change.invert,
-      invertible: change.invertible,
-      reason: change.reason,
     }));
     const summary = summarizeChanges(owned);
     const chain = Array.isArray(turn.chain) ? turn.chain.map(step => {
@@ -2854,9 +3199,9 @@ export function attachRoundChanges(turns, changeLog) {
 /**
  * Fold the host's per-turn workspace summaries into the tree rows. Those
  * summaries are the authoritative file list: they cover git snapshot deltas and
- * shell edits the tool-argument parser can never see. Tool changes that already
- * carry an inverse operation keep it; observed-only files stay visible but are
- * marked as not automatically revertible.
+ * shell edits the tool-argument parser can never see. Observed-only files stay
+ * visible; durable file recovery is handled separately by the workspace's
+ * private git snapshot history.
  */
 export function attachWorkspaceSummaries(turns, summaries) {
   const list = Array.isArray(turns) ? turns : [];
@@ -2879,14 +3224,8 @@ export function attachWorkspaceSummaries(turns, summaries) {
         removed: Math.max(0, Number(file.deleted) || 0),
         diff: match ? match.diff : null,
         truncated: false,
-        // Keep the inverse the tool call recorded: the host summary says which
-        // files changed, not how to walk them back, so dropping this would make
-        // every summarised round look read-only to the rewind planner.
-        invert: match ? match.invert : null,
         turn: match ? match.turn : turn.index,
         seq: match ? match.seq : (Number(summary.seq) || 0),
-        invertible: match ? match.invertible === true : false,
-        reason: match ? (match.reason || '') : (file.oversized === true ? '文件过大，未保留行级比较' : file.binary === true ? '二进制文件，未保留行级比较' : '这一处改动来自命令或脚本，只能查看差异，不能自动反解'),
         workspaceSeq: Number(summary.seq) || 0,
         index,
       };
@@ -2922,77 +3261,6 @@ export function attachWorkspaceSummaries(turns, summaries) {
       },
     };
   });
-}
-
-/**
- * What a revert to the end of one round would do: every invertible change made
- * after that round, newest first, plus the files involved and the calls whose
- * effect cannot be known. Ordered so applying the ops in sequence walks the
- * working tree backwards.
- */
-export function planRevert(turns, changeLog, cutIndex, options = {}) {
-  const rounds = Array.isArray(turns) ? turns : [];
-  const changes = Array.isArray(changeLog) ? changeLog : [];
-  const index = Number(cutIndex) || 0;
-  const target = rounds.find(turn => Number(turn.index) === index) || null;
-  const cutSeq = target !== null ? Number(target.lastSeq) || 0 : 0;
-  const later = changes.filter(change => Number(change.turn) > index || (Number(change.turn) === index && Number(change.seq) > cutSeq));
-  const files = new Map();
-  const ops = [];
-  const skipped = [];
-  const blocked = new Set();
-  for (let position = later.length - 1; position >= 0; position -= 1) {
-    const change = later[position];
-    const entry = files.get(change.path) || { path: change.path, added: 0, removed: 0, ops: 0, revertible: true, reason: '' };
-    entry.added += Math.max(0, Number(change.added) || 0);
-    entry.removed += Math.max(0, Number(change.removed) || 0);
-    entry.ops += 1;
-    files.set(change.path, entry);
-    if (change.invert !== null && change.invert !== undefined) {
-      if (ops.length < MAX_REVERT_OPS) ops.push(change.invert);
-      else {
-        entry.revertible = false;
-        // The inverse chain for this file is incomplete, so applying the part
-        // that fit under the cap would restore a wrong intermediate state.
-        blocked.add(change.path);
-        skipped.push({ path: change.path, reason: '超出回退操作上限', turn: change.turn });
-      }
-    } else {
-      entry.revertible = false;
-      entry.reason = change.reason || '无法反解';
-      // A file with any unknown edit cannot be restored to the exact state of
-      // the chosen round. Applying only its known inverses would leave a
-      // plausible-looking but wrong file, so the whole path is left untouched.
-      blocked.add(change.path);
-      skipped.push({ path: change.path, reason: change.reason || '无法反解', turn: change.turn });
-    }
-  }
-  const safeOps = ops.filter(op => !blocked.has(op.path));
-  for (const path of blocked) {
-    const entry = files.get(path);
-    if (entry !== undefined) entry.revertible = false;
-  }
-  const unknown = (Array.isArray(options.unknown) ? options.unknown : []).filter(call => Number(call.turn) > index || (Number(call.turn) === index && Number(call.seq) > cutSeq));
-  const warnings = [];
-  if (unknown.length > 0) {
-    const names = [...new Set(unknown.map(call => call.name))];
-    warnings.push('这一轮之后还有 ' + unknown.length + ' 次命令 / 脚本调用（' + names.join('、') + '），它们也可能改过文件，无法自动回退。');
-  }
-  if (ops.length >= MAX_REVERT_OPS) warnings.push('回退操作超过 ' + MAX_REVERT_OPS + ' 个，只保留了最近的这些。');
-  for (const item of files.values()) {
-    if (!item.revertible && item.reason === '') item.reason = '部分改动无法反解';
-  }
-  return {
-    cutIndex: index,
-    cutSeq,
-    target,
-    ops: safeOps,
-    files: [...files.values()],
-    skipped,
-    unknown,
-    warnings,
-    revertible: safeOps.length > 0,
-  };
 }
 
 /** Column count for a split grid, honouring the user's fixed choice. */
@@ -3055,6 +3323,130 @@ export function splitRatiosAreEven(value, count) {
   const tracks = Math.max(1, Math.min(6, Math.floor(Number(count) || 1)));
   const ratios = normalizeSplitRatios(value, tracks);
   return ratios.every(share => Math.abs(share - 1 / tracks) < 0.002);
+}
+
+/**
+ * Split layout presets: a whole board arrangement in one value — how many
+ * columns, how each track is shared and which panes take two of them.
+ *
+ * A preset is stored as tracks and spans, never as pane ids: the pane list moves
+ * around all day (a session finishes, another joins), while "one big pane on the
+ * left, two stacked on the right" is the thing the reader actually picked. It is
+ * applied by fitting the spans onto whichever panes are on the board now.
+ */
+export const SPLIT_PRESETS_MAX = 12;
+/** The grid never holds more than six panes, so no preset may describe more. */
+const SPLIT_MAX_PRESET_TRACKS = 6;
+const SPLIT_PRESET_NAME_MAX = 24;
+
+export const SPLIT_PRESET_BUILTIN = [
+  { id: 'builtin-grid', name: '等分平铺', columns: 2, tracks: [], spans: [] },
+  { id: 'builtin-three', name: '三栏并排', columns: 3, tracks: [], spans: [] },
+  {
+    id: 'builtin-main', name: '主次分明', columns: 3, tracks: [0.56, 0.22, 0.22],
+    spans: [{ index: 0, c: 2, r: 1 }, { index: 1, c: 1, r: 2 }],
+  },
+  { id: 'builtin-focus', name: '单栏大图', columns: 1, tracks: [], spans: [] },
+  { id: 'builtin-stack', name: '上下两行', columns: 2, tracks: [], rows: [0.5, 0.5], spans: [] },
+];
+
+function splitPresetTracks(value, count) {
+  const list = Array.isArray(value) ? value : [];
+  if (list.length !== count) return [];
+  const shares = list.map(Number);
+  if (shares.some(share => !Number.isFinite(share) || share <= 0)) return [];
+  return shares;
+}
+
+/** A stored or hand-written preset, or null when it describes nothing usable. */
+export function normalizeSplitPreset(value) {
+  if (!isRecord(value)) return null;
+  const id = typeof value.id === 'string' && value.id !== '' ? value.id.slice(0, 64) : '';
+  if (id === '') return null;
+  const name = String(value.name || '').trim().slice(0, SPLIT_PRESET_NAME_MAX);
+  if (name === '') return null;
+  const columns = Math.max(1, Math.min(SPLIT_MAX_PRESET_TRACKS, Math.floor(Number(value.columns) || 1)));
+  const spans = [];
+  const seen = new Set();
+  for (const span of Array.isArray(value.spans) ? value.spans : []) {
+    if (!isRecord(span)) continue;
+    const index = Math.floor(Number(span.index));
+    if (!Number.isFinite(index) || index < 0 || index > SPLIT_MAX_PRESET_TRACKS || seen.has(index)) continue;
+    seen.add(index);
+    spans.push({ index: index, c: Math.max(1, Math.min(columns, Number(span.c) || 1)), r: Math.max(1, Math.min(SPLIT_MAX_PRESET_TRACKS, Number(span.r) || 1)) });
+  }
+  spans.sort((left, right) => left.index - right.index);
+  return {
+    id: id,
+    name: name,
+    columns: columns,
+    tracks: splitPresetTracks(value.tracks, columns),
+    rows: splitPresetTracks(value.rows, SPLIT_MAX_PRESET_TRACKS),
+    spans: spans,
+  };
+}
+
+/** Every stored preset, in order, with anything unusable dropped. */
+export function normalizeSplitPresets(value) {
+  const list = Array.isArray(value) ? value : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const preset = normalizeSplitPreset(item);
+    if (preset === null || seen.has(preset.id)) continue;
+    seen.add(preset.id);
+    out.push(preset);
+    if (out.length >= SPLIT_PRESETS_MAX) break;
+  }
+  return out;
+}
+
+/** The board as it stands, captured as a preset the reader can name and apply. */
+export function splitPresetFromLayout(layout, name, id) {
+  const source = isRecord(layout) ? layout : {};
+  const spans = [];
+  for (const [index, span] of (Array.isArray(source.spans) ? source.spans : []).entries()) {
+    if (!isRecord(span)) continue;
+    const c = Math.max(1, Number(span.c) || 1);
+    const r = Math.max(1, Number(span.r) || 1);
+    if (c === 1 && r === 1) continue;
+    spans.push({ index: index, c: c, r: r });
+  }
+  return normalizeSplitPreset({
+    id: typeof id === 'string' && id !== '' ? id : 'preset-' + Date.now().toString(36),
+    name: name,
+    columns: Number(source.columns) || 1,
+    tracks: Array.isArray(source.tracks) ? source.tracks : [],
+    rows: Array.isArray(source.rows) ? source.rows : [],
+    spans: spans,
+  });
+}
+
+/**
+ * The per-pane spans a preset means for the panes on the board right now.
+ *
+ * A stored span is positional ("the first pane is wide"), so the panes are
+ * re-sorted the way the grid would have placed them when the preset was saved:
+ * by the cell they occupied. A preset saved from a bigger board then still reads
+ * as the same picture on a smaller one, and left-over panes simply stay the
+ * size they always were.
+ */
+export function splitPresetSpans(preset, paneIds) {
+  const ids = Array.isArray(paneIds) ? paneIds.filter(id => typeof id === 'string') : [];
+  const normalized = normalizeSplitPreset(preset);
+  if (normalized === null || ids.length === 0) return { spans: {}, order: ids };
+  const cells = splitPaneLayout(ids, normalized.columns, {}).panes;
+  const order = cells.slice().sort(function (left, right) {
+    if (left.row !== right.row) return left.row - right.row;
+    return left.col - right.col;
+  }).map(cell => cell.id);
+  const spans = {};
+  for (const span of normalized.spans) {
+    const id = order[span.index];
+    if (id === undefined) continue;
+    spans[id] = { c: span.c, r: span.r };
+  }
+  return { spans: spans, order: order };
 }
 
 /** Move one item to a new index, keeping the rest in order. */
@@ -3323,4 +3715,3 @@ export function relayDraftPrompt(relay, facts = {}) {
   if (head !== '') lines.unshift(head);
   return lines.join('\n');
 }
-

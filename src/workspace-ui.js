@@ -310,6 +310,7 @@ function WorkspaceTabs(props) {
       document.body.classList.remove('dsr-has-tabs');
       document.documentElement.style.removeProperty('--dsr-tabbar-h');
       document.documentElement.style.removeProperty('--dsr-sidebar-w');
+      document.documentElement.style.removeProperty('--dsr-center-top');
       if (observer) { try { observer.disconnect(); } catch (error) { /* already gone */ } }
       if (typeof window !== 'undefined') window.removeEventListener('resize', measure);
     };
@@ -323,7 +324,7 @@ function WorkspaceTabs(props) {
   const focus = function (id) {
     if (splitView) {
       if (!split.ids || !split.ids.includes(id)) controller.addToSplit(id);
-      else controller.focusPane(id);
+      else focusSplitPane(controller, id);
       return;
     }
     if (id === currentId) return;
@@ -783,6 +784,185 @@ function WsPinRow(props) {
   ]);
 }
 
+/* ---- split layout presets ------------------------------------------------ */
+
+/**
+ * One preset glyph: where each cell sits on its own board, in percent.
+ *
+ * Every preset has to read at 34×24 without being hovered, so the cards are
+ * always drawn from a stand-in pane list — a preset describes a picture of six
+ * possible cells, not the sessions that happen to be on screen right now.
+ */
+function presetCells(preset) {
+  const columns = Math.max(1, Math.min(WS_MAX_PANES, Number(preset && preset.columns) || 1));
+  const spans = {};
+  for (const span of Array.isArray(preset && preset.spans) ? preset.spans : []) {
+    const index = Math.floor(Number(span.index));
+    if (!Number.isFinite(index) || index < 0) continue;
+    spans['p' + index] = { c: Math.min(columns, Number(span.c) || 1), r: Math.max(1, Math.min(2, Number(span.r) || 1)) };
+  }
+  const layout = splitPaneLayout(Array.from({ length: WS_MAX_PANES }, function (_, index) { return 'p' + index; }), columns, spans);
+  const rows = Math.max(1, layout.rows);
+  return {
+    rows: rows,
+    cells: layout.panes.map(function (pane) {
+      return {
+        left: (pane.col / columns) * 100,
+        width: Math.min(pane.spanC, columns - pane.col) / columns * 100,
+        top: (pane.row / rows) * 100,
+        height: Math.min(pane.spanR, rows - pane.row) / rows * 100,
+      };
+    }),
+  };
+}
+
+/** The tiny board on a preset button: enough to tell one layout from another. */
+function WsPresetGlyph(props) {
+  const preset = props.preset || {};
+  const shape = props.shape || presetCells(preset);
+  return h('span', { className: cx('dsr-ws-preset__glyph', 'is-' + (props.size || 'sm')), 'aria-hidden': 'true' }, shape.cells.map(function (cell, index) {
+    return h('span', {
+      key: 'c' + index,
+      className: 'dsr-ws-preset__cell',
+      style: {
+        left: cell.left + '%', top: cell.top + '%',
+        width: 'calc(' + cell.width + '% - 2px)', height: 'calc(' + cell.height + '% - 2px)',
+      },
+    });
+  }));
+}
+
+/** One named layout in the gallery. Built-in ones cannot be deleted. */
+function WsPresetCard(props) {
+  const preset = props.preset;
+  const busy = props.active === preset.id;
+  const canDelete = preset.id.indexOf('builtin-') !== 0;
+  const [hovered, setHovered] = useState('');
+  // A session tab can be dragged from the strip onto a card: "put this session
+  // on the board, in this shape". Before the board is open its session area is
+  // offscreen, so the card is the only thing in reach.
+  const accepts = typeof props.onDropSession === 'function';
+  const isSessionDrag = function (event) {
+    try { return event.dataTransfer.getData('text/plain').indexOf('dsr-session:') === 0; } catch (error) { return false; }
+  };
+  return h('div', {
+    className: cx('dsr-ws-preset', busy && 'is-active', hovered === preset.id && 'is-over'),
+    'data-preset': preset.id,
+    onDragOver: accepts ? function (event) {
+      event.preventDefault();
+      try { event.dataTransfer.dropEffect = 'copy'; } catch (error) { /* older webview */ }
+      if (hovered !== preset.id) setHovered(preset.id);
+    } : undefined,
+    onDragLeave: accepts ? function () { if (hovered === preset.id) setHovered(''); } : undefined,
+    onDrop: accepts ? function (event) {
+      if (!isSessionDrag(event)) return;
+      event.preventDefault();
+      setHovered('');
+      const id = String(event.dataTransfer.getData('text/plain')).slice('dsr-session:'.length);
+      if (id !== '') props.onDropSession(preset, id);
+    } : undefined,
+  }, [
+    h('button', {
+      type: 'button', className: 'dsr-ws-preset__apply', key: 'apply',
+      title: '用它重新排：' + preset.name + (busy ? '（当前布局）' : ''),
+      'aria-pressed': busy ? 'true' : 'false',
+      onClick: function () { if (typeof props.onApply === 'function') props.onApply(preset); },
+    }, [
+      h(WsPresetGlyph, { key: 'g', preset: preset }),
+      h('span', { className: 'dsr-ws-preset__name', key: 'n' }, [
+        busy ? h('span', { className: 'dsr-ws-preset__mark', key: 'm', 'aria-hidden': 'true' }, h(Icon, { name: 'check', size: 8 })) : null,
+        h('span', { className: 'dsr-ws-preset__label', key: 't' }, preset.name),
+      ]),
+    ]),
+    canDelete ? h('button', {
+      type: 'button', className: 'dsr-ws-preset__drop', key: 'drop',
+      title: '删除这个预设', 'aria-label': '删除预设 ' + preset.name,
+      onClick: function () { if (typeof props.onDelete === 'function') props.onDelete(preset.id); },
+    }, h(Icon, { name: 'close', size: 9 })) : null,
+  ]);
+}
+
+/** The gallery plus the "save the board as a preset" line. */
+function WsSplitPresets(props) {
+  const controller = props.controller;
+  const presets = Array.isArray(props.presets) ? props.presets : [];
+  const active = typeof props.active === 'string' ? props.active : '';
+  const [draft, setDraft] = useState('');
+  const [open, setOpen] = useState(false);
+  const commit = function () {
+    const next = draft.trim();
+    if (next === '') return;
+    if (typeof controller.saveSplitPreset === 'function') controller.saveSplitPreset(next);
+    setDraft('');
+    setOpen(false);
+  };
+  // Four cards are always on screen; a built-in layout is superseded by saving
+  // one, so the gallery shows the most recently touched four and offers the
+  // rest behind one link.
+  // Read only what the plugin's controller publishes; a preset without a name or
+  // an id cannot be applied or remembered, so it is not offered at all.
+  const usable = presets.filter(function (preset) {
+    return preset !== null && typeof preset === 'object' && typeof preset.id === 'string' && preset.id !== ''
+      && typeof preset.name === 'string' && preset.name !== '';
+  });
+  const shown = open || usable.length <= 4 ? usable : usable.slice(0, 4);
+  const hidden = usable.length - shown.length;
+  // Saving over an existing name replaces it, so the button says so.
+  const presetNames = new Set(usable.map(function (preset) { return preset.name; }));
+  return h('div', { className: 'dsr-ws-presets' }, [
+    h('div', { className: 'dsr-ws-presets__head', key: 'head' }, [
+      h('span', { className: 'dsr-ws-presets__title', key: 't' }, '布局预设'),
+      active !== '' && typeof controller.resetSplitLayout === 'function' ? h('button', {
+        type: 'button', className: 'dsr-ws-presets__clear', key: 'clear',
+        title: '当前布局不在任何预设上，回到等分平铺', onClick: function () { controller.resetSplitLayout(); },
+      }, '恢复等分') : null,
+      hidden > 0 || open ? h('button', {
+        type: 'button', className: 'dsr-ws-presets__more', key: 'more',
+        'aria-expanded': open ? 'true' : 'false',
+        title: open ? '收起多出来的布局' : '还有 ' + hidden + ' 个预设',
+        onClick: function () { setOpen(function (was) { return !was; }); },
+      }, open ? [h('span', { key: 'a' }, '收起'), h(Icon, { key: 'i', name: 'chevron-down', size: 9 })] : [
+        h('span', { key: 'a' }, '更多'), h('span', { className: 'dsr-ws-presets__morecount', key: 'c' }, String(hidden)),
+      ]) : null,
+    ]),
+    h('div', { className: 'dsr-ws-presets__grid', key: 'grid', role: 'group', 'aria-label': '分屏布局预设' }, shown.map(function (preset) {
+      return h(WsPresetCard, {
+        key: preset.id, preset: preset, active: active,
+        onApply: function (item) {
+          if (typeof controller.fillAndApplySplitPreset === 'function') {
+            controller.fillAndApplySplitPreset(item, Array.isArray(props.candidates) ? props.candidates : []);
+          } else if (typeof controller.applySplitPreset === 'function') controller.applySplitPreset(item);
+        },
+        onDelete: function (id) { if (typeof controller.deleteSplitPreset === 'function') controller.deleteSplitPreset(id); },
+        onDropSession: function (item, id) {
+          if (typeof controller.dropSessionOnPreset === 'function') controller.dropSessionOnPreset(item, id);
+          else if (typeof controller.fillAndApplySplitPreset === 'function') {
+            controller.fillAndApplySplitPreset(item, [id].concat(Array.isArray(props.candidates) ? props.candidates : []));
+          }
+        },
+      });
+    })),
+    h('div', { className: 'dsr-ws-presets__save', key: 'save' }, [
+      h('input', {
+        type: 'text', value: draft, className: 'dsr-ws-presets__input', key: 'input',
+        placeholder: '把当前布局存成预设', 'aria-label': '预设名称',
+        maxLength: 24,
+        onChange: function (event) { setDraft(event.target.value); setOpen(true); },
+        onKeyDown: function (event) {
+          if (event.key === 'Escape') { event.stopPropagation(); setDraft(''); return; }
+          if (event.key === 'Enter') { event.preventDefault(); commit(); }
+        },
+      }),
+      h('button', {
+        type: 'button', className: 'dsr-ws-ghost', key: 'commit',
+        disabled: draft.trim() === '',
+        title: presetNames.has(draft.trim()) ? '同名预设会被这一版覆盖' : '把列数、列宽、行高和每格大小一起存下来',
+        onClick: commit,
+      }, presetNames.has(draft.trim()) ? '覆盖' : '存下'),
+    ]),
+  ]);
+}
+
 /**
  * The dock's pages, in order: the last one you were on is where it reopens.
  * Live and pinned sessions share one page — they are the same question ("which
@@ -965,7 +1145,7 @@ function SessionDock(props) {
       // A dialog opened over the dock owns Esc; closing the dock under it would
       // leave the reader looking at a dialog with nothing behind it.
       if (typeof document.querySelector === 'function'
-        && document.querySelector('.dsr-tabbar__picker, .dsr-mrelay, .dsr-rollback__panel') !== null) return;
+        && document.querySelector('.dsr-tabbar__picker, .dsr-mrelay') !== null) return;
       controller.setDockOpen(false);
     };
     window.addEventListener('keydown', onKey);
@@ -993,6 +1173,10 @@ function SessionDock(props) {
     window.addEventListener('pointercancel', up);
   };
   if (!open) return null;
+  // A click on the strip re-renders this panel on the plugin's own seat; if a
+  // page throws, the reader loses the dock they were working in, so every page
+  // is rendered through the guard and the message names which one failed.
+  const pageId = tab === 'split' ? 'split' : (tab === 'relay' ? 'relay' : (tab === 'archive' ? 'archive' : 'sessions'));
   const paneIds = Array.isArray(split.ids) ? split.ids : [];
   // Pinned rows that are also live ride in the live block, so a session never
   // shows up twice in one list; an archived session keeps its pin on disk but is
@@ -1054,7 +1238,7 @@ function SessionDock(props) {
         h('p', { className: 'dsr-ws-dock__sub', key: 's' }, (function () {
           const waiting = active.filter(function (entry) { return entry.status === 'approval' || entry.status === 'question'; }).length;
           const working = active.filter(function (entry) { return entry.running === true && entry.status !== 'approval' && entry.status !== 'question'; }).length;
-          return [waiting > 0 ? waiting + ' 个等你处理' : '', working > 0 ? working + ' 个在跑' : '', relays.length > 0 ? relays.length + ' 条接力' : ''].filter(Boolean).join(' · ')
+          return [waiting > 0 ? waiting + ' 个等你处理' : '', working > 0 ? working + ' 个在跑' : '', (relays || []).length > 0 ? relays.length + ' 条接力' : ''].filter(Boolean).join(' · ')
             || '没有在跑或等你的会话';
         })()),
       ]),
@@ -1073,16 +1257,17 @@ function SessionDock(props) {
     h('div', { className: 'dsr-ws-dock__tabs', key: 'tabs', role: 'tablist', 'aria-label': '会话坞分类' }, [
       { value: 'sessions', label: '会话', icon: 'turn', count: active.length + pinnedRows.length },
       { value: 'split', label: '分屏', icon: 'split', count: paneIds.length },
-      { value: 'relay', label: '接力', icon: 'relay', count: relays.length },
+      { value: 'relay', label: '接力', icon: 'relay', count: (relays || []).length },
       { value: 'archive', label: '归档', icon: 'archive', count: archived.length },
     ].map(function (item) {
       return h('button', {
         type: 'button', key: item.value, role: 'tab', 'aria-selected': tab === item.value,
+        'data-docktab': item.value,
         className: cx('dsr-ws-dock__tab', tab === item.value && 'is-active'),
         onClick: function () { setTab(item.value); },
       }, [h(Icon, { key: 'i', name: item.icon, size: 12 }), h('span', { key: 'l' }, item.label), h('span', { className: 'dsr-ws-dock__tabcount', key: 'c' }, String(item.count))]);
     })),
-    h('div', { className: 'dsr-ws-dock__body', key: 'body' }, (function () {
+    h('div', { className: 'dsr-ws-dock__body', key: 'body' }, h(WsDockPage, { page: pageId, resetKey: tab, onReset: function () { setTab('sessions'); } }, (function () {
       if (tab === 'sessions') {
         const nodes = [];
         nodes.push(h('div', { className: 'dsr-ws-dock__filter', key: 'filter' }, [
@@ -1160,16 +1345,27 @@ function SessionDock(props) {
         return nodes;
       }
       if (tab === 'split') {
+        // An older host snapshot has no split block at all; the page still
+        // renders, with nothing on the board.
+        const safeSplit = split && typeof split === 'object' ? split : {};
+        // Presets top up the board from the same ranked list "铺满活跃" uses, so
+        // picking a layout on an empty board fills it in one click.
+        const presetCandidates = [state.currentId].concat(active.map(function (entry) { return entry.id; }), pinnedRows.map(function (entry) { return entry.id; }))
+          .filter(function (id, index, list) { return typeof id === 'string' && id !== '' && list.indexOf(id) === index; });
         return [
           h('div', { className: 'dsr-ws-sectionhead', key: 'head' }, [
             h('span', { className: 'dsr-ws-sectionhead__title', key: 't' }, '分屏'),
             h('span', { className: 'dsr-ws-sectionhead__hint', key: 'h' }, paneIds.length + ' / ' + WS_MAX_PANES),
           ]),
+          h(WsSplitPresets, {
+            key: 'presets', controller: controller, presets: safeSplit.presets || [], active: safeSplit.presetId || '',
+            candidates: presetCandidates,
+          }),
           h('div', { className: 'dsr-ws-splitctl', key: 'ctl' }, [
             h('div', { className: 'dsr-ws-splitctl__row', key: 'row' }, [
               h('span', { className: 'dsr-ws-splitctl__label', key: 'l' }, '列数'),
               h(WsSegmented, {
-                key: 'cols', label: '分屏列数', value: Number(split.columns) || 0,
+                key: 'cols', label: '分屏列数', value: Number(safeSplit.columns) || 0,
                 options: [{ value: 0, label: '自动', title: '按窗格数量自动排布' }, { value: 2, label: '2 列' }, { value: 3, label: '3 列' }],
                 onChange: function (value) { controller.setSplitColumns(value); },
               }),
@@ -1178,7 +1374,7 @@ function SessionDock(props) {
               h('button', {
                 type: 'button', className: 'dsr-ws-primary', key: 'open',
                 onClick: function () { controller.showSplit(); },
-              }, split.open ? '进入分屏面板' : '打开分屏监控'),
+              }, safeSplit.open ? '进入分屏面板' : '打开分屏监控'),
               h('button', {
                 type: 'button', className: 'dsr-ws-ghost', key: 'fill',
                 disabled: paneIds.length >= WS_MAX_PANES || active.length + pinnedRows.length === 0,
@@ -1238,7 +1434,7 @@ function SessionDock(props) {
                   h('button', {
                     type: 'button', className: 'dsr-ws-pane-row__main', key: 'main',
                     title: '在分屏里聚焦 ' + wsTitle(entry, id),
-                    onClick: function () { controller.focusPane(id); controller.showSplit(); },
+                    onClick: function () { focusSplitPane(controller, id); controller.showSplit(); },
                   }, [
                     h('span', { className: 'dsr-ws-pane-row__title', key: 't' }, wsTitle(entry, id)),
                     h('span', { className: 'dsr-ws-pane-row__meta', key: 'm' }, [wsStatus(entry), split.solo === id ? '单屏' : '', wsAgo(entry.updatedAt, now)].filter(Boolean).join(' · ')),
@@ -1313,18 +1509,22 @@ function SessionDock(props) {
         return [
           h('div', { className: 'dsr-ws-sectionhead', key: 'head' }, [
             h('span', { className: 'dsr-ws-sectionhead__title', key: 't' }, '会话接力'),
+            typeof controller.openWorkflowStudio === 'function' && h('button', {
+              type: 'button', className: 'dsr-ws-link', key: 'workflow',
+              onClick: () => controller.openWorkflowStudio(),
+            }, '节点工作流'),
             h('button', {
               type: 'button', className: 'dsr-ws-link', key: 'new',
               onClick: function () { controller.openRelayEditor({ sourceId: state.currentId || '' }); },
             }, '新建接力'),
           ]),
-          relays.length === 0
+          (relays || []).length === 0
             ? h(WsEmpty, {
               key: 'empty', icon: 'relay', title: '还没有接力',
               text: '一个会话跑完，可以自动把下一棒交给它自己，也可以交给另一个会话，并指定模型与思考强度。',
               label: '新建一条', onAction: function () { controller.openRelayEditor({ sourceId: state.currentId || '' }); },
             })
-            : relays.map(function (relay) {
+            : (relays || []).map(function (relay) {
               return h(WsRelayRow, { key: 'relay-' + relay.id, relay: relay, state: state, controller: controller });
             }),
           journal.length > 0 ? h('div', { className: 'dsr-ws-relaylog', key: 'log' }, [
@@ -1356,12 +1556,47 @@ function SessionDock(props) {
               return h(WsArchiveRow, { key: 'arch-' + entry.id, entry: entry, state: state, controller: controller, now: now });
             }),
       ];
-    })()),
+    })())),
     h('footer', { className: 'dsr-ws-dock__foot', key: 'foot' }, [
       h('span', { className: 'dsr-ws-dock__foottext', key: 't' }, 'Esc 收起 · 30 分钟检查一次归档'),
       h('button', { type: 'button', className: 'dsr-ws-link', key: 'radar', onClick: function () { controller.openOverview(); } }, '打开雷达'),
     ]),
   ]);
+}
+
+/**
+ * One dock page, rendered so a throw inside it costs that page and not the
+ * whole dock. The strip stays usable, so the reader can get to another page.
+ */
+class WsDockPage extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+    this.retry = this.retry.bind(this);
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error: error || new Error('render failed') };
+  }
+
+  componentDidUpdate(prev) {
+    // Switching pages is the way out of a broken one.
+    if (prev.resetKey !== this.props.resetKey && this.state.error !== null) this.setState({ error: null });
+  }
+
+  retry() {
+    this.setState({ error: null });
+    this.props.onReset();
+  }
+
+  render() {
+    if (this.state.error === null) return this.props.children;
+    return h('div', { className: 'dsr-ws-pagefail', role: 'alert' }, [
+      h('p', { className: 'dsr-ws-pagefail__title', key: 't' }, '这一页没能画出来'),
+      h('p', { className: 'dsr-ws-pagefail__text', key: 'x' }, String(this.state.error.message || this.state.error)),
+      h('button', { type: 'button', className: 'dsr-ws-link', key: 'b', onClick: this.retry }, '回到会话页'),
+    ]);
+  }
 }
 
 /* ---- split board ---------------------------------------------------------- */
@@ -1450,11 +1685,17 @@ class WsLiveBoundary extends React.Component {
 }
 
 /**
- * The real conversation, not a telemetry copy: the host's reusable
- * `conversation.content` factory is rendered behind an explicit SessionProvider,
- * so every pane has the composer, tool cards, approvals and message stream of a
- * normal session. The factory owns the conversation's own child slots, so a pane
- * never has to (and must not) redeclare them.
+ * The real conversation, not a telemetry copy.
+ *
+ * A pane is the host's own conversation seat, rendered under an explicit
+ * SessionProvider bound to one retained session: the same slot tree an ordinary
+ * session renders, so the pane has that session's header, message stream, tool
+ * cards, approvals and composer. The pane renders the seat's own
+ * `main.conversation` child, which is the host's whole per-session view -
+ * header, transcript, composer and all. That view also publishes the width its
+ * chat column is allowed to use, so every pane wraps its text at a readable
+ * measure no matter how narrow the pane gets; rendering pieces of it separately
+ * would lose exactly that.
  */
 // Memoised so the board's clock never re-renders a live conversation subtree;
 // its session binding owns its own updates.
@@ -1473,10 +1714,8 @@ const WsLiveConversation = React.memo(function WsLiveConversation(props) {
       h('span', { key: 't' }, '正在连接会话…'),
     ]);
   }
-  // The conversation factory owns its own child slots and its own composer; the
-  // pane supplies nothing but the session it is bound to.
   return h(props.SessionProvider, { session: sessionState.reference }, h('div', { className: 'dsr-split-pane__slot' }, [
-    props.renderFactory('conversation.content', { variant: 'split', phase: 'active', hero: false }, { key: 'content' }),
+    props.renderSlot('main.conversation', {}),
   ]));
 });
 
@@ -1500,6 +1739,32 @@ function PaneClock(props) {
   return h('span', { className: 'dsr-split-pane__clock', title: running ? '本轮已运行' : '本轮耗时' }, wsClock(ms));
 }
 
+// Keyboard navigation follows the actual rectangles, including stacked panes and
+// merged tracks. At most six bounds are read, only on a pane-shell key press.
+function adjacentSplitPane(current, key) {
+  const panes = Array.from(current.parentElement.querySelectorAll(':scope > [data-dsr-pane]'));
+  if (key === 'Home' || key === 'End') return key === 'Home' ? panes[0] : panes[panes.length - 1];
+  const horizontal = key === 'ArrowLeft' || key === 'ArrowRight';
+  const forward = key === 'ArrowRight' || key === 'ArrowDown';
+  const start = horizontal ? 'left' : 'top';
+  const end = horizontal ? 'right' : 'bottom';
+  const near = horizontal ? 'top' : 'left';
+  const far = horizontal ? 'bottom' : 'right';
+  const from = current.getBoundingClientRect();
+  let winner = null;
+  let score = Infinity;
+  for (const pane of panes) {
+    if (pane === current) continue;
+    const rect = pane.getBoundingClientRect();
+    const distance = forward ? rect[start] - from[end] : from[start] - rect[end];
+    if (distance < 0) continue;
+    const offset = Math.max(0, rect[near] - from[far], from[near] - rect[far]);
+    const rank = distance + offset * 2 + Math.abs(rect[near] - from[near]) / 100;
+    if (rank < score) { winner = pane; score = rank; }
+  }
+  return winner;
+}
+
 /** One monitored session: its chrome, its live status and its conversation. */
 const SplitPane = React.memo(function SplitPane(props) {
   const controller = props.controller;
@@ -1516,9 +1781,12 @@ const SplitPane = React.memo(function SplitPane(props) {
     const active = typeof document !== 'undefined' ? document.activeElement : null;
     const typing = active === null || active === undefined || active === document.body
       || active.tagName === 'TEXTAREA' || active.isContentEditable === true;
-    if (focused && !wasFocused.current && typing && paneRef.current) {
+    // Never redirect a click or Tab already inside this pane (e.g. from
+    // the second editor to the first), or a caret that moved before the timer.
+    if (focused && !wasFocused.current && typing && paneRef.current && !paneRef.current.contains(active)) {
       const timer = setTimeout(function () {
-        const input = paneRef.current && paneRef.current.querySelector('textarea, [contenteditable="true"]');
+        if (!paneRef.current || document.activeElement !== active) return;
+        const input = paneRef.current.querySelector('textarea, [contenteditable="true"]');
         if (input && typeof input.focus === 'function') input.focus({ preventScroll: true });
       }, 0);
       wasFocused.current = true;
@@ -1529,7 +1797,7 @@ const SplitPane = React.memo(function SplitPane(props) {
   }, [focused]);
   const turns = props.turns;
   const live = props.live;
-  const canLive = live && typeof live.renderFactory === 'function' && typeof live.SessionProvider === 'function';
+  const canLive = live && typeof live.renderSlot === 'function' && typeof live.SessionProvider === 'function';
   const fallbackFeed = h('div', { className: 'dsr-split-pane__feed', key: 'feed' }, turns.length === 0
     ? h('div', { className: 'dsr-split-pane__empty', key: 'empty' }, [
       h(Icon, { name: 'turn', size: 15, key: 'i' }),
@@ -1538,10 +1806,8 @@ const SplitPane = React.memo(function SplitPane(props) {
     ])
     : turns.slice(-4).reverse().map(function (turn) { return h(WsTurnPreview, { key: 'turn-' + turn.index, turn: turn }); }));
   // A pane is the session area and nothing else: the host draws its own header,
-  // status bar and composer, so the board adds no frame of its own. The only
-  // chrome left is the focus hairline and the status rule, both drawn with a
-  // pseudo element so the conversation keeps every pixel of the pane.
-  return h('article', {
+  // status bar and composer, so the board adds no frame of its own.
+  const shell = {
     ref: paneRef,
     'data-dsr-pane': id,
     className: cx('dsr-split-pane', focused && 'is-focused', entry.running === true && 'is-running', props.base === true && 'is-base'),
@@ -1556,28 +1822,65 @@ const SplitPane = React.memo(function SplitPane(props) {
     },
     tabIndex: 0,
     'aria-label': wsTitle(entry, id) + ' 的分屏',
+    'aria-current': focused ? 'true' : undefined,
+    'aria-keyshortcuts': 'ArrowLeft ArrowRight ArrowUp ArrowDown Home End Enter Escape',
+    'aria-description': '方向键切换窗格，Enter ' + (solo ? '恢复全部窗格' : '只看此窗格') + '，Esc 返回。',
     onMouseDown: function () { if (!focused) controller.focusPane(id); },
-    onKeyDown: function (event) {
-      if (event.key === 'Escape' && focused && event.target === event.currentTarget) { event.preventDefault(); controller.hideSplit(); }
+    // Clicking straight into a pane's composer must count as choosing that pane:
+    // typing here decides which session the next question goes to, and the
+    // dock's highlighted row has to follow it.
+    onInput: function () { if (!focused) controller.focusPane(id); },
+    onFocus: function (event) {
+      // Keyboard focus entering the shell or a child control should follow the
+      // same session as a click, but a host dialog rendered into a portal should not.
+      if (!focused && event.currentTarget.contains(event.target)) controller.focusPane(id);
     },
-  }, canLive
-    ? h(WsLiveBoundary, { key: 'live-boundary' }, h(WsLiveConversation, {
+    onKeyDown: function (event) {
+      if (event.target !== event.currentTarget || event.defaultPrevented || event.isComposing
+        || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const key = event.key;
+      if (key === 'Enter' || key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.repeat) return;
+        if (key === 'Escape' && !solo) controller.hideSplit();
+        else controller.toggleSolo(id);
+      } else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(key)) {
+        event.preventDefault();
+        event.stopPropagation();
+        const next = adjacentSplitPane(event.currentTarget, key);
+        if (next) next.focus();
+      }
+    },
+  };
+    // The mount is what the board's own `[data-dsr-pane]` counts and what the
+    // grid tracks anchor to; it must also survive as the outer box around the
+    // article, which is why the article is the only thing inside it.
+  // A host that gave this seat its session-scoped child renders the real
+  // conversation. Any other host gets the turn list - but it cannot be handed
+  // to `article` as its child: a stray child would be parented into the host's
+  // own conversation and break its layout.
+  if (!canLive) {
+    return h('article', shell, h('div', { className: 'dsr-split-pane__body', key: 'body' }, fallbackFeed));
+  }
+  return h('div', { className: 'dsr-split-pane__mount' }, h('article', shell,
+    h(WsLiveBoundary, { key: 'live-boundary' }, h(WsLiveConversation, {
       controller: controller,
       id: id,
-      renderFactory: live.renderFactory,
+      renderSlot: live.renderSlot,
       SessionProvider: live.SessionProvider,
-    }))
-    : fallbackFeed);
+    }))));
 }, function (a, b) {
   return a.id === b.id && a.entry === b.entry && a.turns === b.turns
     && a.focused === b.focused && a.live === b.live
+    && a.solo === b.solo
     && a.column === b.column && a.row === b.row && a.spanC === b.spanC && a.spanR === b.spanR
     && a.base === b.base && a.stallMs === b.stallMs;
 });
 
 /** How many columns of a readable width fit the board's track area right now. */
 function useBoardFit(columns) {
-  const [width, setWidth] = useState(0);
+  const [fit, setFit] = useState({ width: 0, rightInset: 0 });
   // A callback ref, not a mount-time effect: an empty board renders no grid at
   // all, so the node this has to watch appears and disappears with the panes.
   const observerRef = useRef(null);
@@ -1589,7 +1892,11 @@ function useBoardFit(columns) {
     }
     if (node === null || typeof ResizeObserver !== 'function') return;
     const next = new ResizeObserver(function (entries) {
-      setWidth(Math.round(entries[0].contentRect.width));
+      const width = Math.round(entries[0].contentRect.width);
+      // The host's right sidebar may already occupy most of the dock.
+      // Do not deduct that area twice when calculating readable columns.
+      const rightInset = Math.max(0, Math.round(window.innerWidth - node.getBoundingClientRect().right));
+      setFit(prev => prev.width === width && prev.rightInset === rightInset ? prev : { width, rightInset });
     });
     observerRef.current = next;
     next.observe(node);
@@ -1602,8 +1909,9 @@ function useBoardFit(columns) {
       }
     };
   }, []);
-  const count = Math.max(1, Math.floor((width - (columns - 1) * SPLIT_DIVIDER_SIZE) / SPLIT_MIN_COL));
-  return { ref: ref, columns: width > 0 ? count : columns };
+  // n columns need n - 1 dividers, not the maximum layout's divider count.
+  const count = Math.max(1, Math.floor((fit.width + SPLIT_DIVIDER_SIZE) / (SPLIT_MIN_COL + SPLIT_DIVIDER_SIZE)));
+  return { ref, columns: fit.width > 0 ? count : columns, rightInset: fit.rightInset };
 }
 
 /**
@@ -1627,6 +1935,11 @@ function useHostSidebarVar() {
       const board = center === null ? null : center.getBoundingClientRect();
       if (board !== null && board.left > 0) root.style.setProperty('--dsr-center-left', Math.round(board.left) + 'px');
       else root.style.removeProperty('--dsr-center-left');
+      // A host that still paints its own conversation header above this column
+      // would have a pane cover it. The panes therefore start where an ordinary
+      // conversation starts, whatever the strip height happens to be.
+      if (board !== null && board.top > 0) root.style.setProperty('--dsr-center-top', Math.round(board.top) + 'px');
+      else root.style.removeProperty('--dsr-center-top');
     };
     measure();
     let observer = null;
@@ -1700,101 +2013,29 @@ function SplitWorkspace(props) {
   const boardFit = useBoardFit(columns);
   const boardColumns = narrow ? 1 : Math.max(1, Math.min(columns, boardFit.columns));
   const pinned = Array.isArray(state.pinnedIds) ? state.pinnedIds : [];
+  // Moving focus moves the host's own conversation too. Every pane is a real
+  // session and carries its own composer, so focus alone would leave the input
+  // another key sends to pointing at whatever session the host still had
+  // selected. Handing the host the focused pane keeps typing - including a
+  // shortcut or a submission from a scrolled-away pane - in the same session,
+  // and makes the tab strip mark the pane you are writing into.
+  useEffect(function () {
+    const focused = split.focusId;
+    if (typeof focused !== 'string' || focused === '' || focused === state.currentId) return;
+    if (typeof controller.openSession !== 'function') return;
+    controller.openSession(focused);
+  }, [split.focusId, controller]);
 
-  // ---- custom layout -------------------------------------------------------
-  // The grid is described by track ratios rather than pixels, so a resize, a
-  // reload or another pane count keeps the proportions the reader dragged. The
-  // in-flight drag lives in local state: the store is written once, on release,
-  // so a pointermove never re-publishes the whole radar.
-  // Per-pane size: {id: {c, r}} lets one session claim two columns or two rows.
-  const spans = split.spans !== null && typeof split.spans === 'object' ? split.spans : {};
-  const layout = splitPaneLayout(visible.map(function (pane) { return pane.id; }), boardColumns, spans);
-  const slotOf = function (id) {
-    return layout.panes.find(function (pane) { return pane.id === id; }) || { row: 0, col: 0, spanC: 1, spanR: 1 };
-  };
-  const rows = layout.rows;
-  // A divider that a spanning pane covers cannot be dragged: it is hidden so the
-  // big pane stays whole, and the 等宽 button still resets everything.
-  const coveredCols = new Set();
-  const coveredRows = new Set();
-  for (const pane of layout.panes) {
-    for (let c = pane.col; c < pane.col + pane.spanC - 1; c += 1) coveredCols.add(c);
-    for (let rr = pane.row; rr < pane.row + pane.spanR - 1; rr += 1) coveredRows.add(rr);
-  }
-  const [dragLayout, setDragLayout] = useState(null);
-  const dividerDrag = useRef(null);
-  const colRatios = dragLayout !== null && dragLayout.axis === 'cols'
-    ? dragLayout.ratios
-    : normalizeSplitRatios(split.colRatios, boardColumns);
-  const rowRatios = dragLayout !== null && dragLayout.axis === 'rows'
-    ? dragLayout.ratios
-    : normalizeSplitRatios(split.rowRatios, rows);
-  const customised = !splitRatiosAreEven(colRatios, boardColumns) || !splitRatiosAreEven(rowRatios, rows);
-  const trackTemplate = function (ratios, minimum) {
-    return ratios.map(function (share) { return 'minmax(' + minimum + ', ' + share.toFixed(4) + 'fr)'; }).join(' ' + SPLIT_DIVIDER_SIZE + 'px ');
-  };
-  const startDivider = function (axis, index) {
-    return function (event) {
-      if (event.button !== undefined && event.button !== 0) return;
-      const grid = event.currentTarget.closest('.dsr-split__grid');
-      if (grid === null) return;
-      const rect = grid.getBoundingClientRect();
-      const ratios = axis === 'cols' ? colRatios : rowRatios;
-      const size = axis === 'cols' ? rect.width : rect.height;
-      const usable = Math.max(1, size - (ratios.length - 1) * SPLIT_DIVIDER_SIZE);
-      dividerDrag.current = { axis: axis, index: index, base: ratios, latest: ratios, moved: false, usable: usable, start: axis === 'cols' ? event.clientX : event.clientY };
-      try { event.currentTarget.setPointerCapture(event.pointerId); } catch (error) { /* best-effort */ }
-      event.preventDefault();
-    };
-  };
-  const moveDivider = function (event) {
-    const drag = dividerDrag.current;
-    if (drag === null) return;
-    const position = drag.axis === 'cols' ? event.clientX : event.clientY;
-    // Every frame is measured against the ratios the drag started from, so a
-    // long drag never accumulates rounding drift.
-    const ratios = resizeSplitRatios(drag.base, drag.base.length, drag.index, (position - drag.start) / drag.usable);
-    drag.latest = ratios;
-    drag.moved = true;
-    setDragLayout({ axis: drag.axis, ratios: ratios });
-  };
-  const endDivider = function (event) {
-    const drag = dividerDrag.current;
-    if (drag === null) return;
-    dividerDrag.current = null;
-    try { event.currentTarget.releasePointerCapture(event.pointerId); } catch (error) { /* best-effort */ }
-    setDragLayout(null);
-    // The last frame lives on the drag record: a state update may not have
-    // flushed yet when the pointer goes up within one frame.
-    if (!drag.moved) return;
-    if (typeof controller.setSplitRatios === 'function') controller.setSplitRatios(drag.axis, drag.latest);
-  };
-  const dividerProps = function (axis, index) {
-    return {
-      key: 'divider-' + axis + '-' + index,
-      className: cx('dsr-split__divider', axis === 'rows' && 'is-h'),
-      role: 'separator',
-      tabIndex: 0,
-      'aria-orientation': axis === 'cols' ? 'vertical' : 'horizontal',
-      title: axis === 'cols' ? '拖动调整列宽，双击恢复等宽' : '拖动调整行高，双击恢复等高',
-      style: axis === 'cols'
-        ? { gridColumn: String(index * 2 + 2), gridRow: '1 / -1' }
-        : { gridColumn: '1 / -1', gridRow: String(index * 2 + 2) },
-      onPointerDown: startDivider(axis, index),
-      onPointerMove: moveDivider,
-      onPointerUp: endDivider,
-      onPointerCancel: endDivider,
-      onDoubleClick: function () { if (typeof controller.resetSplitLayout === 'function') controller.resetSplitLayout(); },
-      onKeyDown: function (event) {
-        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
-        event.preventDefault();
-        const positive = event.key === 'ArrowRight' || event.key === 'ArrowDown';
-        const current = axis === 'cols' ? colRatios : rowRatios;
-        const next = resizeSplitRatios(current, current.length, index, (positive ? 1 : -1) * 0.04);
-        if (typeof controller.setSplitRatios === 'function') controller.setSplitRatios(axis, next);
-      },
-    };
-  };
+  // A board switched on from a shortcut has no focused pane yet; focusing the
+  // one the host is showing means the composer you land on is the composer a
+  // keystroke goes to without a click first.
+  useEffect(function () {
+    if (ids.length === 0) return;
+    const focusId = typeof split.focusId === 'string' ? split.focusId : '';
+    if (focusId !== '' && ids.includes(focusId)) return;
+    const first = typeof state.currentId === 'string' && ids.includes(state.currentId) ? state.currentId : ids[0];
+    if (typeof first === 'string' && typeof controller.focusPane === 'function') controller.focusPane(first);
+  }, [ids.join('|'), split.focusId, controller]);
 
   if (ids.length === 0) {
     return h('section', { className: 'dsr-split dsr-split--empty' }, [
@@ -1818,6 +2059,116 @@ function SplitWorkspace(props) {
       ]),
     ]);
   }
+
+  // ---- custom layout -------------------------------------------------------
+  // The grid is described by track ratios rather than pixels, so a resize, a
+  // reload or another pane count keeps the proportions the reader dragged. The
+  // in-flight drag lives in local state: the store is written once, on release,
+  // so a pointermove never re-publishes the whole radar.
+  // Per-pane size: {id: {c, r}} lets one session claim two columns or two rows.
+  const spans = split.spans !== null && typeof split.spans === 'object' ? split.spans : {};
+  const visibleIds = visible.map(pane => pane.id);
+  // A lone session on the final row can use the empty tracks. This is a view
+  // decision only: never rewrite a user's stored sizes or span preferences.
+  const fillLast = boardColumns > 1 && visibleIds.length > boardColumns && visibleIds.length % boardColumns === 1
+    && !Number(split.columns) && !visibleIds.some(id => spans[id]);
+  const layout = splitPaneLayout(visibleIds, boardColumns, fillLast
+    ? { [visibleIds[visibleIds.length - 1]]: { c: boardColumns, r: 1 } }
+    : spans);
+  const slotOf = function (id) {
+    return layout.panes.find(function (pane) { return pane.id === id; }) || { row: 0, col: 0, spanC: 1, spanR: 1 };
+  };
+  const rows = layout.rows;
+  const [dragLayout, setDragLayout] = useState(null);
+  const dividerDrag = useRef(null);
+  const colRatios = dragLayout !== null && dragLayout.axis === 'cols'
+    ? dragLayout.ratios
+    : normalizeSplitRatios(split.colRatios, boardColumns);
+  const rowRatios = dragLayout !== null && dragLayout.axis === 'rows'
+    ? dragLayout.ratios
+    : normalizeSplitRatios(split.rowRatios, rows);
+  const trackTemplate = function (ratios, minimum) {
+    return ratios.map(function (share) { return 'minmax(' + minimum + ', ' + share.toFixed(4) + 'fr)'; }).join(' ' + SPLIT_DIVIDER_SIZE + 'px ');
+  };
+  const startDivider = function (axis, index) {
+    return function (event) {
+      if (dividerDrag.current || (event.button !== undefined && event.button !== 0)) return;
+      const grid = event.currentTarget.closest('.dsr-split__grid');
+      if (grid === null) return;
+      // clientWidth/Height exclude scrollbars. Padding includes the dock's
+      // reservation and is not draggable track space. In a stacked, scrolling
+      // layout the tracks can be taller than the visible grid.
+      const style = getComputedStyle(grid);
+      const ratios = axis === 'cols' ? colRatios : rowRatios;
+      const size = axis === 'cols'
+        ? grid.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
+        : grid.scrollHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+      const usable = Math.max(1, size - (ratios.length - 1) * SPLIT_DIVIDER_SIZE);
+      dividerDrag.current = { pointerId: event.pointerId, axis: axis, index: index, base: ratios, latest: ratios, moved: false, usable: usable, start: axis === 'cols' ? event.clientX : event.clientY };
+      try { event.currentTarget.setPointerCapture(event.pointerId); } catch (error) { /* best-effort */ }
+      event.preventDefault();
+    };
+  };
+  const moveDivider = function (event) {
+    const drag = dividerDrag.current;
+    if (drag === null || drag.pointerId !== event.pointerId) return;
+    const position = drag.axis === 'cols' ? event.clientX : event.clientY;
+    // Every frame is measured against the ratios the drag started from, so a
+    // long drag never accumulates rounding drift.
+    const ratios = resizeSplitRatios(drag.base, drag.base.length, drag.index, (position - drag.start) / drag.usable);
+    drag.latest = ratios;
+    drag.moved = true;
+    setDragLayout({ axis: drag.axis, ratios: ratios });
+  };
+  const endDivider = function (event) {
+    const drag = dividerDrag.current;
+    if (drag === null || drag.pointerId !== event.pointerId) return;
+    dividerDrag.current = null;
+    try { event.currentTarget.releasePointerCapture(event.pointerId); } catch (error) { /* best-effort */ }
+    setDragLayout(null);
+    // The last frame lives on the drag record: a state update may not have
+    // flushed yet when the pointer goes up within one frame.
+    if (!drag.moved || event.type === 'pointercancel' || event.type === 'lostpointercapture') return;
+    if (typeof controller.setSplitRatios === 'function') controller.setSplitRatios(drag.axis, drag.latest);
+  };
+  const dividerProps = function (axis, index, start, end) {
+    const extent = String(start * 2 + 1) + ' / ' + String(end * 2);
+    return {
+      key: 'divider-' + axis + '-' + index + '-' + start,
+      className: cx('dsr-split__divider', axis === 'rows' && 'is-h'),
+      role: 'separator',
+      tabIndex: 0,
+      'aria-label': axis === 'cols' ? '调整分屏列宽' : '调整分屏行高',
+      'aria-valuenow': Math.round((axis === 'cols' ? colRatios : rowRatios).slice(0, index + 1).reduce((sum, value) => sum + value, 0) * 100),
+      'aria-orientation': axis === 'cols' ? 'vertical' : 'horizontal',
+      title: (axis === 'cols' ? '拖动或按左右键调整列宽' : '拖动或按上下键调整行高') + '，双击或按 Enter 重置布局',
+      style: axis === 'cols'
+        ? { gridColumn: String(index * 2 + 2), gridRow: extent }
+        : { gridColumn: extent, gridRow: String(index * 2 + 2) },
+      onPointerDown: startDivider(axis, index),
+      onPointerMove: moveDivider,
+      onPointerUp: endDivider,
+      onPointerCancel: endDivider,
+      onLostPointerCapture: endDivider,
+      onDoubleClick: function () { if (typeof controller.resetSplitLayout === 'function') controller.resetSplitLayout(); },
+      onKeyDown: function (event) {
+        if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || event.defaultPrevented) return;
+        if (event.key === 'Enter' && typeof controller.resetSplitLayout === 'function') {
+          event.preventDefault();
+          controller.resetSplitLayout();
+          return;
+        }
+        const keys = axis === 'cols' ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown'];
+        if (!keys.includes(event.key)) return;
+        event.preventDefault();
+        const positive = event.key === keys[1];
+        const current = axis === 'cols' ? colRatios : rowRatios;
+        const next = resizeSplitRatios(current, current.length, index, (positive ? 1 : -1) * 0.04);
+        if (typeof controller.setSplitRatios === 'function') controller.setSplitRatios(axis, next);
+      },
+    };
+  };
+
   // No board chrome at all: the panes are the session area and the dividers are
   // the only thing added between them. Everything else lives in the dock's split
   // tab, which is the one place management already had.
@@ -1828,7 +2179,11 @@ function SplitWorkspace(props) {
       // Divider tracks sit between the panes and carry the same 14px the gap
       // used to, so the resting layout is unchanged; dragging one just moves
       // share from one neighbouring track to the other.
-      style: { '--dsr-track-cols': trackTemplate(colRatios, '0px'), '--dsr-track-rows': trackTemplate(rowRatios, '300px') },
+      style: {
+        '--dsr-track-cols': trackTemplate(colRatios, '0px'),
+        '--dsr-track-rows': trackTemplate(rowRatios, '300px'),
+        '--dsr-board-inset': boardFit.rightInset + 'px',
+      },
       ref: boardFit.ref,
     }, visible.map(function (pane, position) {
       return h(SplitPane, {
@@ -1841,21 +2196,35 @@ function SplitWorkspace(props) {
         spanC: slotOf(pane.id).spanC,
         spanR: slotOf(pane.id).spanR,
         focused: split.focusId === pane.id,
+        solo: split.solo === pane.id,
         base: pane.id === state.currentId,
         stallMs: state.ringStallMs,
         controller: controller,
         live: props.live,
       });
     }), (function () {
-      // One divider between each pair of tracks, in both directions. Solo mode
-      // has a single track, so there is nothing to drag.
+      // A merged pane covers only its section of a divider. Keep the rest
+      // draggable (e.g. two narrow panes above one wide one).
       const dividers = [];
-      for (let index = 0; index < colRatios.length - 1; index += 1) {
-        if (!coveredCols.has(index)) dividers.push(h('div', dividerProps('cols', index)));
-      }
-      for (let index = 0; index < rowRatios.length - 1; index += 1) {
-        if (!coveredRows.has(index)) dividers.push(h('div', dividerProps('rows', index)));
-      }
+      const segments = function (axis, count, length) {
+        const vertical = axis === 'cols';
+        for (let index = 0; index < count - 1; index += 1) {
+          let first = 0;
+          for (let at = 0; at <= length; at += 1) {
+            const covered = at === length || layout.panes.some(function (pane) {
+              const x = vertical ? index : at;
+              const y = vertical ? at : index;
+              return x >= pane.col && x + (vertical ? 1 : 0) < pane.col + pane.spanC
+                && y >= pane.row && y + (vertical ? 0 : 1) < pane.row + pane.spanR;
+            });
+            if (!covered) continue;
+            if (at > first) dividers.push(h('div', dividerProps(axis, index, first, at)));
+            first = at + 1;
+          }
+        }
+      };
+      segments('cols', boardColumns, rows);
+      segments('rows', rows, boardColumns);
       return dividers;
     })()),
   ]);
@@ -2033,9 +2402,11 @@ function SessionPalette(props) {
   const openRef = useRef(open);
   openRef.current = open;
   const now = useWsNow(open, false);
-  const rows = useMemo(function () { return paletteMatches(entries, query); }, [entries, query]);
-  const workspaces = useMemo(function () { return paletteWorkspaces(entries); }, [entries]);
+  // Mounted globally for Ctrl+F: don't rank the entire roster while hidden.
   const parts = paletteQueryOf(query);
+  const rows = useMemo(function () { return open ? paletteMatches(entries, query) : []; }, [open, entries, query]);
+  const suggest = open && parts.completing;
+  const workspaces = useMemo(function () { return suggest ? paletteWorkspaces(entries) : []; }, [suggest, entries]);
   // While `@…` is still being typed, the matching workspaces are offered above
   // the rows; picking one completes the scope and the caret stays in the field.
   const suggestions = parts.completing
@@ -2205,155 +2576,6 @@ function SessionPalette(props) {
           h('kbd', { key: 'a' }, '↑↓'), ' 选择 · ', h('kbd', { key: 'b' }, 'Enter'), ' 打开 · ', h('kbd', { key: 'c' }, 'Esc'), ' 关闭',
         ]),
       ]),
-    ]),
-  ]);
-}
-
-/* ---- rewind dialog -------------------------------------------------------- */
-
-function RollbackDialog(props) {
-  const controller = props.controller;
-  const state = useRadar(controller);
-  const rollback = state.ui.rollback || { status: 'idle' };
-  const [revert, setRevert] = useState(false);
-  const [details, setDetails] = useState(true);
-  const status = rollback.status || 'idle';
-  useEffect(function () {
-    setRevert(rollback.revertFiles === true);
-  }, [rollback.status, rollback.sessionId, rollback.turnIndex]);
-  useEffect(function () {
-    if (status === 'idle') return undefined;
-    const onKey = function (event) {
-      if (event.key !== 'Escape' || status === 'running') return;
-      event.preventDefault();
-      controller.clearRollback();
-    };
-    document.addEventListener('keydown', onKey, true);
-    return function () { document.removeEventListener('keydown', onKey, true); };
-  }, [status, controller]);
-  if (status === 'idle') return null;
-  const summary = rollback.summary || {};
-  const files = Array.isArray(summary.files) ? summary.files : [];
-  const skipped = Array.isArray(summary.skipped) ? summary.skipped : [];
-  const observed = Array.isArray(summary.observed) ? summary.observed : [];
-  const warnings = Array.isArray(summary.warnings) ? summary.warnings : [];
-  const entry = wsEntry(state, rollback.sessionId);
-  const title = wsTitle(entry, rollback.sessionId);
-  const canRevert = (Number(summary.opCount) || 0) > 0;
-  const confirm = function () {
-    if (status === 'running') return;
-    controller.rollbackToRound(rollback.sessionId, rollback.turnIndex, { revertFiles: canRevert && revert });
-  };
-  const failed = rollback.report && Array.isArray(rollback.report.results) ? rollback.report.results.filter(function (item) { return item && item.ok === false; }) : [];
-  return h('div', { className: 'dsr-rollback', role: 'presentation', onMouseDown: function (event) { if (event.target === event.currentTarget && status !== 'running') controller.clearRollback(); } }, [
-    h('div', { className: 'dsr-rollback__panel', role: 'dialog', 'aria-modal': 'true', 'aria-label': '回退到某一轮' }, [
-      h('header', { className: 'dsr-rollback__head', key: 'head' }, [
-        h('span', { className: cx('dsr-rollback__mark', 'is-' + status), key: 'mark' }, h(Icon, { name: status === 'done' ? 'check' : 'undo', size: 16 })),
-        h('div', { className: 'dsr-rollback__copy', key: 'copy' }, [
-          h('h2', { className: 'dsr-rollback__title', key: 't' }, status === 'done' ? '已经切到新的分支' : status === 'confirm' ? '回退到第 ' + rollback.turnIndex + ' 轮' : status === 'running' ? '正在回退…' : status === 'loading' ? '正在准备回退…' : '回退没有完成'),
-          h('p', { className: 'dsr-rollback__sub', key: 's', title: title }, status === 'confirm' ? '会话：' + title + ' · 原会话不会被改写，会从这一轮末尾切出一条新分支。' : status === 'done' ? '原会话保持原样，新的分支已经打开。' : status === 'running' ? '正在校验记录并创建新分支。' : status === 'loading' ? '正在准备这一轮的回退计划，可以随时取消。' : '看看下面的原因，再决定怎么处理。'),
-        ]),
-        status !== 'running' ? h('button', { type: 'button', className: 'dsr-ws-icon is-lg', key: 'close', title: '关闭', onClick: function () { controller.clearRollback(); } }, h(Icon, { name: 'close', size: 12 })) : null,
-      ]),
-      status === 'confirm' ? h('div', { className: 'dsr-rollback__body', key: 'body' }, [
-        h('div', { className: 'dsr-rollback__flow', key: 'flow' }, [
-          h('div', { className: 'dsr-rollback__stop', key: 'a' }, [h('span', { className: 'dsr-rollback__stopmark', key: 'm' }, String(rollback.turnIndex)), h('span', { key: 't' }, '第 ' + rollback.turnIndex + ' 轮结束')]),
-          h('span', { className: 'dsr-rollback__arrow', key: 'arrow', 'aria-hidden': 'true' }, '→'),
-          h('div', { className: 'dsr-rollback__stop is-new', key: 'b' }, [h('span', { className: 'dsr-rollback__stopmark', key: 'm' }, h(Icon, { name: 'branch', size: 12 })), h('span', { key: 't' }, '新分支')]),
-        ]),
-        h('label', { className: cx('dsr-rollback__check', canRevert ? '' : 'is-disabled'), key: 'check' }, [
-          h('input', {
-            type: 'checkbox', checked: canRevert && revert, disabled: !canRevert,
-            onChange: function (event) { setRevert(event.target.checked); },
-          }),
-          h('span', { className: 'dsr-rollback__checkbox', key: 'box' }, h(Icon, { name: 'check', size: 10 })),
-          h('span', { className: 'dsr-rollback__checkcopy', key: 'copy' }, [
-            h('strong', { key: 't' }, canRevert ? '同时把工作区文件回退到这一轮结束时' : '这一轮之后没有可自动回退的文件改动'),
-            h('span', { key: 's' }, canRevert ? '会按相反顺序撤销 ' + summary.opCount + ' 处写入/替换，原文件先备份到临时目录；不能自动反解的改动会列在下面。' : '只切出新分支，磁盘上的文件保持现在的样子。'),
-          ]),
-        ]),
-        files.length > 0 ? h('div', { className: 'dsr-rollback__files', key: 'files' }, [
-          h('button', { type: 'button', className: 'dsr-rollback__fileshead', key: 'h', onClick: function () { setDetails(!details); }, 'aria-expanded': details ? 'true' : 'false' }, [
-            h(Icon, { name: details ? 'chevron-down' : 'chevron-right', size: 10, key: 'i' }),
-            h('span', { key: 't' }, files.filter(function (file) { return file.revertible !== false; }).length + ' / ' + files.length + ' 个文件可写回'),
-            h('span', { className: 'dsr-rollback__plus', key: 'p' }, '+' + files.reduce(function (sum, f) { return sum + (Number(f.added) || 0); }, 0)),
-            h('span', { className: 'dsr-rollback__minus', key: 'm' }, '−' + files.reduce(function (sum, f) { return sum + (Number(f.removed) || 0); }, 0)),
-          ]),
-          details ? h('div', { className: 'dsr-rollback__filelist', key: 'list' }, files.slice(0, 40).map(function (file) {
-            return h('div', { className: 'dsr-rollback__file', key: file.path }, [
-              h(Icon, { name: 'file', size: 10, key: 'i' }),
-              h('span', { className: 'dsr-rollback__filepath', key: 'p', title: file.path }, wsShortPath(file.path)),
-              h('span', { className: 'dsr-rollback__filemeta', key: 'm' }, [
-                '+' + (Number(file.added) || 0) + ' −' + (Number(file.removed) || 0),
-                file.ops + ' 处',
-                file.revertible === false ? (file.reason || '部分无法反解') : '',
-              ].filter(Boolean).join(' · ')),
-            ]);
-          })) : null,
-        ]) : null,
-        warnings.length > 0 ? h('ul', { className: 'dsr-rollback__warnings', key: 'warn' }, warnings.map(function (text, index) {
-          return h('li', { key: 'w' + index }, [h(Icon, { name: 'warning', size: 10, key: 'i' }), h('span', { key: 't' }, text)]);
-        })) : null,
-        skipped.length > 0 ? h('div', { className: 'dsr-rollback__skipped', key: 'skipped' }, [
-          h('span', { className: 'dsr-rollback__skippedtitle', key: 't' }, '这些改动不能自动反解'),
-          skipped.slice(0, 8).map(function (item) {
-            return h('span', { className: 'dsr-rollback__skiprow', key: item.path + item.turn }, [h('code', { key: 'p' }, wsShortPath(item.path)), h('span', { key: 'r' }, item.reason)]);
-          }),
-        ]) : null,
-        observed.length > 0 ? h('div', { className: 'dsr-rollback__skipped', key: 'observed' }, [
-          h('span', { className: 'dsr-rollback__skippedtitle', key: 't' }, '命令 / 脚本改过、只能查看的文件'),
-          observed.slice(0, 8).map(function (item) {
-            return h('span', { className: 'dsr-rollback__skiprow', key: 'observed-' + item.path }, [h('code', { key: 'p' }, wsShortPath(item.path)), h('span', { key: 'r' }, '第 ' + item.turn + ' 轮 · 需要手动处理')]);
-          }),
-        ]) : null,
-        h('div', { className: 'dsr-rollback__notice', key: 'notice' }, [
-          h(Icon, { name: 'warning', size: 11, key: 'i' }),
-          h('span', { key: 't' }, '文件回退直接改工作区。回退前会把原文件备份到系统临时目录，失败的那一处会跳过并报告。'),
-        ]),
-      ]) : null,
-      status === 'loading' ? h('div', { className: 'dsr-rollback__running', key: 'loading', role: 'status' }, [
-        h('span', { className: 'dsr-rollback__spinner', key: 'spinner' }),
-        h('p', { key: 't' }, '正在读取轮次与文件改动…'),
-        h('button', { type: 'button', className: 'dsr-ws-ghost', key: 'cancel', onClick: () => controller.clearRollback() }, '取消'),
-      ]) : null,
-      status === 'running' ? h('div', { className: 'dsr-rollback__running', key: 'running' }, [
-        h('span', { className: 'dsr-rollback__spinner', key: 'spinner' }),
-        h('p', { key: 't' }, '正在从第 ' + rollback.turnIndex + ' 轮切出新分支' + (rollback.revertFiles ? '，并写回文件…' : '…')),
-        h('span', { className: 'dsr-rollback__runninghint', key: 'h' }, '这一步不需要你操作，完成后会自动打开新分支。'),
-      ]) : null,
-      status === 'done' ? h('div', { className: 'dsr-rollback__body', key: 'done' }, [
-        h('div', { className: 'dsr-rollback__result', key: 'result' }, [
-          h('span', { className: 'dsr-rollback__resulticon', key: 'i' }, h(Icon, { name: 'check', size: 18 })),
-          h('div', { key: 'copy' }, [
-            h('strong', { key: 't' }, '新分支已从第 ' + rollback.turnIndex + ' 轮开始'),
-            h('span', { key: 's' }, rollback.revertFiles ? (rollback.report && rollback.report.note ? rollback.report.note : '文件已经按相反顺序写回。') : '只有对话被切回，文件保持原样。'),
-          ]),
-        ]),
-        rollback.report && rollback.report.backupDir ? h('p', { className: 'dsr-rollback__path', key: 'backup' }, [h(Icon, { name: 'folder', size: 10, key: 'i' }), h('span', { key: 't' }, '原文件备份：' + rollback.report.backupDir)]) : null,
-        failed.length > 0 ? h('div', { className: 'dsr-rollback__failed', key: 'failed' }, failed.map(function (item) {
-          return h('p', { key: item.path }, [h('code', { key: 'p' }, wsShortPath(item.path)), h('span', { key: 'r' }, item.reason || '写入失败')]);
-        })) : null,
-        rollback.childId ? h('div', { className: 'dsr-rollback__child', key: 'child' }, [h('span', { key: 'l' }, '新分支'), h('code', { key: 'i' }, rollback.childId)]) : null,
-        h('div', { className: 'dsr-rollback__acts', key: 'acts' }, [
-          rollback.childId ? h('button', { type: 'button', className: 'dsr-ws-primary', key: 'open', onClick: function () { controller.openSession(rollback.childId); controller.clearRollback(); } }, '打开新分支') : null,
-          h('button', { type: 'button', className: 'dsr-ws-ghost', key: 'close', onClick: function () { controller.clearRollback(); } }, '完成'),
-        ]),
-      ]) : null,
-      status === 'error' ? h('div', { className: 'dsr-rollback__body', key: 'error' }, [
-        h('div', { className: 'dsr-rollback__errorbox', key: 'box' }, [h(Icon, { name: 'warning', size: 15, key: 'i' }), h('span', { key: 't' }, rollback.error || '回退失败')]),
-        rollback.childId ? h('div', { className: 'dsr-rollback__child', key: 'child' }, [h('span', { key: 'l' }, '已经切出的分支'), h('code', { key: 'i' }, rollback.childId)]) : null,
-        h('div', { className: 'dsr-rollback__acts', key: 'acts' }, [
-          rollback.childId ? h('button', { type: 'button', className: 'dsr-ws-primary', key: 'open', onClick: function () { controller.openSession(rollback.childId); controller.clearRollback(); } }, '打开新分支') : null,
-          h('button', { type: 'button', className: 'dsr-ws-ghost', key: 'close', onClick: function () { controller.clearRollback(); } }, '关闭'),
-        ]),
-      ]) : null,
-      status === 'confirm' ? h('footer', { className: 'dsr-rollback__foot', key: 'foot' }, [
-        h('span', { className: 'dsr-rollback__foothint', key: 'h' }, '原会话不会被改写，随时可以从树里回到它。'),
-        h('div', { className: 'dsr-rollback__footacts', key: 'a' }, [
-          h('button', { type: 'button', className: 'dsr-ws-ghost', key: 'cancel', onClick: function () { controller.clearRollback(); } }, '取消'),
-          h('button', { type: 'button', className: 'dsr-ws-primary is-danger', key: 'go', onClick: confirm }, '回退并新建分支'),
-        ]),
-      ]) : null,
     ]),
   ]);
 }
@@ -2538,13 +2760,12 @@ function WsDiffFile(props) {
     h('button', {
       type: 'button', className: 'dsr-diff__filehead', key: 'head',
       'aria-expanded': open ? 'true' : 'false',
-      title: (change && change.path ? change.path : '') + (change && change.invertible === false ? ' · 只能查看，不能自动回退' : ' · 点开看行级差异'),
+      title: (change && change.path ? change.path : '') + ' · 点开看行级差异',
       onClick: function () { setOpen(!open); },
     }, [
       h(Icon, { name: open ? 'chevron-down' : 'chevron-right', size: 9, key: 'chev' }),
       h('span', { className: 'dsr-diff__filepath', key: 'path' }, wsShortPath(change && (change.display || change.path))),
       h('span', { className: 'dsr-diff__kind', key: 'kind' }, kind),
-      change && change.invertible === false ? h(Icon, { name: 'lock', size: 8, key: 'lock' }) : null,
       h('span', { className: 'dsr-diff__filemeta', key: 'meta' }, [added > 0 ? '+' + added : '', removed > 0 ? '−' + removed : ''].filter(Boolean).join(' ') || '无行数'),
     ]),
     open ? h('div', { className: 'dsr-diff__code', key: 'code' }, lines.length === 0

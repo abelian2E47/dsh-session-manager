@@ -11,6 +11,57 @@ function cx() {
 }
 
 /**
+ * Focus a split pane, wherever the click came from.
+ *
+ * A pane is already a real session with its own composer, so the host's own
+ * "which session am I in" has to move with the pane. Otherwise the board can
+ * show the caret in pane 3 while a submission, a shortcut or a folded dialog
+ * still lands in the session open in pane 1. The dock row and the tab strip are
+ * outside the board, so they cannot rely on the board's own focus effect. A
+ * solo board hides the other panes quietly; revealing the target first means a
+ * message is never typed into a pane that is not on screen.
+ */
+function focusSplitPane(controller, id) {
+  if (controller !== undefined && controller !== null && typeof controller.focusPane === 'function') controller.focusPane(id);
+  if (controller !== undefined && controller !== null && typeof controller.openSession === 'function') controller.openSession(id);
+  if (controller !== undefined && controller !== null && typeof controller.revealPane === 'function') controller.revealPane(id);
+  // The pane's composer is where the next keystroke has to go: a session opened
+  // from the dock leaves focus on the dock button otherwise.
+  if (typeof document === 'undefined' || typeof setTimeout !== 'function') return;
+  const selector = '[data-dsr-pane="' + String(id).replace(/"/g, '') + '"]';
+  // Anything that takes typing counts: the host composer is a textarea, but a
+  // contenteditable editor or a bare input show up in some host builds.
+  const writable = 'textarea, [contenteditable="true"], [contenteditable=""], input[type="text"], input:not([type])';
+  const land = function () {
+    const pane = document.querySelector(selector);
+    if (pane === null || typeof pane.querySelector !== 'function') return null;
+    const input = pane.querySelector(writable);
+    if (input === null || typeof input.focus !== 'function') return null;
+    input.focus({ preventScroll: true });
+    // Putting the caret at the end of a draft should not scroll the pane to it:
+    // the pane itself is the thing the reader is looking at.
+    try {
+      if (typeof input.setSelectionRange === 'function' && typeof input.value === 'string') {
+        const end = input.value.length;
+        input.setSelectionRange(end, end);
+      }
+    } catch (error) { /* editors that own their selection */ }
+    return input;
+  };
+  // The pane may still be mounting (a board opened by this same click has to
+  // render its conversation first), so retry a few frames instead of guessing
+  // one delay: without this the caret stays in the dock and the question goes
+  // to whatever the host had selected before.
+  let attempt = 0;
+  const tick = function () {
+    if (land() !== null) return;
+    attempt += 1;
+    if (attempt < 12) setTimeout(tick, 60);
+  };
+  setTimeout(tick, 40);
+}
+
+/**
  * What a click on a session card, row or bar means: enter the conversation.
  * Surfaces that cannot switch sessions (a read-only list) fall back to the
  * detail panel. Detail is never lost — every surface also carries an eye button.
@@ -52,7 +103,7 @@ function useShortcutFallback(controller) {
         const id = typeof controller.splitIds === 'function' ? controller.splitIds()[Number(digit[1]) - 1] : undefined;
         if (id !== undefined) {
           event.preventDefault();
-          controller.focusPane(id);
+          focusSplitPane(controller, id);
         }
         return;
       }
@@ -1128,46 +1179,50 @@ function ExpandableText(props) {
   ]);
 }
 
-/* ---- conversation tree ---------------------------------------------------
-   One tree, two seats. The radar's detail panel and the right-Sidebar panel
-   draw the same forest from the same snapshot, so a branch reads the same
-   wherever the reader meets it: every round shows what was asked and what came
-   back, a fork hangs under the round it was cut from, and any session in the
-   forest is one click away from being the current one.
+/* ---- pi-style conversation tree -----------------------------------------
+   Inspired by pi's session tree: entries are individual messages/tool calls,
+   branches are children of the entry they were cut from, the active leaf is
+   marked, and search/filter/fold/bookmark work over the same flattened tree.
+   DSH stores each fork as a child session, so buildConversationTree() stitches
+   the inherited prefix back into one shared ancestry before this renders it.
    ------------------------------------------------------------------------ */
 
-/** Whether a session node sits on the path from the root down to this one. */
-function onTreePath(forest, id) {
-  return Array.isArray(forest.path) && forest.path.indexOf(id) >= 0;
+function sessionPool(state) {
+  const live = Array.isArray(state.entries) ? state.entries : [];
+  const archived = Array.isArray(state.archivedEntries) ? state.archivedEntries : [];
+  return live.concat(archived);
 }
 
-/** The child branches of one session, keyed by the round they were cut from. */
-function treeChildIndex(node, turns, hiddenSubagents) {
-  const byTurn = new Map();
-  const loose = [];
-  const turnIds = new Set(turns.map(turn => Number(turn.index)));
-  for (const kid of Array.isArray(node.children) ? node.children : []) {
-    // Sub-agent traces live in their own section below the tree, not among the
-    // rounds they were spawned from.
-    if (kid.kind === 'subagent' && hiddenSubagents && hiddenSubagents.has(kid.id)) continue;
-    const index = Number(kid.turnIndex) > 0 ? Number(kid.turnIndex) : roundIndexForSeq(turns, kid.atSeq);
-    if (!turnIds.has(index)) { loose.push(kid); continue; }
-    const bucket = byTurn.get(index);
-    if (bucket === undefined) byTurn.set(index, [kid]);
-    else bucket.push(kid);
+/** One session's rounds, preferring the complete read over the live tail. */
+function roundsOf(state, id) {
+  const reads = state.tree && state.tree.rounds ? state.tree.rounds : {};
+  const read = reads[id] || null;
+  if (read !== null && read.status === 'ready') {
+    return { turns: Array.isArray(read.turns) ? read.turns : [], nodes: Array.isArray(read.nodes) ? read.nodes : [], status: read.refreshError ? 'error' : 'ready', error: read.error || '' };
   }
-  return { byTurn, loose };
+  const live = sessionPool(state).find(entry => entry.id === id) || null;
+  return {
+    turns: read !== null && Array.isArray(read.turns) ? read.turns : (live !== null && Array.isArray(live.turns) ? live.turns : []),
+    nodes: read !== null && Array.isArray(read.nodes) ? read.nodes : [],
+    status: read !== null ? (read.status || 'idle') : 'idle', error: read?.error || '',
+  };
 }
 
-/**
- * Every sub-agent trace in the forest, each with the session that spawned it.
- * Nested ones are listed too: their own children are hidden from the main tree,
- * so the flat list is the only place they can appear.
- */
-function treeSubagentTraces(root) {
+function piScopeSessions(forest, pool) {
+  const ids = [];
+  const walk = function (node) {
+    if (!node || node.kind === 'subagent') return;
+    ids.push(node.id);
+    for (const kid of Array.isArray(node.children) ? node.children : []) walk(kid);
+  };
+  if (forest && forest.root) walk(forest.root);
+  return ids.map(id => pool.find(entry => entry.id === id) || { id });
+}
+
+function piSubagentTraces(root) {
   const out = [];
   const walk = function (node) {
-    for (const kid of Array.isArray(node.children) ? node.children : []) {
+    for (const kid of Array.isArray(node?.children) ? node.children : []) {
       if (kid.kind === 'subagent') out.push({ node: kid, parent: node });
       walk(kid);
     }
@@ -1176,475 +1231,252 @@ function treeSubagentTraces(root) {
   return out;
 }
 
-/** Every session the radar knows about, live and archived. */
-function sessionPool(state) {
-  const live = Array.isArray(state.entries) ? state.entries : [];
-  const archived = Array.isArray(state.archivedEntries) ? state.archivedEntries : [];
-  return live.concat(archived);
-}
-
-/**
- * One session's rounds. The full read the tree asked for wins once it lands,
- * otherwise the live tail the telemetry already carries stands in — so a round
- * is on screen the moment the session is, in both seats.
- */
-function roundsOf(state, id) {
-  const reads = state.tree !== undefined && state.tree !== null && state.tree.rounds !== undefined && state.tree.rounds !== null
-    ? state.tree.rounds
-    : {};
-  const read = reads[id] !== undefined && reads[id] !== null ? reads[id] : null;
-  const readTurns = read !== null && Array.isArray(read.turns) ? read.turns : [];
-  if (read !== null && read.status === 'ready') {
-    return { turns: readTurns, status: read.refreshError ? 'error' : 'ready', error: read.error || '', truncated: read.truncated === true };
-  }
-  const live = sessionPool(state).find(function (entry) { return entry.id === id; }) || null;
-  const liveTurns = live !== null && Array.isArray(live.turns) ? live.turns : [];
-  if (read !== null) {
-    return {
-      turns: readTurns.length > 0 ? readTurns : liveTurns,
-      status: read.status === undefined ? 'idle' : read.status,
-      error: read.error || '',
-      truncated: read.truncated === true,
-    };
-  }
-  return { turns: liveTurns, status: 'idle', error: '', truncated: false };
-}
-
-/** One titled block inside a round's unfolded body. */
-function roundBlock(title, body, key) {
-  return h('div', { className: 'dsr-cv__block', key: key }, [
-    h('span', { className: 'dsr-cv__blocktitle', key: 'title' }, title),
-    body,
-  ]);
-}
-
-/** One round of one session: its words, its work, and the branch action off it. */
-function TreeRoundRow(props) {
-  const turn = props.turn;
-  const node = props.node;
+function PiTreeRow(props) {
+  const row = props.row;
+  const node = row.node;
   const controller = props.controller;
   const state = props.state;
-  const fileCount = Math.max(Number(turn.diff?.files) || 0, new Set((turn.changes || []).map(item => item.path).filter(Boolean)).size);
-  const changes = Array.isArray(turn.changes) ? turn.changes : [];
-  const diff = turn.diff && typeof turn.diff === 'object' ? turn.diff : { added: 0, removed: 0, files: changes.length };
-  const kids = Array.isArray(props.children) ? props.children : [];
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const forkState = state !== undefined && state !== null ? state.fork : null;
-  const fork = forkState !== undefined && forkState !== null && forkState.sessionId === node.id && Number(forkState.turn) === Number(turn.index)
-    ? forkState
-    : null;
-  const seq = Number(turn.lastSeq) || 0;
-  const canFork = (state === undefined || state === null || state.canFork !== false) && typeof controller.forkFromTurn === 'function';
-  const forking = busy || (fork !== null && fork.status === 'running');
-  const label = '第 ' + turn.index + ' 轮';
-  const runFork = function () {
-    if (forking || seq <= 0) return;
-    setBusy(true);
-    Promise.resolve(controller.forkFromTurn(node.id, seq, turn.index)).finally(function () { setBusy(false); });
+  const editing = props.editing && props.editing.id === row.id;
+  const rewindState = state.rewind && state.rewind.status !== 'idle' ? state.rewind : null;
+  const rewinding = rewindState && rewindState.status === 'running' && rewindState.sessionId === node.sessionId
+    && (Number(rewindState.turnIndex) || 0) === (Number(node.turn) || 0);
+  const rewindBusy = rewindState && rewindState.status === 'running';
+  const pending = node.role === 'pending';
+  const role = pending ? 'branch' : node.role;
+  const cutSeq = node.role === 'user' ? Number(node.seq) - 1 : Number(node.seq);
+  const canRewind = !pending && (state.canFork !== false) && typeof controller.rewindFromNode === 'function'
+    && Number.isFinite(cutSeq) && cutSeq >= 0;
+  const jump = function () {
+    if (pending) { if (typeof controller.openTreeIn === 'function') controller.openTreeIn(node.sessionId); return; }
+    if (Number(node.turn) > 0 && typeof controller.jumpToRound === 'function') controller.jumpToRound(node.sessionId, node.turn, node.seq);
   };
-  const canRollback = seq > 0 && typeof controller.previewRollback === 'function';
-  const runRollback = function () {
-    if (!canRollback) return;
-    Promise.resolve(controller.previewRollback(node.id, turn.index));
+  const fold = function (event) {
+    event.stopPropagation();
+    props.onFold(row.id);
   };
-  const head = h('div', { className: 'dsr-cv__roundrow', key: 'row' }, [
-    h('span', { className: cx('dsr-cv__dot', 'is-' + turn.state), key: 'dot', 'aria-hidden': 'true' }),
-    h('button', {
-      type: 'button', className: 'dsr-cv__roundmain', key: 'main',
-      'aria-expanded': open ? 'true' : 'false',
-      title: label + ' · ' + (TURN_STATE_LABEL[turn.state] || turn.state) + ' · ' + formatDuration(turn.durationMs) + (open ? ' · 收起' : ' · 展开改动'),
-      onClick: function () { setOpen(!open); },
-    }, [
-      h('span', { className: 'dsr-cv__idx', key: 'idx' }, label),
-      h('span', { className: cx('dsr-cv__state', 'is-' + turn.state), key: 'state' }, TURN_STATE_LABEL[turn.state] || turn.state),
-      h(Icon, { name: open ? 'chevron-down' : 'chevron-right', size: 11, key: 'expand' }),
-    ]),
-    h('div', { className: 'dsr-cv__roundacts', key: 'acts' }, [
-      h('button', {
-        type: 'button',
-        className: 'dsr-cv__forkbtn dsr-cv__rewindbtn',
-        key: 'rewind',
-        disabled: !canRollback,
-        title: canRollback
-          ? '回到' + label + '：从这一轮末尾切出一条新分支，并可以选择是否同时把文件改回这一轮结束时的状态'
-          : '这一轮还没有记到日志位置，等它结束后才能回退',
-        'aria-label': '回退到' + label,
-        onClick: runRollback,
-      }, h(Icon, { name: 'undo', size: 11, key: 'i' })),
-      h('button', {
-        type: 'button',
-        className: cx('dsr-cv__forkbtn', forking && 'is-busy'),
-        key: 'fork',
-        disabled: !canFork || seq <= 0 || forking,
-        title: seq > 0
-          ? '从' + label + '分叉：新分支继承到这里为止的对话，可以接着换一条路往下走'
-          : '这一轮还没有记到日志位置，等宿主补上事件后才能分叉',
-        'aria-label': '从' + label + '分叉一条新分支',
-        onClick: runFork,
-      }, h(Icon, { name: 'branch', size: 11, key: 'i' })),
-    ]),
-  ]);
-  const detail = open ? h('div', { className: 'dsr-cv__rounddetail', key: 'detail' }, [
-    changes.length > 0 ? roundBlock('这一轮的改动 · ' + changes.length + ' 处 · +' + (Number(diff.added) || 0) + ' / −' + (Number(diff.removed) || 0), h(WsDiffFiles, { key: 'diff', changes: changes, sessionId: node.id, controller: controller }), 'diff') : null,
-  ]) : null;
-  const notice = fork === null || fork.status === 'idle' ? null : h('div', {
-    className: cx('dsr-cv__forknote', fork.status === 'done' && 'is-done', fork.status === 'error' && 'is-error'),
-    key: 'note', role: 'status',
-  }, [
-    h(Icon, { name: fork.status === 'error' ? 'warning' : fork.status === 'done' ? 'check' : 'branch', size: 11, key: 'i' }),
-    h('span', { key: 't' }, fork.status === 'running'
-      ? '正在从这一轮分叉…'
-      : fork.status === 'done'
-        ? '新分支已挂到这一轮下面'
-        : (fork.error || '分叉失败')),
-    fork.status === 'done' && fork.childId && typeof controller.openTreeIn === 'function'
-      ? h('button', {
-        type: 'button', className: 'dsr-cv__link', key: 'open',
-        onClick: function () { controller.openTreeIn(fork.childId); },
-      }, '进去看看')
-      : null,
-  ]);
-  const branchCount = kids.length;
+  const startEdit = function (event) { event.stopPropagation(); props.onEdit(row.id, node.label || ''); };
+  const runRewind = function (event) {
+    event.stopPropagation();
+    if (!canRewind || rewindBusy) return;
+    Promise.resolve(controller.rewindFromNode(node.sessionId, node)).catch(() => {});
+  };
+  const text = node.preview || node.text || node.id;
   return h('div', {
-    className: 'dsr-cv__round',
-    key: 'round-' + node.id + '-' + turn.index,
-    'data-state': turn.state,
-    role: 'listitem',
+    className: cx('dsr-pi__row', 'is-' + role, row.active && 'is-active', row.leaf && 'is-leaf', row.folded && 'is-folded', pending && 'is-pending'),
+    role: 'treeitem', 'aria-level': row.depth + 1, 'aria-expanded': row.hasChildren ? (row.folded ? 'false' : 'true') : undefined,
+    'aria-selected': row.leaf ? 'true' : undefined, 'data-pi-id': row.id, 'data-role': role,
   }, [
-    head,
-    h('div', { className: 'dsr-cv__request', key: 'request' }, turn.prompt
-      ? h(ExpandableText, { text: turn.prompt, limit: 180 })
-      : h('span', { className: 'dsr-cv__hint' }, '未记录用户要求')),
-    h('div', { className: 'dsr-cv__execution', key: 'execution' }, [
-      h('span', { key: 'model', title: '本轮使用的模型' }, Object.keys(turn.models || {}).filter(name => name !== '未标注模型').join(' / ') || turn.model || '模型未记录'),
-      h('span', { key: 'effort', title: '本轮日志记录的思考强度' }, '思考：' + (Array.isArray(turn.reasoningEfforts) && turn.reasoningEfforts.length > 0 ? turn.reasoningEfforts.map(value => ({ default: '模型默认', none: '无', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高', enabled: '开启', disabled: '关闭', auto: '自动' }[value] || value)).join(' / ') : '未记录')),
-    ]),
-    h('div', { className: 'dsr-cv__metrics', key: 'metrics' }, [
-      h('span', { key: 'tokens', title: '本轮 token 消耗' }, formatTokens(Number(turn.tokens) || 0) + ' tok'),
-      h('span', { key: 'duration', title: '本轮耗时' }, formatDuration(turn.durationMs)),
-      h('span', { key: 'files', title: '本轮修改的不同文件数' }, fileCount + ' 个文件'),
-      h('button', {
-        type: 'button', className: 'dsr-cv__jump', key: 'jump',
-        'aria-label': '跳转到第 ' + turn.index + ' 轮对话',
-        disabled: typeof controller.jumpToRound !== 'function',
-        onClick: () => controller.jumpToRound(node.id, turn.index, turn.firstSeq),
-      }, [h(Icon, { name: 'arrow-right', size: 11, key: 'icon' }), '跳转']),
-    ]),
-    changes.length > 0 ? h('button', {
-      type: 'button', className: 'dsr-cv__changesbutton', key: 'diffstrip', 'aria-expanded': open,
-      onClick: function () { setOpen(value => !value); },
+    row.hasChildren ? h('button', {
+      type: 'button', className: cx('dsr-pi__fold', row.folded && 'is-closed'), key: 'fold',
+      title: row.folded ? '展开这一支' : '折叠这一支', 'aria-label': row.folded ? '展开分支' : '折叠分支',
+      'aria-expanded': row.folded ? 'false' : 'true', onClick: fold,
+    }, h(Icon, { name: row.folded ? 'chevron-right' : 'chevron-down', size: 10 })) : h('span', { className: 'dsr-pi__foldspace', key: 'space', 'aria-hidden': 'true' }),
+    h('span', { className: 'dsr-pi__gutter', key: 'gutter', 'aria-hidden': 'true' }, row.prefix),
+    row.active ? h('span', { className: 'dsr-pi__pathdot', key: 'path', title: '当前叶子的祖先路径', 'aria-hidden': 'true' }) : null,
+    h('button', {
+      type: 'button', key: 'main', className: 'dsr-pi__main', title: node.text || text,
+      disabled: pending ? false : !(Number(node.turn) > 0), onClick: jump,
     }, [
-      h(Icon, { name: open ? 'chevron-down' : 'chevron-right', size: 11, key: 'icon' }),
-      h('span', { key: 'label' }, (open ? '收起文件改动' : '查看文件改动') + ' · ' + fileCount + ' 个文件'),
-      h('span', { className: 'dsr-diff__plus', key: 'plus' }, '+' + (Number(diff.added) || 0)),
-      h('span', { className: 'dsr-diff__minus', key: 'minus' }, '−' + (Number(diff.removed) || 0)),
+      node.label ? h('span', { className: 'dsr-pi__label', key: 'label', title: '书签' }, '[' + node.label + '] ') : null,
+      h('span', { className: 'dsr-pi__role', key: 'role' }, pending ? '[branch]:' : role + ':'),
+      h('span', { className: 'dsr-pi__text', key: 'text' }, ' ' + text),
+      props.archived ? h('span', { className: 'dsr-pi__old', key: 'old', title: '旧分支已从左侧会话栏收起' }, '旧分支') : null,
+      row.leaf ? h('span', { className: 'dsr-pi__leaf', key: 'leaf' }, '当前') : null,
+    ]),
+    h('div', { className: 'dsr-pi__actions', key: 'acts' }, [
+      h('button', { type: 'button', key: 'bookmark', className: 'dsr-pi__act', title: node.label ? '编辑书签' : '添加书签', 'aria-label': '编辑书签 ' + row.id, onClick: startEdit }, h(Icon, { name: 'edit', size: 10 })),
+      pending ? null : h('button', {
+        type: 'button', key: 'rewind', className: cx('dsr-pi__act', 'is-rewind', rewinding && 'is-busy'),
+        title: canRewind
+          ? (node.role === 'user' ? '回退到这条提问之前：生成新分支，旧分支收起' : '回退到这条回复：生成新分支，旧分支收起')
+          : '这个条目没有可用的回退位置',
+        'aria-label': '回退到此处', disabled: !canRewind || rewindBusy, onClick: runRewind,
+      }, h(Icon, { name: 'undo', size: 10 })),
+    ]),
+    editing ? h('div', { className: 'dsr-pi__editor', key: 'editor' }, [
+      h('input', {
+        autoFocus: true, value: props.editing.value, maxLength: 60, placeholder: '书签名称，留空移除', 'aria-label': '书签名称',
+        onChange: function (event) { props.onEditChange(event.target.value); },
+        onKeyDown: function (event) {
+          if (event.key === 'Enter') { event.preventDefault(); props.onEditSave(); }
+          else if (event.key === 'Escape') { event.preventDefault(); props.onEditCancel(); }
+        },
+      }),
+      h('button', { type: 'button', onClick: props.onEditSave }, '保存'),
+      h('button', { type: 'button', onClick: props.onEditCancel }, '取消'),
     ]) : null,
-    detail,
-    notice,
-    branchCount > 0
-      ? h('span', { className: 'dsr-cv__branchcount', key: 'count', title: '这一轮下面有 ' + branchCount + ' 条分支' }, [
-        h(Icon, { name: 'branch', size: 9, key: 'i' }),
-        h('span', { key: 't' }, branchCount + ' 条分支 · 从第 ' + turn.index + ' 轮分出'),
-      ])
-      : null,
-    branchCount > 0 ? h('div', { className: 'dsr-cv__kids', key: 'kids', role: 'list', 'aria-label': '第 ' + turn.index + ' 轮的分支' }, kids.map(props.renderKid)) : null,
   ]);
 }
 
-/** One session in the forest: its rounds, the branches cut from them, its actions. */
-function TreeSessionNode(props) {
-  const node = props.node;
+function PiTreeView(props) {
   const controller = props.controller;
   const state = props.state;
-  const entry = node.entry || {};
-  const view = roundsOf(state, node.id);
-  const turns = view.turns;
-  const savedView = controller.treeViews?.get(node.id);
-  const [openState, setOpenState] = useState(savedView?.open ?? null);
-  const visible = 40;
-  const [revealed, setRevealed] = useState(savedView?.revealed || []);
-  const [confirming, setConfirming] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const open = openState === null ? props.defaultOpen === true : openState;
-  const running = entry.running === true;
+  const sessionId = typeof props.sessionId === 'string' ? props.sessionId : '';
+  const pool = useMemo(function () { return sessionPool(state); }, [state.entries, state.archivedEntries]);
+  const baseForest = useMemo(function () { return branchForest(pool, state.branches || {}, sessionId); }, [pool, state.branches, sessionId]);
+  const scope = useMemo(function () { return piScopeSessions(baseForest, pool); }, [baseForest, pool]);
+  const scopeKey = scope.map(item => item.id).join('|');
   useEffect(function () {
-    if (!open || typeof controller.refreshRounds !== 'function') return undefined;
-    controller.refreshRounds(node.id);
-    if (!running) return undefined;
+    if (typeof controller.ensureRounds !== 'function') return;
+    for (const item of scope) controller.ensureRounds(item.id);
+  }, [controller, sessionId, scopeKey]);
+  const runningKey = scope.filter(item => item.running === true).map(item => item.id).join('|');
+  useEffect(function () {
+    if (runningKey === '' || typeof controller.refreshRounds !== 'function') return undefined;
+    const ids = runningKey.split('|');
     const timer = setInterval(function () {
       if (typeof document !== 'undefined' && document.hidden === true) return;
-      controller.refreshRounds(node.id);
+      for (const id of ids) controller.refreshRounds(id);
     }, 6000);
     return function () { clearInterval(timer); };
-  }, [open, running, node.id, controller]);
-  useEffect(function () { setConfirming(false); }, [node.id]);
-  useEffect(function () {
-    if (node.current || props.defaultOpen) setOpenState(true);
-  }, [node.current, props.defaultOpen]);
-  useEffect(function () {
-    if (!controller.treeViews) return;
-    controller.treeViews.set(node.id, { open: open, revealed: revealed });
-    if (controller.treeViews.size > 100) controller.treeViews.delete(controller.treeViews.keys().next().value);
-  }, [open, revealed, node.id, controller]);
-  const toggle = function () { setOpenState(!open); };
-  const index = useMemo(function () { return treeChildIndex(node, turns, props.hiddenSubagents); }, [node, turns, props.hiddenSubagents]);
-  const title = node.title || entry.title || node.id;
-  const roundCount = turns.length > 0 ? turns.length : Number(entry.turn) || 0;
-  const meta = [
-    props.originLabel ? '来自 ' + props.originLabel : '',
-    entry.running === true ? '运行中' : (entry.statusLabel || ''),
-    roundCount > 0 ? roundCount + ' 轮' : '',
-  ].filter(Boolean).join(' · ');
-  // Only the confirmation needs the subtree's weight, and only once it opens.
-  const size = confirming
-    ? branchSubtreeSize(node, function (id) {
-      const value = roundsOf(state, id);
-      return value.turns.length > 0 ? value.turns : null;
-    })
-    : null;
-  const jump = function () { if (!node.current && typeof props.onJump === 'function') props.onJump(node.id); };
-  const confirmDelete = function () {
-    if (busy) return;
-    setBusy(true);
-    Promise.resolve(controller.deleteBranch(node.id)).finally(function () { setBusy(false); setConfirming(false); });
-  };
-  const renderKid = function (kid) {
-    return h(TreeSessionNode, {
-      key: 'kid-' + kid.id,
-      node: kid,
-      depth: props.depth + 1,
-      controller: controller,
-      state: state,
-      forest: props.forest,
-      onJump: props.onJump,
-      hiddenSubagents: props.hiddenSubagents,
-      defaultOpen: onTreePath(props.forest, kid.id),
+  }, [controller, runningKey]);
+  const tree = useMemo(function () {
+    return buildConversationTree({
+      sessions: scope.map(item => ({ id: item.id, title: item.title || item.displayTitle || item.id, updatedAt: item.updatedAt || 0, entry: item, origin: item.origin, nodes: roundsOf(state, item.id).nodes })),
+      branches: state.branches || {}, currentId: sessionId, labels: state.tree?.labels || {},
     });
-  };
-  return h('div', {
-    className: cx('dsr-cv__node', node.current && 'is-current', node.kind === 'subagent' && 'is-subagent'),
-    key: 'node-' + node.id,
-    'data-depth': String(props.depth),
-    role: 'listitem',
-  }, [
-    h('div', { className: 'dsr-cv__noderow', key: 'row' }, [
-      h('button', {
-        type: 'button', key: 'chev', className: cx('dsr-cv__chev', open && 'is-open'),
-        'aria-expanded': open ? 'true' : 'false',
-        title: open ? '收起这个会话的轮次' : '展开这个会话的轮次',
-        'aria-label': (open ? '收起' : '展开') + title + '的轮次',
-        onClick: toggle,
-      }, h(Icon, { name: open ? 'chevron-down' : 'chevron-right', size: 11 })),
-      h('button', {
-        type: 'button', key: 'title', className: 'dsr-cv__nodetitle',
-        title: (node.current ? '当前会话 · ' : '跳到这一支 · ') + title,
-        onClick: jump,
-      }, [
-        h('span', { className: 'dsr-cv__mark', key: 'mark', 'data-kind': node.kind }, wsMark(entry, node.id)),
-        node.kind === 'root' ? null : h('span', {
-          className: cx('dsr-cv__kind', 'is-' + node.kind), key: 'kind',
-          title: node.kind === 'subagent' ? '子代理会话' : '从某一轮分叉出来的分支',
-        }, h(Icon, { name: node.kind === 'subagent' ? 'agent' : 'branch', size: 10 })),
-        h('span', { className: 'dsr-cv__name', key: 'name' }, title),
-        node.current ? h('span', { className: 'dsr-cv__current', key: 'cur' }, '当前') : null,
-      ]),
-
-      node.kind === 'root' || typeof controller.deleteBranch !== 'function' ? null : h('button', {
-        type: 'button', key: 'del', className: 'dsr-cv__nodeact',
-        title: '删除这一支：连同它下面所有分支一起永久删除',
-        'aria-label': '删除分支 ' + title,
-        onClick: function () { setConfirming(!confirming); },
-      }, h(Icon, { name: 'trash', size: 11 })),
-    ]),
-    meta !== '' ? h('p', { className: 'dsr-cv__nodemeta', key: 'meta' }, [node.current ? '当前会话 · ' : node.kind === 'root' ? '根会话 · ' : node.kind === 'subagent' ? '子代理 · ' : '分支 · ', meta]) : null,
-    confirming ? h('div', { className: 'dsr-cv__confirm', key: 'confirm', role: 'group', 'aria-label': '删除分支确认' }, [
-      h('p', { className: 'dsr-cv__confirmtext', key: 'text' },
-        '删除「' + title + '」这一支？含 ' + size.sessions + ' 个会话 · 已加载 ' + size.rounds + ' 轮，日志会被永久删除，不能恢复。'),
-      h('div', { className: 'dsr-cv__confirmrow', key: 'row' }, [
-        h('button', { type: 'button', className: 'dsr-button dsr-button--danger', key: 'ok', disabled: busy, onClick: confirmDelete }, busy ? '正在删除…' : '确认删除'),
-        h('button', { type: 'button', className: 'dsr-button', key: 'no', onClick: function () { setConfirming(false); } }, '取消'),
-      ]),
-    ]) : null,
-    open ? h('div', { className: 'dsr-cv__rounds', key: 'rounds', role: 'list', 'aria-label': title + '的轮次' }, (function () {
-      if (view.status === 'loading' && turns.length === 0) {
-        return [h('p', { className: 'dsr-cv__hint', key: 'loading' }, '正在读取轮次…')];
-      }
-      if (view.status === 'error' && turns.length === 0) {
-        return [h('div', { className: 'dsr-cv__hint is-error', key: 'error' }, [
-          h('span', { key: 'text' }, view.error || '读取轮次失败'),
-          h('button', { type: 'button', className: 'dsr-cv__link', key: 'retry', onClick: function () { controller.ensureRounds(node.id, { force: true }); } }, '重新读取'),
-        ])];
-      }
-      if (turns.length === 0) {
-        return [h('p', { className: 'dsr-cv__hint', key: 'empty' }, '这个会话还没有记录到轮次。')];
-      }
-      const rows = [];
-      let gapStart = -1;
-      const start = Math.max(0, turns.length - visible);
-      const revealedIds = new Set(revealed);
-      const flushGap = function (end) {
-        if (gapStart < 0) return;
-        const count = end - gapStart;
-        const from = gapStart;
-        rows.push(h('button', {
-          type: 'button', className: 'dsr-cv__earlier', key: 'gap-' + turns[from].index,
-          onClick: function () {
-            const page = turns.slice(Math.max(from, end - 40), end).map(turn => turn.index);
-            setRevealed(previous => [...new Set(previous.concat(page))]);
-          },
-        }, '显示更早 ' + Math.min(40, count) + ' 轮 · 第 ' + turns[from].index + '–' + turns[end - 1].index + ' 轮'));
-        gapStart = -1;
+  }, [state.tree?.rounds, state.tree?.labels, state.branches, scopeKey, sessionId]);
+  const [filter, setFilter] = useState('default');
+  const [query, setQuery] = useState('');
+  const [folded, setFolded] = useState([]);
+  const [editing, setEditing] = useState(null);
+  useEffect(function () { setEditing(null); setFolded([]); }, [sessionId]);
+  const flat = useMemo(function () { return flattenPiTree(tree, { filter: filter, query: query, folded: folded }); }, [tree, filter, query, folded]);
+  const onFold = function (id) { setFolded(previous => previous.includes(id) ? previous.filter(item => item !== id) : previous.concat(id)); };
+  const onEdit = function (id, value) { setEditing({ id: id, value: value }); };
+  const onEditSave = function () { if (editing) controller.setTreeLabel(editing.id, editing.value); setEditing(null); };
+  const archivedIds = useMemo(function () {
+    return new Set((Array.isArray(state.archivedEntries) ? state.archivedEntries : []).map(function (item) { return item.id; }));
+  }, [state.archivedEntries]);
+  const neighbor = useMemo(function () { return rewindNeighbor(state.branches || {}, sessionId); }, [state.branches, sessionId]);
+  const rewind = state.rewind && state.rewind.status !== 'idle' ? state.rewind : null;
+  const rewindRelevant = rewind !== null && (rewind.sessionId === sessionId || rewind.parentId === sessionId || rewind.childId === sessionId);
+  const rewindNotice = rewindRelevant && rewind.status === 'running'
+    ? { kind: 'busy', text: '正在回退并切出新分支…' }
+    : rewindRelevant && rewind.status === 'error'
+      ? { kind: 'error', text: rewind.error || '回退失败' }
+      : null;
+  let branchNotice = null;
+  if (neighbor !== null) {
+    const other = neighbor.otherId;
+    const otherEntry = pool.find(function (item) { return item.id === other; });
+    const otherTitle = otherEntry ? (otherEntry.title || otherEntry.displayTitle || other) : other;
+    const switchTo = function () {
+      if (typeof controller.returnToBranch !== 'function') return;
+      Promise.resolve(controller.returnToBranch(other, sessionId)).catch(function () {});
+    };
+    const activateCurrent = function () {
+      if (typeof controller.returnToBranch !== 'function') return;
+      Promise.resolve(controller.returnToBranch(sessionId, other)).catch(function () {});
+    };
+    if (neighbor.role === 'child' && archivedIds.has(other)) {
+      const fresh = rewind !== null && rewind.status === 'done' && rewind.childId === sessionId && rewind.parentId === other;
+      branchNotice = {
+        kind: 'done',
+        text: fresh
+          ? '已回退：新分支已放进左侧会话栏，旧分支已收起。'
+          : '旧分支「' + otherTitle + '」已收起，只在这里或会话管理器里可见。',
+        action: { label: '回到旧分支', run: switchTo },
       };
-      turns.forEach(function (turn, position) {
-        // Branch anchors remain reachable even outside the mounted recent window.
-        if (position < start && !revealedIds.has(turn.index) && !index.byTurn.has(Number(turn.index))) {
-          if (gapStart < 0) gapStart = position;
-          return;
-        }
-        flushGap(position);
-        rows.push(h(TreeRoundRow, {
-          key: 'turn-' + turn.index,
-          turn: turn,
-          node: node,
-          state: state,
-          controller: controller,
-          children: index.byTurn.get(Number(turn.index)) || [],
-          renderKid: renderKid,
-        }));
-      });
-      flushGap(turns.length);
-      if (view.status === 'loading' || view.status === 'error') rows.unshift(h('p', { className: 'dsr-cv__hint', role: 'status', key: 'refresh-status' }, [
-        view.status === 'loading' ? '正在更新，已加载内容仍可查看…' : '更新失败，当前为已加载内容。',
-        view.status === 'error' ? h('button', { type: 'button', className: 'dsr-cv__link', key: 'retry', onClick: () => controller.ensureRounds(node.id, { force: true }) }, '重试') : null,
-      ]));
-      if (index.loose.length > 0) {
-        rows.push(h('div', { className: 'dsr-cv__loose', key: 'loose' }, [
-          h('span', { className: 'dsr-cv__loosehead', key: 'head' }, '没有记到具体轮次的分支'),
-          index.loose.map(renderKid),
-        ]));
-      }
-      if (view.truncated === true) {
-        rows.push(h('p', { className: 'dsr-cv__hint', key: 'truncated' }, '轮次太多，这里只保留最近的 ' + MAX_TURNS + ' 轮。'));
-      }
-      return rows;
-    })()) : null,
-  ]);
-}
-
-/**
- * The forest itself. Both seats mount this, so what a round says and how a
- * branch hangs never depends on where it is read.
- */
-function SessionTree(props) {
-  const controller = props.controller;
-  const state = props.state;
-  const forest = props.forest;
-  const sessionId = typeof props.sessionId === 'string' ? props.sessionId : '';
-  const card = props.variant === 'card';
-  const prefs = state.prefs || {};
-  const [tracesOpen, setTracesOpen] = useState(false);
-  const traces = useMemo(function () {
-    return forest ? treeSubagentTraces(forest.root) : [];
-  }, [forest]);
-  const pathIds = useMemo(function () {
-    return new Set(forest && Array.isArray(forest.path) ? forest.path : []);
-  }, [forest]);
-  // A sub-agent on the current branch stays inline: reading its own trace means
-  // its place in the lineage has to stay visible. Every other trace moves to the
-  // section below, whether or not that section is expanded.
-  const hiddenSubagents = useMemo(function () {
-    return new Set(traces.map(function (item) { return item.node.id; }).filter(function (id) { return !pathIds.has(id); }));
-  }, [traces, pathIds]);
-  const showTraces = prefs.treeSubagents !== false;
-  const listed = traces.filter(function (item) { return !pathIds.has(item.node.id); });
-
-  if (forest === null || forest === undefined || forest.root === null) {
-    return h('div', { className: cx('dsr-cv__body', card && 'is-card'), key: 'body' }, [
-      h('div', { className: 'dsr-cv__empty', key: 'empty' }, [
-        h('p', { className: 'dsr-cv__hint', key: 'text' }, '还没读到这个会话的轮次，等它在列表里出现后再打开这里。'),
-        typeof controller.ensureRounds === 'function' ? h('button', {
-          type: 'button', className: 'dsr-button', key: 'reload',
-          onClick: function () { controller.ensureRounds(sessionId, { force: true }); },
-        }, '重新读取') : null,
-      ]),
-    ]);
+    } else if (neighbor.role === 'parent' && archivedIds.has(other)) {
+      branchNotice = {
+        kind: 'done',
+        text: '当前在旧分支，新分支已收起。',
+        action: { label: '回到新分支', run: switchTo },
+      };
+    } else if (neighbor.role === 'parent' && archivedIds.has(sessionId)) {
+      branchNotice = {
+        kind: 'busy',
+        text: '正在查看已收起的旧分支；设为当前分支后会回到左侧会话栏。',
+        action: { label: '回到旧分支', run: activateCurrent },
+      };
+    }
   }
-  const traceSection = traces.length === 0 ? null : h('section', {
-    className: cx('dsr-cv__traces', tracesOpen && 'is-open'),
-    key: 'traces',
-    'data-dsr-subagents': String(traces.length),
-  }, [
-    h('header', { className: 'dsr-cv__traceshead', key: 'head' }, [
-      h('button', {
-        type: 'button', className: 'dsr-cv__tracestoggle', key: 'toggle',
-        'aria-expanded': tracesOpen ? 'true' : 'false',
-        title: tracesOpen ? '收起子代理的工作轨迹' : '展开子代理的工作轨迹',
-        onClick: function () { setTracesOpen(!tracesOpen); },
-      }, [
-        h(Icon, { name: tracesOpen ? 'chevron-down' : 'chevron-right', size: 11, key: 'i' }),
-        h('span', { key: 't' }, '子代理工作轨迹'),
-        h('span', { className: 'dsr-cv__tracecount', key: 'c' }, String(traces.length)),
-      ]),
-      h('label', {
-        className: 'dsr-cv__traceshow', key: 'show',
-        title: '勾选：在会话树里列出子代理的轮次与改动；取消勾选则完全不显示',
-      }, [
-        h('input', {
-          type: 'checkbox', checked: showTraces, key: 'input',
-          onChange: function (event) {
-            if (typeof controller.setPref === 'function') controller.setPref('treeSubagents', event.target.checked === true);
-          },
-        }),
-        h('span', { key: 't' }, '显示'),
-      ]),
+  const notice = state.tree?.notice || null;
+  const fork = state.fork && state.fork.status !== 'idle' ? state.fork : null;
+  const shownNotice = notice || (fork ? { kind: fork.status === 'error' ? 'error' : fork.status === 'done' ? 'done' : 'busy', text: fork.status === 'running' ? '正在切出新分支…' : fork.status === 'done' ? '新分支已挂到分叉点下面，可以在这里继续或打开它。' : (fork.error || '分叉失败') } : null);
+  const loading = flat.rows.length === 0 && scope.some(item => {
+    const view = roundsOf(state, item.id);
+    return view.status === 'loading' || (view.status === 'idle' && !view.nodes.length);
+  });
+  const errors = scope.map(item => roundsOf(state, item.id)).filter(view => view.status === 'error' && view.error && !view.nodes.length);
+  const traces = piSubagentTraces(baseForest.root).filter(item => !tree.activePath.includes(item.node.id));
+  const showTraces = state.prefs?.treeSubagents !== false;
+  const [tracesOpen, setTracesOpen] = useState(false);
+  const nodeTotal = tree.totalNodes;
+  const archivedTags = new Set();
+  const seenSessions = new Set();
+  for (const row of flat.rows) {
+    const sid = row.node.sessionId;
+    if (seenSessions.has(sid)) continue;
+    seenSessions.add(sid);
+    if (archivedIds.has(sid)) archivedTags.add(row.id);
+  }
+  return h('div', { className: cx('dsr-pi', props.variant === 'card' && 'is-card') }, [
+    h('div', { className: 'dsr-pi__tools', key: 'tools' }, [
+      h('input', {
+        type: 'search', className: 'dsr-pi__search', value: query, placeholder: '搜索提问与回复…', 'aria-label': '搜索会话树条目',
+        onChange: function (event) { setQuery(event.target.value); },
+      }),
+      h('select', { className: 'dsr-pi__filter', value: filter, 'aria-label': '筛选会话树条目类型', onChange: function (event) { setFilter(event.target.value); } },
+        PI_TREE_FILTERS.map(item => h('option', { key: item.value, value: item.value }, item.label))),
+      h('span', { className: 'dsr-pi__count', key: 'count', title: '筛选后可见 / 全部条目' }, flat.rows.length + ' / ' + nodeTotal),
     ]),
-    !showTraces
-      ? h('p', { className: 'dsr-cv__hint', key: 'off' }, '子代理轨迹已隐藏；勾选「显示」可以重新列出。')
-      : tracesOpen
-        ? h('div', { className: 'dsr-cv__tracebody', key: 'body', role: 'list', 'aria-label': '子代理工作轨迹' },
-          listed.length === 0
-            ? [h('p', { className: 'dsr-cv__hint', key: 'none' }, '这一支的子代理都在当前路径上，已经在上面的树里。')]
-            : listed.map(function (item) {
-              const parentTitle = item.parent.title || item.parent.id || '上一级会话';
-              return h(TreeSessionNode, {
-                key: 'trace-' + item.node.id,
-                node: item.node,
-                depth: 0,
-                controller: controller,
-                state: state,
-                forest: forest,
-                onJump: props.onJump,
-                hiddenSubagents: hiddenSubagents,
-                originLabel: parentTitle + (item.node.turnIndex > 0 ? ' 第 ' + item.node.turnIndex + ' 轮派发' : ''),
-                defaultOpen: false,
-              });
-            }))
-        : null,
-  ]);
-  return h('div', {
-    className: cx('dsr-cv__body', card && 'is-card'),
-    key: 'body',
-    role: 'list',
-    'aria-label': '会话树',
-  }, [
-    h(TreeSessionNode, {
-      key: 'root-' + forest.root.id,
-      node: forest.root,
-      depth: 0,
-      controller: controller,
-      state: state,
-      forest: forest,
-      onJump: props.onJump,
-      hiddenSubagents: hiddenSubagents,
-      defaultOpen: true,
-    }),
-    traceSection,
-    h('p', { className: 'dsr-cv__legend', key: 'legend' }, card
-      ? '「分叉」从这一轮切出新分支，点会话名就切到那一支。'
-      : '「分叉」从这一轮切出新分支，点会话名跳到那一支。'),
+    rewindNotice ? h('div', { className: cx('dsr-cv__notice', rewindNotice.kind === 'error' && 'is-error', rewindNotice.kind === 'busy' && 'is-busy'), key: 'rewind-notice', role: 'status' }, [
+      h(Icon, { name: rewindNotice.kind === 'error' ? 'warning' : 'refresh', size: 12, key: 'i' }),
+      h('span', { className: 'dsr-cv__noticetext', key: 'text' }, rewindNotice.text),
+      rewindNotice.kind === 'error' ? h('button', { type: 'button', className: 'dsr-cv__link', key: 'close', onClick: function () { controller.clearRewindNotice?.(); } }, '知道了') : null,
+    ]) : null,
+    branchNotice ? h('div', { className: cx('dsr-cv__notice', branchNotice.kind === 'done' && 'is-done', branchNotice.kind === 'busy' && 'is-busy'), key: 'branch-notice', role: 'status' }, [
+      h(Icon, { name: branchNotice.kind === 'done' ? 'check' : 'branch', size: 12, key: 'i' }),
+      h('span', { className: 'dsr-cv__noticetext', key: 'text' }, branchNotice.text),
+      branchNotice.action ? h('button', { type: 'button', className: 'dsr-cv__link', key: 'switch', onClick: branchNotice.action.run }, branchNotice.action.label) : null,
+    ]) : null,
+    shownNotice ? h('div', { className: cx('dsr-cv__notice', shownNotice.kind === 'error' && 'is-error', shownNotice.kind === 'done' && 'is-done', shownNotice.kind === 'busy' && 'is-busy'), key: 'notice', role: 'status' }, [
+      h(Icon, { name: shownNotice.kind === 'error' ? 'warning' : shownNotice.kind === 'done' ? 'check' : 'refresh', size: 12, key: 'i' }),
+      h('span', { className: 'dsr-cv__noticetext', key: 'text' }, shownNotice.text),
+      notice ? h('button', { type: 'button', className: 'dsr-cv__link', key: 'close', onClick: function () { controller.clearTreeNotice(); } }, '知道了') : null,
+      fork && fork.status === 'done' && fork.childId ? h('button', { type: 'button', className: 'dsr-cv__link', key: 'openchild', onClick: function () { controller.openTreeIn(fork.childId); } }, '打开新分支') : null,
+    ]) : null,
+    loading ? h('p', { className: 'dsr-cv__hint', key: 'loading', role: 'status' }, '正在读取会话条目…') : null,
+    errors.length > 0 ? h('div', { className: 'dsr-cv__hint is-error', key: 'error', role: 'status' }, [
+      h('span', { key: 't' }, errors[0].error),
+      h('button', { type: 'button', className: 'dsr-cv__link', key: 'retry', onClick: function () { for (const item of scope) controller.ensureRounds?.(item.id, { force: true }); } }, '重试'),
+    ]) : null,
+    !loading && flat.rows.length === 0 ? h('p', { className: 'dsr-cv__hint', key: 'empty' }, query.trim() !== '' || filter !== 'default' ? '没有符合筛选条件的条目。' : '这个会话还没有可显示的条目。') : null,
+    flat.rows.length > 0 ? h('div', { className: 'dsr-pi__tree', key: 'rows', role: 'tree', 'aria-label': 'pi 风格会话树' }, flat.rows.map(row => h(PiTreeRow, {
+      key: row.id, row: row, controller: controller, state: state, editing: editing, archived: archivedTags.has(row.id),
+      onFold: onFold, onEdit: onEdit, onEditChange: function (value) { setEditing({ id: editing.id, value: value }); },
+      onEditSave: onEditSave, onEditCancel: function () { setEditing(null); },
+    }))) : null,
+    traces.length > 0 ? h('section', { className: 'dsr-pi__traces', key: 'traces', 'data-dsr-subagents': String(traces.length) }, [
+      h('header', { className: 'dsr-cv__traceshead', key: 'head' }, [
+        h('button', { type: 'button', className: 'dsr-cv__tracestoggle', key: 'toggle', 'aria-expanded': tracesOpen ? 'true' : 'false', onClick: function () { setTracesOpen(!tracesOpen); } }, [
+          h(Icon, { name: tracesOpen ? 'chevron-down' : 'chevron-right', size: 11, key: 'i' }),
+          h('span', { key: 't' }, '子代理工作轨迹'),
+          h('span', { className: 'dsr-cv__tracecount', key: 'c' }, String(traces.length)),
+        ]),
+        h('label', { className: 'dsr-cv__traceshow', key: 'show', title: '勾选：列出子代理会话；取消勾选则完全不显示' }, [
+          h('input', { type: 'checkbox', checked: showTraces, key: 'input', onChange: function (event) { controller.setPref?.('treeSubagents', event.target.checked === true); } }),
+          h('span', { key: 't' }, '显示'),
+        ]),
+      ]),
+      !showTraces ? h('p', { className: 'dsr-cv__hint', key: 'off' }, '子代理轨迹已隐藏；勾选「显示」可以重新列出。')
+        : tracesOpen ? h('div', { className: 'dsr-pi__tracebody', key: 'body' }, traces.map(item => h('button', {
+          type: 'button', className: 'dsr-pi__trace', key: item.node.id,
+          onClick: function () { controller.openTreeIn(item.node.id); },
+        }, [
+          h(Icon, { name: 'agent', size: 11, key: 'i' }),
+          h('span', { key: 't' }, item.node.title || item.node.id),
+          h('small', { key: 'm' }, '来自 ' + (item.parent.title || item.parent.id) + (item.node.turnIndex > 0 ? ' · 第 ' + item.node.turnIndex + ' 轮' : '')),
+        ]))) : null,
+    ]) : null,
+    h('p', { className: 'dsr-pi__legend', key: 'legend' }, '只显示提问与每轮最终回复 · 回退会新建分支并收起旧分支（不改文件）· 书签仅保存在本机'),
   ]);
 }
+
+/** Public tree surface used by both the Sidebar panel and the radar detail. */
+const SessionTree = PiTreeView;
 
 /** The tree as the radar's own detail panel carries it. */
 function SessionTreeSection(props) {
@@ -1660,7 +1492,7 @@ function SessionTreeSection(props) {
     else controller.select(id);
   };
   const meta = [
-    rounds.turns.length + ' 轮',
+    rounds.nodes.length + ' 条',
     forest.total > 1 ? forest.forks + ' 个分叉' : '',
     forest.subagents > 0 ? forest.subagents + ' 个子代理' : '',
   ].filter(Boolean).join(' · ');
@@ -1670,22 +1502,10 @@ function SessionTreeSection(props) {
         h(Icon, { name: 'branch', size: 12, key: 'i' }),
         h('span', { key: 't' }, '对话树'),
       ]),
-      h('button', {
-        type: 'button', className: 'dsr-cv__tool', key: 'reload',
-        title: '重新读取这一会话的轮次',
-        onClick: function () { if (typeof controller.ensureRounds === 'function') controller.ensureRounds(entry.id, { force: true }); },
-      }, '重新读取'),
+      h('button', { type: 'button', className: 'dsr-cv__tool', key: 'git', title: '打开这个工作区的私有 Git 快照树', onClick: function () { controller.openGitIn?.(entry.id); } }, 'Git 树'),
       h('span', { className: 'dsr-detail__section-meta', key: 'meta' }, meta),
     ]),
-    h(SessionTree, {
-      key: 'tree',
-      controller: controller,
-      state: state,
-      forest: forest,
-      sessionId: entry.id,
-      onJump: onJump,
-      variant: 'card',
-    }),
+    h(SessionTree, { key: 'tree', controller: controller, state: state, sessionId: entry.id, onJump: onJump, variant: 'card' }),
   ]);
 }
 
@@ -3014,6 +2834,7 @@ function PageSearchView(props) {
  * of the same list; this is the page you plan from.
  */
 function ManagerRelayView(props) {
+  const [studio, setStudio] = useState(() => wfOpenOnArrival(props.controller, props.state));
   const controller = props.controller;
   const state = props.state;
   const now = props.now;
@@ -3023,7 +2844,10 @@ function ManagerRelayView(props) {
     const entry = wsEntry(state, id);
     return entry === null ? (id || '未知会话') : wsTitle(entry, id);
   };
+  const switcher = h(WorkflowSwitch, { key: 'mode', state, controller, studio, setStudio });
+  if (studio) return h(WorkflowStudio, { state, controller, switcher });
   return h('div', { className: 'dsr-mrelay' }, [
+    switcher,
     h('div', { className: 'dsr-mrelay__head', key: 'head' }, [
       h('div', { className: 'dsr-mrelay__copy', key: 'copy' }, [
         h('h2', { className: 'dsr-mrelay__title', key: 't' }, '会话接力'),
@@ -3076,6 +2900,7 @@ function RadarPage(props) {
   const [view, setView] = useState('live');
   const [selectedId, setSelectedId] = useState(null);
   const [sortMode, setSortMode] = useState('recent');
+  const [workflowRequest, setWorkflowRequest] = useState(0);
   useEffect(function () {
     if (!state.ui.workspaceFocusAt) return;
     setView('workspaces');
@@ -3086,6 +2911,15 @@ function RadarPage(props) {
     setView('activity');
     setSelectedId(null);
   }, [state.ui.statisticsFocusAt]);
+  useEffect(() => {
+    const at = state.ui.workflowFocusAt;
+    if (!at) return;
+    wfMode.set(controller, true);
+    setWorkflowRequest(at);
+    setView('relay');
+    setSelectedId(null);
+    controller.consumeWorkflowFocus(at);
+  }, [controller, state.ui.workflowFocusAt]);
   useEffect(function () {
     if (selectedId !== null && !state.entries.some(function (entry) { return entry.id === selectedId; }) && !(state.archivedEntries || []).some(function (entry) { return entry.id === selectedId; })) setSelectedId(null);
   }, [state.entries, state.archivedEntries, selectedId]);
@@ -3155,7 +2989,7 @@ function RadarPage(props) {
         h('button', { type: 'button', className: cx('dsr-tab', view === 'usage' && 'is-active'), key: 'usage', onClick: function () { setView('usage'); } }, [h(Icon, { name: 'token', size: 13, key: 'i' }), '用量']),
         h('button', { type: 'button', className: cx('dsr-tab', view === 'activity' && 'is-active'), key: 'activity', onClick: function () { setView('activity'); } }, [h(Icon, { name: 'activity', size: 13, key: 'i' }), '统计信息']),
         h('button', { type: 'button', className: cx('dsr-tab', view === 'search' && 'is-active'), key: 'search', onClick: function () { setView('search'); } }, [h(Icon, { name: 'search', size: 13, key: 'i' }), '搜索']),
-        h('button', { type: 'button', className: cx('dsr-tab', view === 'relay' && 'is-active'), key: 'relay', onClick: function () { setView('relay'); } }, [h(Icon, { name: 'relay', size: 13, key: 'i' }), '接力', (state.relays || []).length > 0 ? h('span', { className: 'dsr-tab__count' }, String(state.relays.length)) : null]),
+        h('button', { type: 'button', className: cx('dsr-tab', view === 'relay' && 'is-active'), key: 'relay', onClick: function () { setView('relay'); } }, [h(Icon, { name: 'relay', size: 13, key: 'i' }), '接力', wfRelayCount(state) > 0 ? h('span', { className: 'dsr-tab__count' }, String(wfRelayCount(state))) : null]),
       ]),
       h('span', { className: cx('dsr-footer__status', 'is-' + state.streaming), key: 'stream' }, [
         h('span', { className: 'dsr-dot', 'aria-hidden': 'true' }),
@@ -3183,7 +3017,7 @@ function RadarPage(props) {
         view === 'usage' ? h(UsageView, { key: 'usage', entries: filterEntries(state.entries, state.ui.query), state: state, controller: controller, now: now, onSelect: onSelect, onOpenFull: onOpenFull, onOpen: onOpen }) : null,
         view === 'activity' ? h(ActivityView, { key: 'activity', state: state, controller: controller, now: now, onSelect: onSelect, onOpen: onOpen }) : null,
         view === 'search' ? h(PageSearchView, { key: 'search', state: state, controller: controller, onOpen: onOpen }) : null,
-        view === 'relay' ? h(ManagerRelayView, { key: 'relay', state: state, controller: controller, now: now }) : null,
+        view === 'relay' ? h(ManagerRelayView, { key: 'relay-' + workflowRequest, state: state, controller: controller, now: now }) : null,
       ]),
       settingsOpen ? h('aside', { className: 'dsr-page__settings', key: 'settings', 'aria-label': '雷达设置' },
         h(PrefsSidebar, { controller: controller, prefs: state.prefs, state: state, variant: 'page', onClose: function () { controller.togglePrefs(); } })
@@ -3210,107 +3044,194 @@ function RadarPage(props) {
    anything they need at render time.
    ------------------------------------------------------------------------ */
 
-/** The tree panel: the shared forest with the panel's own chrome around it. */
+/** The right-Sidebar surface: pi-style conversation entries plus the private Git tree. */
 function TreePanel(props) {
   const controller = props.controller;
   const sessionId = typeof props.sessionId === 'string' ? props.sessionId : '';
   const state = useRadar(controller);
-  const forest = useMemo(function () {
-    return branchForest(sessionPool(state), state.branches || {}, sessionId);
-  }, [state.entries, state.archivedEntries, state.branches, sessionId]);
-  const paths = Array.isArray(forest.path) ? forest.path : [];
-  const notice = state.tree ? state.tree.notice : null;
-  const rounds = state.tree && state.tree.rounds ? state.tree.rounds : {};
-  const totalRounds = branchSubtreeIds(forest.root).reduce(function (sum, id) {
-    const value = rounds[id];
-    return sum + (value !== null && value !== undefined && Array.isArray(value.turns) ? value.turns.length : 0);
-  }, 0);
+  const mode = state.tree && state.tree.mode === 'git' ? 'git' : 'chat';
+  const refresh = function () {
+    if (mode === 'git') {
+      controller.loadGitStatus?.(sessionId, { force: true });
+      controller.loadGitTree?.(sessionId, { force: true });
+    } else if (typeof controller.ensureRounds === 'function') controller.ensureRounds(sessionId, { force: true });
+  };
   const head = h('header', { className: 'dsr-cv__head', key: 'head' }, [
     h('div', { className: 'dsr-cv__headcopy', key: 'copy' }, [
       h('h2', { className: 'dsr-cv__title', key: 'title' }, [
-        h(Icon, { name: 'branch', size: 13, key: 'i' }),
-        h('span', { key: 't' }, '会话树'),
+        h(Icon, { name: mode === 'git' ? 'code' : 'branch', size: 13, key: 'i' }),
+        h('span', { key: 't' }, mode === 'git' ? 'Git 树' : '会话树'),
       ]),
-      h('p', { className: 'dsr-cv__sub', key: 'sub' }, [
-        forest.total > 1 ? forest.total + ' 个会话' : '1 个会话',
-        totalRounds > 0 ? '已加载 ' + totalRounds + ' 轮' : '还没有轮次',
-      ].join(' · ')),
+      h('p', { className: 'dsr-cv__sub', key: 'sub' }, mode === 'git' ? '工作区私有快照 · 与工作区 .git 隔离' : '只显示提问与每轮最终回复 · 回退生成新分支'),
     ]),
     h('div', { className: 'dsr-cv__actions', key: 'actions' }, [
-      h(IconButton, {
-        key: 'reload', name: 'refresh', label: '重新读取轮次',
-        onClick: function () { controller.ensureRounds(sessionId, { force: true }); },
-      }),
+      h('button', { type: 'button', key: 'chat', className: cx('dsr-pi__tab', mode === 'chat' && 'is-active'), 'aria-pressed': mode === 'chat' ? 'true' : 'false', onClick: function () { controller.setTreeMode?.('chat'); } }, '会话'),
+      h('button', { type: 'button', key: 'git', className: cx('dsr-pi__tab', mode === 'git' && 'is-active'), 'aria-pressed': mode === 'git' ? 'true' : 'false', onClick: function () { controller.setTreeMode?.('git'); } }, 'Git'),
+      h(IconButton, { key: 'reload', name: 'refresh', label: mode === 'git' ? '刷新 Git 快照树' : '重新读取会话条目', onClick: refresh }),
     ]),
   ]);
-  const pool = sessionPool(state);
-  const statChips = [
-    { key: 'forks', label: '分叉', value: forest.forks },
-    { key: 'subagents', label: '子代理', value: forest.subagents },
-  ].filter(item => item.value > 0);
-  const statrow = h('div', { className: 'dsr-cv__statrow', key: 'stats' }, statChips.map(function (item) {
-    return h('span', { className: 'dsr-cv__statchip', key: item.key }, [
-      h('strong', { key: 'v' }, String(item.value)),
-      h('span', { key: 'l' }, item.label),
-    ]);
-  }));
-  const crumbs = paths.length > 1
-    ? h('nav', { className: 'dsr-cv__path', key: 'path', 'aria-label': '分支路径' }, paths.map(function (id, position) {
-      const node = pool.find(function (entry) { return entry.id === id; }) || null;
-      const label = node !== null ? (node.title || id) : id;
-      const last = position === paths.length - 1;
-      return h(Fragment, { key: 'crumb-' + id }, [
-        position > 0 ? h('span', { className: 'dsr-cv__crumbsep', key: 'sep', 'aria-hidden': 'true' }, '›') : null,
-        h('button', {
-          type: 'button',
-          className: cx('dsr-cv__crumb', last && 'is-current'),
-          key: 'crumb',
-          title: last ? '当前会话' : '跳回这一支：' + label,
-          'aria-current': last ? 'true' : undefined,
-          onClick: function () { if (!last) controller.openTreeIn(id); },
-        }, label),
-      ]);
-    }))
-    : null;
-  const noticeRow = notice === null || notice === undefined ? null : h('div', {
+  return h('section', { className: 'dsr-cv dsr-cv--pi' }, [
+    head,
+    mode === 'git'
+      ? h(GitTreePanel, { key: 'git', controller: controller, state: state, sessionId: sessionId })
+      : h(PiTreeView, { key: 'chat', controller: controller, state: state, sessionId: sessionId, variant: 'panel' }),
+  ]);
+}
+
+function gitCommitTitle(commit, state) {
+  if (commit.kind === 'baseline') return '基线快照';
+  if (commit.kind === 'safety') return '恢复前自动备份';
+  if (commit.kind === 'restore') return '恢复到 ' + (commit.target ? commit.target.slice(0, 7) : '历史快照');
+  if (commit.kind === 'turn') {
+    const entry = (state.entries || []).concat(state.archivedEntries || []).find(item => item.id === commit.sessionId);
+    return '第 ' + commit.turn + ' 轮' + (entry?.title ? ' · ' + entry.title : commit.title ? ' · ' + commit.title : '');
+  }
+  return commit.subject || '快照';
+}
+
+function gitWhen(value) {
+  const time = new Date(value || '').getTime();
+  if (!Number.isFinite(time) || time <= 0) return '';
+  const date = new Date(time);
+  const pad = n => String(n).padStart(2, '0');
+  return (date.getMonth() + 1) + '/' + date.getDate() + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes());
+}
+
+/** Private per-workspace Git history. Opt-in lives here, never in workspace .git. */
+function GitTreePanel(props) {
+  const controller = props.controller;
+  const state = props.state;
+  const sessionId = typeof props.sessionId === 'string' ? props.sessionId : '';
+  const target = typeof controller.gitTarget === 'function' ? controller.gitTarget(sessionId) : { key: 'session:' + sessionId };
+  const key = target.key;
+  const info = state.git?.workspaces?.[key];
+  const history = state.git?.history?.[key];
+  const notice = state.git?.notice && state.git.notice.key === key ? state.git.notice : null;
+  const restoring = state.git?.restoring && state.git.restoring.key === key ? state.git.restoring : null;
+  const [selected, setSelected] = useState('');
+  const [confirming, setConfirming] = useState('');
+  useEffect(function () {
+    setSelected('');
+    setConfirming('');
+    if (typeof controller.loadGitStatus === 'function') controller.loadGitStatus(sessionId);
+  }, [controller, sessionId, key]);
+  useEffect(function () {
+    if (!info || info.enabled !== true || typeof controller.loadGitTree !== 'function') return undefined;
+    controller.loadGitTree(sessionId);
+    const timer = setInterval(function () {
+      if (typeof document !== 'undefined' && document.hidden === true) return;
+      controller.loadGitTree(sessionId, { force: true });
+    }, 5000);
+    return function () { clearInterval(timer); };
+  }, [controller, sessionId, key, info && info.enabled]);
+  useEffect(function () {
+    if (selected !== '' && typeof controller.loadGitDetails === 'function') controller.loadGitDetails(sessionId, selected);
+  }, [controller, sessionId, selected]);
+  if (typeof controller.gitTarget !== 'function' || typeof controller.loadGitStatus !== 'function') {
+    return h('div', { className: 'dsr-git__empty' }, '当前宿主不支持工作区 Git 快照，请重载会话管理器插件。');
+  }
+  const commits = Array.isArray(history?.commits) ? history.commits : [];
+  const detail = selected !== '' ? state.git?.details?.[key + ':' + selected] : null;
+  const toggle = function (enabled) { return Promise.resolve(controller.setGitEnabled(sessionId, enabled)).catch(() => {}); };
+  const restore = function (oid) {
+    setConfirming('');
+    Promise.resolve(controller.restoreGitCommit(sessionId, oid)).catch(() => {});
+  };
+  const feedback = notice ? h('div', {
     className: cx('dsr-cv__notice', notice.kind === 'error' && 'is-error', notice.kind === 'done' && 'is-done', notice.kind === 'busy' && 'is-busy'),
     key: 'notice', role: 'status',
   }, [
     h(Icon, { name: notice.kind === 'error' ? 'warning' : notice.kind === 'done' ? 'check' : 'refresh', size: 12, key: 'i' }),
-    h('span', { className: 'dsr-cv__noticetext', key: 'text' }, notice.text),
-    h('button', {
-      type: 'button', className: 'dsr-cv__link', key: 'close',
-      title: '收起这条提示', 'aria-label': '收起提示',
-      onClick: function () { controller.clearTreeNotice(); },
-    }, '知道了'),
-  ]);
-  const panelRef = useRef(null);
-  const scrollPositions = useRef(controller.treeScroll || (controller.treeScroll = new Map()));
-  React.useLayoutEffect(function () {
-    const panel = panelRef.current;
-    if (!panel) return;
-    panel.scrollTop = scrollPositions.current.get(sessionId) || 0;
-    return function () { scrollPositions.current.set(sessionId, panel.scrollTop); };
-  }, [sessionId]);
-  return h('section', { className: 'dsr-cv', ref: panelRef }, [
-    h('div', { className: 'dsr-cv__chrome', key: 'chrome' }, [head, statChips.length > 0 ? statrow : null, crumbs, noticeRow]),
-    h(SessionTree, {
-      key: 'tree',
-      controller: controller,
-      state: state,
-      forest: forest,
-      sessionId: sessionId,
-      onJump: function (id) { controller.openTreeIn(id); },
-      variant: 'panel',
-    }),
+    h('span', { className: 'dsr-cv__noticetext', key: 't' }, notice.text),
+    h('button', { type: 'button', className: 'dsr-cv__link', key: 'close', onClick: function () { controller.clearGitNotice?.(); } }, '知道了'),
+  ]) : null;
+  if (!info || info.status === 'loading') {
+    return h('div', { className: 'dsr-git' }, [feedback, h('p', { className: 'dsr-cv__hint', key: 'loading', role: 'status' }, '正在读取工作区快照状态…')]);
+  }
+  if (info.status === 'error') {
+    return h('div', { className: 'dsr-git' }, [
+      feedback,
+      h('div', { className: 'dsr-cv__hint is-error', key: 'error', role: 'status' }, [
+        h('span', { key: 't' }, info.error || '读取 Git 快照状态失败'),
+        h('button', { type: 'button', className: 'dsr-cv__link', key: 'retry', onClick: function () { controller.loadGitStatus(sessionId, { force: true }); } }, '重试'),
+      ]),
+    ]);
+  }
+  if (info.enabled !== true) {
+    return h('div', { className: 'dsr-git' }, [
+      feedback,
+      h('div', { className: 'dsr-git__intro', key: 'intro' }, [
+        h('span', { className: 'dsr-git__mark', key: 'mark' }, h(Icon, { name: 'branch', size: 16 })),
+        h('h3', { key: 'title' }, info.hasHistory ? '这个工作区的文件快照已停用' : '为这个工作区启用文件回退？'),
+        h('p', { key: 'p1' }, '启用后会在 DSH 数据目录新建一个只属于本插件的私有 Git 仓库：先记录当前基线，之后每一轮对话结束时，只要有文件改动就自动新提交一次。'),
+        h('p', { key: 'p2' }, '这个私有仓库不放在工作区里，不读取也不改写工作区自己的 .git、索引、钩子或提交历史。工作区里的文件不会被本次启用改动。'),
+        info.hasHistory ? h('p', { key: 'p3', className: 'dsr-git__muted' }, '此前已有 ' + info.commitCount + ' 个私有快照。重新启用会先把当前状态记成新的基线，再继续逐轮提交。') : null,
+        h('div', { className: 'dsr-git__actions', key: 'acts' }, [
+          h('button', { type: 'button', className: 'dsr-ws-primary', key: 'enable', disabled: notice?.kind === 'busy', onClick: function () { toggle(true); } }, notice?.kind === 'busy' ? '正在启用…' : info.hasHistory ? '重新启用并记录基线' : '启用文件快照'),
+        ]),
+        h('p', { className: 'dsr-git__fine', key: 'fine' }, '这是工作区级别设置；关闭后不会产生新快照，旧快照仍保留在私有仓库中。'),
+      ]),
+    ]);
+  }
+  return h('div', { className: 'dsr-git' }, [
+    feedback,
+    h('div', { className: 'dsr-git__bar', key: 'bar' }, [
+      h('div', { className: 'dsr-git__branch', key: 'branch' }, [h('span', { className: 'dsr-git__dot', key: 'dot' }), h('strong', { key: 'name' }, 'main'), h('span', { key: 'count' }, (history?.total ?? info.commitCount ?? 0) + ' 个快照')]),
+      h('button', { type: 'button', className: 'dsr-git__toggle', key: 'off', disabled: restoring !== null, title: '停用后不再自动提交新快照，已有历史保留', onClick: function () { toggle(false); } }, '停用自动快照'),
+    ]),
+    h('p', { className: 'dsr-git__isolated', key: 'iso' }, '私有仓库位于 DSH 数据目录，工作区 .git 保持独立。每轮有文件改动时提交一次；停用后只保留已有历史。'),
+    history?.status === 'loading' && commits.length === 0 ? h('p', { className: 'dsr-cv__hint', key: 'loading' }, '正在读取 Git 树…') : null,
+    history?.status === 'error' ? h('div', { className: 'dsr-cv__hint is-error', key: 'treeerror' }, [h('span', { key: 't' }, history.error || '读取 Git 树失败'), h('button', { type: 'button', className: 'dsr-cv__link', key: 'retry', onClick: function () { controller.loadGitTree(sessionId, { force: true }); } }, '重试')]) : null,
+    commits.length === 0 && history?.status !== 'loading' && history?.status !== 'error' ? h('p', { className: 'dsr-cv__hint', key: 'empty' }, '还没有快照。下一轮对话有文件改动时会出现第一个回合提交。') : null,
+    commits.length > 0 ? h('div', { className: 'dsr-git__tree', key: 'commits', role: 'tree', 'aria-label': '工作区 Git 快照历史' }, commits.map(function (commit, index) {
+      const open = selected === commit.hash;
+      const item = open && detail ? detail : null;
+      return h('div', { className: cx('dsr-git__node', open && 'is-open'), key: commit.hash, role: 'treeitem', 'aria-expanded': open ? 'true' : 'false', 'data-git-commit': commit.hash }, [
+        h('div', { className: 'dsr-git__rail', key: 'rail', 'aria-hidden': 'true' }, [
+          h('span', { className: cx('dsr-git__commitdot', index === 0 && 'is-head', open && 'is-open'), key: 'dot' }),
+          index < commits.length - 1 ? h('span', { className: 'dsr-git__line', key: 'line' }) : null,
+        ]),
+        h('div', { className: 'dsr-git__content', key: 'content' }, [
+          h('button', { type: 'button', className: 'dsr-git__summary', key: 'summary', 'aria-expanded': open ? 'true' : 'false', onClick: function () { setSelected(open ? '' : commit.hash); setConfirming(''); } }, [
+            h('span', { className: 'dsr-git__subject', key: 'subject' }, gitCommitTitle(commit, state)),
+            h('span', { className: 'dsr-git__meta', key: 'meta' }, [
+              h('code', { key: 'hash' }, commit.short),
+              index === 0 ? h('span', { className: 'dsr-git__head', key: 'head' }, 'HEAD') : null,
+              h('span', { key: 'time' }, gitWhen(commit.committedAt)),
+              h(Icon, { name: open ? 'chevron-down' : 'chevron-right', size: 10, key: 'chev' }),
+            ]),
+            commit.kind === 'turn' ? h('span', { className: 'dsr-git__who', key: 'who' }, (commit.sessionId || '未知会话') + (commit.title ? ' · ' + commit.title : '')) : null,
+          ]),
+          open ? h('div', { className: 'dsr-git__detail', key: 'detail' }, [
+            !detail || detail.status === 'loading' ? h('p', { className: 'dsr-cv__hint', key: 'loading' }, '正在读取改动…') : null,
+            detail?.status === 'error' ? h('div', { className: 'dsr-cv__hint is-error', key: 'error' }, [h('span', { key: 't' }, detail.error || '读取提交详情失败'), h('button', { type: 'button', className: 'dsr-cv__link', key: 'retry', onClick: function () { controller.loadGitDetails(sessionId, commit.hash); } }, '重试')]) : null,
+            item && item.status === 'ready' ? h(Fragment, { key: 'ready' }, [
+              h('div', { className: 'dsr-git__files', key: 'files', role: 'list', 'aria-label': '这次快照改动的文件' }, (item.files || []).length === 0 ? [h('span', { className: 'dsr-git__muted', key: 'none' }, '空基线，没有文件改动')] : (item.files || []).map(file => h('div', { className: 'dsr-git__file', key: file.path, role: 'listitem', title: file.path }, [
+                h('span', { className: 'dsr-git__status is-' + file.status, key: 'status' }, file.status === 'added' ? 'A' : file.status === 'deleted' ? 'D' : 'M'),
+                h('code', { key: 'path' }, file.path),
+                h('span', { className: 'dsr-git__stats', key: 'stats' }, file.binary ? '二进制' : '+' + file.added + ' −' + file.removed),
+              ]))),
+              item.diff ? h('pre', { className: 'dsr-git__diff', key: 'diff', tabIndex: 0, 'aria-label': '快照文件差异' }, item.diff) : null,
+              item.truncated ? h('p', { className: 'dsr-git__muted', key: 'truncated' }, '差异过大，已截断显示。') : null,
+            ]) : null,
+            restoring?.commit === commit.hash ? h('p', { className: 'dsr-git__restoring', key: 'restoring', role: 'status' }, [h('span', { className: 'dsr-cv__spinner', key: 's' }), '正在备份当前状态并恢复文件…']) : confirming === commit.hash ? h('div', { className: 'dsr-git__confirm', key: 'confirm', role: 'group', 'aria-label': '确认恢复文件' }, [
+              h('p', { key: 'p' }, '把工作区文件恢复到 ' + commit.short + ' 的内容？当前状态会先自动备份成一个新的 Git 提交；会话对话不会改变，工作区自己的 .git 也不会被改写。正在运行的会话请先停止。'),
+              h('div', { className: 'dsr-git__confirmacts', key: 'acts' }, [
+                h('button', { type: 'button', className: 'dsr-ws-primary is-danger', key: 'ok', onClick: function () { restore(commit.hash); } }, '备份并恢复文件'),
+                h('button', { type: 'button', className: 'dsr-ws-ghost', key: 'no', onClick: function () { setConfirming(''); } }, '取消'),
+              ]),
+            ]) : h('div', { className: 'dsr-git__restore', key: 'restore' }, [
+              h('button', { type: 'button', className: 'dsr-ws-primary', key: 'ask', disabled: restoring !== null, title: '只回退工作区文件，不改变对话', onClick: function () { setConfirming(commit.hash); } }, '恢复工作区到此快照'),
+              h('span', { className: 'dsr-git__muted', key: 'hint' }, '仅文件 · 对话保持不变'),
+            ]),
+          ]) : null,
+        ]),
+      ]);
+    })) : null,
+    h('p', { className: 'dsr-git__fine', key: 'fine' }, '快照由插件私有 Git 管理；工作区里原有的 .git 分支、暂存区和配置不会出现在这里。'),
   ]);
 }
 
-  /**
- * Guide glyph for the sidebar's own "what can I open here" page. The floating
- * tree button is gone on purpose: the tree is reachable from the right Sidebar
- * tab, the split pane's own branch icon and the radar's detail panel.
- */
 function TreeGuideIcon(props) {
   const size = props && Number(props.size) > 0 ? Number(props.size) : 16;
   return h(Icon, { name: 'branch', size: size });
@@ -3354,19 +3275,20 @@ function installRadarStyles() {
   const existing = typeof document.querySelectorAll === 'function'
     ? document.querySelectorAll(selector)
     : [document.querySelector(selector)];
+  const css = RADAR_CSS + WORKSPACE_CSS + WORKFLOW_CSS;
   let updated = false;
   for (const style of existing) {
     if (!style) continue;
     updated = true;
     if (!style.hasAttribute('data-plugin')) style.setAttribute('data-plugin', id);
     if (!style.hasAttribute('data-plugin-css')) style.setAttribute('data-plugin-css', id);
-    if (style.textContent !== RADAR_CSS + WORKSPACE_CSS) style.textContent = RADAR_CSS + WORKSPACE_CSS;
+    if (style.textContent !== css) style.textContent = css;
   }
   if (updated) return;
   const style = document.createElement('style');
   style.dataset.plugin = id;
   style.dataset.pluginCss = id;
-  style.textContent = RADAR_CSS + WORKSPACE_CSS;
+  style.textContent = css;
   document.head.appendChild(style);
 }
 
@@ -3567,15 +3489,17 @@ function apply(ctx) {
     name: 'main',
     key: 'session-manager.split',
   }, function (props) {
+    // This seat declares one session-scoped child, so the host hands it a
+    // SessionProvider - and, because it is itself a session-scoped renderer, the
+    // bound renderSlot it uses to render that child for one session at a time.
     // Keep the live seat object stable: a new one on every render would defeat
     // the pane memo and re-render the conversations on each telemetry publish.
     const live = useMemo(function () {
       return {
-        renderFactory: props.renderFactorySlot,
         renderSlot: props.renderSlot,
         SessionProvider: props.SessionProvider,
       };
-    }, [props.renderFactorySlot, props.renderSlot, props.SessionProvider]);
+    }, [props.renderSlot, props.SessionProvider]);
     return h(SplitWorkspace, { controller: controller, live: live });
   });
   register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.dock' }, Dock, function () { return { controller: controller }; });
@@ -3585,7 +3509,6 @@ function apply(ctx) {
   register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.sessiondock' }, SessionDock, function () { return { controller: controller }; });
   register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.dockfab' }, PinCurrentButton, function () { return { controller: controller }; });
   register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.tabs' }, WorkspaceTabs, function () { return { controller: controller }; });
-  register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.rollback' }, RollbackDialog, function () { return { controller: controller }; });
   // Ctrl+F: one floating search field over every session that is not archived.
   // Always mounted so the shortcut has somewhere to land; it renders nothing at
   // rest.
@@ -3764,7 +3687,7 @@ function apply(ctx) {
           resolve: function () {
             const id = controller.splitIds()[index];
             if (id === undefined) return { status: 'ignored' };
-            return { status: 'handled', run: function () { controller.focusPane(id); } };
+            return { status: 'handled', run: function () { focusSplitPane(controller, id); } };
           },
         }, withWeb);
       }, 'pane ' + slot);

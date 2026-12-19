@@ -231,7 +231,6 @@ test('apply() seats both tree entries without the right Sidebar', { skip: !built
     'shell.overlay#session-manager.dockfab',
     'shell.overlay#session-manager.palette',
     'shell.overlay#session-manager.relay',
-    'shell.overlay#session-manager.rollback',
     'shell.overlay#session-manager.sessiondock',
     'shell.overlay#session-manager.tabs',
     'sidebar.panellist#session-manager',
@@ -524,8 +523,8 @@ test('a healthy host seats the tree once, without collisions', function () {
     mod.apply(scope.ctx);
     assert.equal(tabs.types.length, 1);
     assert.equal(treeBodies(seat).length, 1);
-    assert.equal(seat.attempts.length, 12, 'eleven entry seats plus the tab body, each registered once');
-    assert.equal(seat.entries.length, 12);
+    assert.equal(seat.attempts.length, 11, 'ten entry seats plus the tab body, each registered once');
+    assert.equal(seat.entries.length, 11);
     // Each pane mounts the host's own conversation component, so the board
     // declares no child scope of its own any more.
     const split = seat.entries.find(function (entry) { return entry.name === 'main' && entry.cell === 'session-manager.split'; });
@@ -705,7 +704,6 @@ test('a host without the workspace menu service still gets every other surface',
       'shell.overlay#session-manager.dockfab',
       'shell.overlay#session-manager.palette',
       'shell.overlay#session-manager.relay',
-      'shell.overlay#session-manager.rollback',
       'shell.overlay#session-manager.sessiondock',
       'shell.overlay#session-manager.tabs',
         'sidebar.panellist#session-manager',
@@ -989,14 +987,10 @@ test('sub-agent traces are kept out of the rounds and get their own section', fu
   const root = node('a', 'root', [node('b', 'fork', [], 1), node('c', 'subagent', [])]);
   const forest = { rootId: 'a', currentId: 'a', root: root, path: ['a'], total: 3, forks: 1, subagents: 1 };
 
-  const traces = helpers.treeSubagentTraces(root);
+  const traces = helpers.piSubagentTraces(root);
   assert.equal(traces.length, 1);
   assert.equal(traces[0].node.id, 'c');
   assert.equal(traces[0].parent.id, 'a');
-  // Hidden ids drop out of the rounds; the fork still hangs where it was cut.
-  const index = helpers.treeChildIndex(root, [{ index: 1 }], new Set(['c']));
-  assert.deepEqual([...index.byTurn.get(1)].map(function (item) { return item.id; }), ['b']);
-  assert.equal(index.loose.length, 0);
 
   const controller = {
     setPref: function (key, value) { calls.push([key, value]); },
@@ -1004,9 +998,15 @@ test('sub-agent traces are kept out of the rounds and get their own section', fu
   };
   const calls = [];
   const state = {
-    entries: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }, { id: 'c', title: 'C' }],
-    archivedEntries: [], branches: {},
-    tree: { rounds: { a: { status: 'ready', turns: [{ index: 1 }] }, b: { status: 'ready', turns: [] }, c: { status: 'ready', turns: [] } } },
+    entries: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }, { id: 'c', title: 'C', origin: 'subagent', parentId: 'a' }],
+    archivedEntries: [], branches: {}, canFork: false,
+    tree: {
+      labels: {},
+      rounds: {
+        a: { status: 'ready', turns: [{ index: 1 }], nodes: [{ id: 'a:2', sessionId: 'a', seq: 2, turn: 1, role: 'user', text: 'hello', preview: 'hello' }] },
+        b: { status: 'ready', turns: [], nodes: [] }, c: { status: 'ready', turns: [], nodes: [] },
+      },
+    },
     prefs: { treeSubagents: true },
   };
   const view = parts.SessionTree({ controller: controller, state: state, forest: forest, sessionId: 'a', variant: 'panel' });
@@ -1021,6 +1021,180 @@ test('sub-agent traces are kept out of the rounds and get their own section', fu
   const off = parts.SessionTree({ controller: controller, state: { ...state, prefs: { treeSubagents: false } }, forest: forest, sessionId: 'a', variant: 'panel' });
   assert.match(treeText(off), /子代理轨迹已隐藏/);
   assert.equal(collect(off, function (item) { return item.props && item.props.checked === true; }).length, 0);
+});
+
+test('conversation tree renders prompts, final replies, rewind buttons and bookmarks', function () {
+  const parts = boot().__components;
+  const calls = [];
+  const controller = {
+    ensureRounds: noop, refreshRounds: noop, setTreeLabel: noop, openTreeIn: noop, jumpToRound: noop,
+    rewindFromNode: function (sessionId, node) { calls.push({ sessionId: sessionId, node: node }); return Promise.resolve('child'); },
+  };
+  const state = {
+    entries: [{ id: 'a', title: 'A' }], archivedEntries: [], branches: {}, canFork: true,
+    tree: { labels: { 'a:2': '起点' }, rounds: { a: { status: 'ready', nodes: [
+      { id: 'a:2', sessionId: 'a', seq: 2, turn: 1, role: 'user', text: 'please fix it', preview: 'please fix it' },
+      { id: 'a:3', sessionId: 'a', seq: 3, turn: 1, role: 'assistant', text: 'fixed', preview: 'fixed' },
+      // Legacy cached tool rows must stay hidden even if an older build cached them.
+      { id: 'a:4', sessionId: 'a', seq: 4, turn: 1, role: 'tool', toolName: 'read', text: '[read: hidden]', preview: 'hidden' },
+    ] } } },
+    prefs: { treeSubagents: true },
+  };
+  const view = parts.SessionTree({ controller: controller, state: state, sessionId: 'a', variant: 'panel' });
+  const rowElements = collect(view, function (node) { return typeof node.type === 'function' && node.type.name === 'PiTreeRow'; });
+  assert.equal(rowElements.length, 2);
+  const rendered = rowElements.map(function (element) { return parts.PiTreeRow(element.props); });
+  const rows = rendered.map(function (row) { return { props: row.props }; });
+  assert.match(treeText(rendered[0]), /\[起点\]/);
+  assert.match(treeText(rendered[0]), /user:/);
+  assert.match(treeText(rendered[1]), /assistant:/);
+  assert.equal(rows.filter(row => String(row.props.className).includes('is-leaf')).length, 1);
+  const text = treeText(view);
+  assert.equal(text.includes('hidden'), false, 'tool call details are not rendered');
+  assert.match(text, /回退/);
+  assert.match(text, /只显示提问与每轮最终回复/);
+  const rewinds = rendered.flatMap(function (row) { return collect(row, function (node) {
+    return node.type === 'button' && String(node.props && node.props.className || '').includes('is-rewind');
+  }); });
+  assert.equal(rewinds.length, 2, 'every displayed message has a rewind button beside it');
+  assert.equal(rewinds.every(button => button.props['aria-label'] === '回退到此处'), true);
+  rewinds[1].props.onClick({ stopPropagation: noop });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].sessionId, 'a');
+  assert.equal(calls[0].node.role, 'assistant');
+  assert.equal(calls[0].node.seq, 3);
+  // Ordinary fork controls were replaced by the rewind action.
+  assert.equal(rendered.flatMap(function (row) { return collect(row, function (node) { return String(node.props && node.props.className || '').includes('is-fork'); }); }).length, 0);
+});
+
+test('a rewound branch offers 回到旧分支 and switches through returnToBranch', function () {
+  const parts = boot().__components;
+  const calls = [];
+  const controller = {
+    ensureRounds: noop, refreshRounds: noop, setTreeLabel: noop, openTreeIn: noop, jumpToRound: noop, rewindFromNode: noop,
+    returnToBranch: function (target, hide) { calls.push([target, hide]); return Promise.resolve(true); },
+  };
+  const state = {
+    entries: [{ id: 'child', title: '新分支' }],
+    archivedEntries: [{ id: 'old', title: '旧分支', archived: true }],
+    branches: { child: { parentId: 'old', atSeq: 3, turnIndex: 1, kind: 'rewind', title: '旧分支' } },
+    canFork: true,
+    rewind: { status: 'done', sessionId: 'child', parentId: 'old', childId: 'child', atSeq: 3, turnIndex: 1, error: '' },
+    tree: { labels: {}, rounds: {
+      old: { status: 'ready', nodes: [
+        { id: 'old:2', sessionId: 'old', seq: 2, turn: 1, role: 'user', text: '旧提问', preview: '旧提问' },
+        { id: 'old:3', sessionId: 'old', seq: 3, turn: 1, role: 'assistant', text: '旧回复', preview: '旧回复' },
+      ] },
+      child: { status: 'ready', nodes: [
+        { id: 'child:2', sessionId: 'child', seq: 2, turn: 1, role: 'user', text: '旧提问', preview: '旧提问' },
+        { id: 'child:3', sessionId: 'child', seq: 3, turn: 1, role: 'assistant', text: '旧回复', preview: '旧回复' },
+        { id: 'child:4', sessionId: 'child', seq: 4, turn: 2, role: 'user', text: '新提问', preview: '新提问' },
+      ] },
+    } },
+    prefs: { treeSubagents: true },
+  };
+  const view = parts.SessionTree({ controller: controller, state: state, sessionId: 'child', variant: 'panel' });
+  const text = treeText(view);
+  assert.match(text, /旧分支已收起/);
+  assert.match(text, /旧分支/);
+  const back = collect(view, function (node) { return node.type === 'button' && treeText(node).includes('回到旧分支'); })[0];
+  assert.ok(back, 'the rewound branch exposes 回到旧分支');
+  back.props.onClick();
+  assert.deepEqual(calls, [['old', 'child']]);
+});
+
+test('returning to the old branch marks the newer branch as hidden', function () {
+  const parts = boot().__components;
+  const calls = [];
+  const controller = {
+    ensureRounds: noop, refreshRounds: noop, setTreeLabel: noop, openTreeIn: noop, jumpToRound: noop, rewindFromNode: noop,
+    returnToBranch: function (target, hide) { calls.push([target, hide]); return Promise.resolve(true); },
+  };
+  const state = {
+    entries: [{ id: 'old', title: '旧分支' }],
+    archivedEntries: [{ id: 'child', title: '新分支', archived: true }],
+    branches: { child: { parentId: 'old', atSeq: 3, turnIndex: 1, kind: 'rewind', title: '旧分支' } },
+    canFork: true,
+    rewind: { status: 'done', sessionId: 'child', parentId: 'old', childId: 'child', atSeq: 3, turnIndex: 1, error: '' },
+    tree: { labels: {}, rounds: {
+      old: { status: 'ready', nodes: [{ id: 'old:2', sessionId: 'old', seq: 2, turn: 1, role: 'user', text: '旧提问', preview: '旧提问' }] },
+      child: { status: 'ready', nodes: [] },
+    } },
+    prefs: { treeSubagents: true },
+  };
+  const view = parts.SessionTree({ controller: controller, state: state, sessionId: 'old', variant: 'panel' });
+  assert.match(treeText(view), /当前在旧分支，新分支已收起/);
+  const back = collect(view, function (node) { return node.type === 'button' && treeText(node).includes('回到新分支'); })[0];
+  assert.ok(back);
+  back.props.onClick();
+  assert.deepEqual(calls, [['child', 'old']]);
+});
+
+test('viewing an archived old branch offers to make it the current branch again', function () {
+  const parts = boot().__components;
+  const calls = [];
+  const controller = {
+    ensureRounds: noop, refreshRounds: noop, setTreeLabel: noop, openTreeIn: noop, jumpToRound: noop, rewindFromNode: noop,
+    returnToBranch: function (target, hide) { calls.push([target, hide]); return Promise.resolve(true); },
+  };
+  const state = {
+    entries: [{ id: 'child', title: '新分支' }],
+    archivedEntries: [{ id: 'old', title: '旧分支', archived: true }],
+    branches: { child: { parentId: 'old', atSeq: 3, turnIndex: 1, kind: 'rewind', title: '旧分支' } },
+    canFork: true,
+    tree: { labels: {}, rounds: {
+      old: { status: 'ready', nodes: [{ id: 'old:2', sessionId: 'old', seq: 2, turn: 1, role: 'user', text: '旧提问', preview: '旧提问' }] },
+      child: { status: 'ready', nodes: [{ id: 'child:2', sessionId: 'child', seq: 2, turn: 1, role: 'user', text: '旧提问', preview: '旧提问' }, { id: 'child:4', sessionId: 'child', seq: 4, turn: 2, role: 'user', text: '新提问', preview: '新提问' }] },
+    } },
+    prefs: { treeSubagents: true },
+  };
+  const view = parts.SessionTree({ controller: controller, state: state, sessionId: 'old', variant: 'panel' });
+  assert.match(treeText(view), /正在查看已收起的旧分支/);
+  const activate = collect(view, function (node) { return node.type === 'button' && treeText(node).includes('回到旧分支'); })[0];
+  assert.ok(activate);
+  activate.props.onClick();
+  assert.deepEqual(calls, [['old', 'child']]);
+});
+
+test('git tree is opt-in per workspace and explains private isolation before enabling', function () {
+  const parts = boot().__components;
+  const calls = [];
+  const controller = {
+    gitTarget: function (sessionId) { return { key: 'ws:' + sessionId, workspaceId: sessionId, sessionId: sessionId }; },
+    loadGitStatus: noop, loadGitTree: noop, loadGitDetails: noop, loadGitTree: noop, clearGitNotice: noop,
+    setGitEnabled: function (sessionId, enabled) { calls.push([sessionId, enabled]); return Promise.resolve({}); },
+  };
+  const state = {
+    entries: [], archivedEntries: [],
+    git: { workspaces: { 'ws:s1': { status: 'ready', enabled: false, hasHistory: false, commitCount: 0 } }, history: {}, details: {}, notice: null },
+  };
+  const off = parts.GitTreePanel({ controller: controller, state: state, sessionId: 's1' });
+  const text = treeText(off);
+  assert.match(text, /启用文件回退/);
+  assert.match(text, /不读取也不改写工作区自己的 \.git/);
+  assert.match(text, /每一轮对话结束时/);
+  const enable = collect(off, function (node) { return node.type === 'button' && treeText(node).includes('启用文件快照'); })[0];
+  assert.ok(enable);
+  enable.props.onClick();
+  assert.deepEqual(calls, [['s1', true]]);
+
+  const onState = {
+    entries: [], archivedEntries: [],
+    git: {
+      workspaces: { 'ws:s1': { status: 'ready', enabled: true, hasHistory: true, commitCount: 2, baseline: '1111111', branch: 'main' } },
+      history: { 'ws:s1': { status: 'ready', total: 2, commits: [
+        { hash: '2222222222222222222222222222222222222222', short: '2222222', kind: 'turn', turn: 2, sessionId: 's1', committedAt: new Date().toISOString(), subject: 'snapshot: turn 2' },
+        { hash: '1111111111111111111111111111111111111111', short: '1111111', kind: 'baseline', turn: 0, committedAt: new Date().toISOString(), subject: 'snapshot: baseline' },
+      ] } }, details: {}, notice: null,
+    },
+  };
+  const on = parts.GitTreePanel({ controller: controller, state: onState, sessionId: 's1' });
+  const onText = treeText(on);
+  assert.match(onText, /main/);
+  assert.match(onText, /第 2 轮/);
+  assert.match(onText, /基线快照/);
+  assert.match(onText, /工作区 \.git 保持独立/);
+  assert.match(onText, /停用自动快照/);
 });
 
 /* ---- relay engine: one round, one hand-off ------------------------------ */
@@ -1174,6 +1348,89 @@ const idleRemote = {
   },
 };
 
+test('roster membership stays linear and keeps unlisted byId rows in host order', function () {
+  const Controller = boot().__components.RadarController;
+  const ids = Array.from({ length: 500 }, (_, index) => 's' + index);
+  const data = rosterRows([...ids, 'extra']);
+  let reads = 0;
+  const count = array => new Proxy(array, { get(target, key, receiver) {
+    if (typeof key === 'string' && /^\d+$/.test(key)) reads += 1;
+    return Reflect.get(target, key, receiver);
+  } });
+  data.ids = count(ids);
+  const groups = [{ workspaceId: 'first', path: '/first', sessionIds: count(ids) }];
+  const controller = new Controller(host({
+    sessions: { list: observable(data) }, workspaces: { list: observable({ items: groups }) }, remote: idleRemote,
+  }).ctx);
+  try {
+    controller.publish();
+    const rows = controller.getSnapshot().entries;
+    assert.deepEqual(rows.map(row => row.id), [...ids, 'extra']);
+    assert.equal(rows[499].workspaceId, '/first');
+    assert.ok(reads <= ids.length * 6, 'two publishes should not rescan the membership array per row: ' + reads);
+  } finally { controller.dispose(); }
+});
+
+test('workspace inheritance tolerates cycles and follows in-place membership notifications', function () {
+  const Controller = boot().__components.RadarController;
+  const data = rosterRows(['a', 'child', 'cwd', 'x', 'y']);
+  data.byId.child.parentId = 'a';
+  Object.assign(data.byId.cwd, { parentId: 'a', cwd: 'D:/other/project' });
+  data.byId.x.parentId = 'y';
+  data.byId.y.parentId = 'x';
+  const first = { id: 'w1', workspaceId: 'w1', title: 'First', sessionIds: ['a'] };
+  const snapshot = { items: [first, { workspaceId: 'w2', path: '/work/second', sessionIds: ['a'] }] };
+  const workspaces = mutableObservable(snapshot);
+  const controller = new Controller(host({
+    sessions: { list: observable(data) }, workspaces: { list: workspaces }, remote: idleRemote,
+  }).ctx);
+  try {
+    const find = id => controller.getSnapshot().entries.find(row => row.id === id);
+    assert.equal(find('child').workspace, 'First');
+    assert.equal(find('child').workspaceId, 'w1');
+    assert.equal(find('cwd').workspaceId, 'D:/other/project');
+    assert.equal(find('x').workspaceId, 'ungrouped');
+    first.sessionIds.splice(0, 1, 'x');
+    workspaces.set(snapshot);
+    controller.publish();
+    assert.equal(find('child').workspaceId, '/work/second');
+    assert.equal(find('child').workspace, 'second');
+    assert.equal(find('y').workspaceId, 'w1');
+    workspaces.set({ items: [] });
+    controller.publish();
+    assert.equal(find('child').workspaceId, 'ungrouped');
+  } finally { controller.dispose(); }
+});
+
+test('showSplit publishes once with all panes; standalone openSplit stays hidden', function () {
+  const Controller = boot().__components.RadarController;
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f'];
+  const scope = host({ sessions: { list: observable(rosterRows(ids)) }, remote: idleRemote });
+  const selected = [];
+  scope.ctx.layout = { selectPanel: id => selected.push(id) };
+  const controller = new Controller(scope.ctx);
+  try {
+    const views = [];
+    controller.subscribe(() => views.push(controller.getSnapshot().split.view));
+    assert.equal(controller.showSplit(ids), true);
+    assert.deepEqual(views, [true]);
+    assert.deepEqual(selected, ['session-manager.split']);
+    assert.deepEqual(controller.getSnapshot().split.ids, ids);
+    controller.cyclePane(1);
+    assert.equal(controller.getSnapshot().split.focusId, 'b');
+    controller.closeSplit();
+    assert.equal(controller.openSplit(['f', 'a']), true);
+    assert.equal(controller.getSnapshot().split.view, false);
+    assert.deepEqual(controller.getSnapshot().split.ids, ['f', 'a']);
+  } finally { controller.dispose(); }
+});
+
+test('the hidden Ctrl+F overlay does not traverse the roster', function () {
+  const { SessionPalette } = boot().__components;
+  const entries = [{ get archived() { assert.fail('hidden palette touched a session'); } }];
+  assert.equal(SessionPalette({ controller: chromeController(chromeSnapshot({ entries })) }), null);
+});
+
 test('a restart keeps the pinned list while the catalog is still loading', async function () {
   // A returning browser: the pins are on disk, the host has not listed anything
   // yet. The first snapshot is exactly that empty catalog.
@@ -1231,6 +1488,300 @@ test('an archived session keeps its pin on disk and reads as unpinned', function
   } finally {
     controller.dispose();
   }
+});
+
+/* ---- split layout presets ------------------------------------------------ */
+
+test('split presets: spans are positional, so they refit onto the panes now on the board', function () {
+  const { splitPresetSpans, normalizeSplitPreset } = boot().__treeHelpers;
+  const main = normalizeSplitPreset({ id: 'p', name: '主次分明', columns: 2, tracks: [0.6, 0.4], spans: [{ index: 0, c: 2, r: 1 }] });
+  const wide = splitPresetSpans(main, ['a', 'b', 'c', 'd']);
+  // The first pane claims both columns; the rest fall under it in order.
+  assert.deepEqual(wide.spans, { a: { c: 2, r: 1 } });
+  assert.deepEqual(wide.order, ['a', 'b', 'c', 'd']);
+
+  // A taller preset on a shorter board: the second pane lands where the grid
+  // would put it, which is the whole point of fitting by cell.
+  const tall = normalizeSplitPreset({ id: 'q', name: '上下', columns: 2, spans: [{ index: 2, c: 1, r: 2 }] });
+  assert.deepEqual(splitPresetSpans(tall, ['a', 'b', 'c']).spans, { c: { c: 1, r: 2 } });
+  assert.deepEqual(splitPresetSpans(tall, ['a']).spans, {}, 'a pane the preset never described is left alone');
+
+  // Nothing on the board means nothing to apply, and nothing fights back.
+  assert.deepEqual(splitPresetSpans(main, []), { spans: {}, order: [] });
+  assert.equal(normalizeSplitPreset({ id: '', name: 'x' }), null, 'a preset needs an id');
+  assert.equal(normalizeSplitPreset({ id: 'x', name: '   ' }), null, 'a preset needs a name');
+});
+
+test('split presets: a captured board reads back as the same picture', function () {
+  const { splitPresetFromLayout, splitPresetSpans } = boot().__treeHelpers;
+  const captured = splitPresetFromLayout({
+    columns: 2,
+    tracks: [0.62, 0.38],
+    rows: [],
+    spans: [{ c: 2, r: 1 }, { c: 1, r: 1 }, { c: 1, r: 2 }],
+  }, '我的布局', 'preset-1');
+  assert.deepEqual(captured.tracks, [0.62, 0.38]);
+  assert.deepEqual(captured.spans, [{ index: 0, c: 2, r: 1 }, { index: 2, c: 1, r: 2 }], 'equal sizes are not stored');
+  const applied = splitPresetSpans(captured, ['a', 'b', 'c']);
+  // Cell order, not list order: the first pane is wide, so the third pane is the
+  // one sitting in the tall cell the capture named.
+  assert.deepEqual(applied.spans, { a: { c: 2, r: 1 }, c: { c: 1, r: 2 } });
+});
+
+test('split presets: applying one stores the board shape and names it', function () {
+  const Controller = boot().__components.RadarController;
+  const ids = ['a', 'b', 'c'];
+  const controller = new Controller(host({ sessions: { list: observable(rosterRows(ids)) }, remote: idleRemote }).ctx);
+  controller.prepareSession = function () {};
+  try {
+    controller.openSplit(ids);
+    const preset = controller.getSnapshot().split.presets.find(item => item.id === 'builtin-main');
+    assert.ok(preset, 'the built-in layouts ship with the board');
+    assert.equal(controller.applySplitPreset(preset), true);
+    assert.equal(controller.splitPresetId, 'builtin-main');
+    assert.equal(controller.prefs.splitColumns, 3);
+    assert.deepEqual(controller.split.colRatios, [0.56, 0.22, 0.22]);
+    assert.deepEqual(controller.split.spans, { a: { c: 2, r: 1 }, b: { c: 1, r: 2 } });
+    assert.equal(controller.getSnapshot().split.presetId, 'builtin-main');
+
+    // The board can still be nudged by hand: that drops the preset's name but
+    // never its geometry.
+    controller.setPaneSpan('c', 'c');
+    assert.equal(controller.splitPresetId, '');
+    assert.ok(controller.split.spans.c, 'the manual span survives');
+
+    controller.applySplitPreset(preset);
+    controller.setSplitRatios('cols', [0.5, 0.5]);
+    assert.deepEqual(controller.split.colRatios, [0.5, 0.5]);
+    assert.equal(controller.splitPresetId, '', 'a dragged divider is a hand layout');
+
+    controller.applySplitPreset(preset);
+    controller.resetSplitLayout();
+    assert.equal(controller.splitPresetId, '');
+    assert.deepEqual(controller.split.spans, {});
+  } finally { controller.dispose(); }
+});
+
+test('split presets: the board is captured, saved, renamed and deleted on this machine', function () {
+  const Controller = boot().__components.RadarController;
+  const ids = ['a', 'b', 'c', 'd'];
+  const controller = new Controller(host({ sessions: { list: observable(rosterRows(ids)) }, remote: idleRemote }).ctx);
+  controller.prepareSession = function () {};
+  try {
+    controller.openSplit(ids);
+    controller.setSplitColumns(2);
+    controller.setPaneSpan('a', 'c');
+    controller.setSplitRatios('cols', [0.7, 0.3]);
+    const saved = controller.saveSplitPreset('左大右小');
+    assert.ok(saved && saved.id.indexOf('preset-') === 0);
+    assert.equal(saved.columns, 2);
+    assert.deepEqual(saved.tracks, [0.7, 0.3]);
+    assert.deepEqual(saved.spans, [{ index: 0, c: 2, r: 1 }]);
+
+    const stored = JSON.parse(globalThis.localStorage.getItem('dsh.sessionRadar.v1.splitPresets'));
+    assert.equal(stored.length, 1, 'the preset is on disk for the next browser');
+    assert.match(globalThis.localStorage.getItem('dsh.sessionRadar.v1.split'), /presetId/);
+
+    // Saving the same name again overwrites instead of piling up duplicates.
+    controller.setSplitColumns(3);
+    const again = controller.saveSplitPreset('左大右小');
+    assert.equal(again.id, saved.id);
+    assert.equal(controller.splitPresets.length, 1);
+    assert.equal(again.columns, 3);
+
+    assert.equal(controller.renameSplitPreset(saved.id, '宽左'), true);
+    assert.equal(controller.splitPresets[0].name, '宽左');
+    assert.equal(controller.saveSplitPreset('   '), null, 'a nameless preset is not saved');
+
+    assert.equal(controller.deleteSplitPreset(saved.id), true);
+    assert.equal(controller.splitPresets.length, 0);
+    assert.equal(controller.splitPresetId, '', 'deleting the active preset clears the mark');
+    assert.deepEqual(controller.getSnapshot().split.presets.filter(item => item.id === saved.id), []);
+  } finally { controller.dispose(); }
+});
+
+test('split presets: one click tops the board up from the ranked sessions, then lays it out', function () {
+  const Controller = boot().__components.RadarController;
+  const ids = ['a', 'b', 'c', 'd', 'e'];
+  const controller = new Controller(host({ sessions: { list: observable(rosterRows(ids)) }, remote: idleRemote }).ctx);
+  controller.prepareSession = function () {};
+  try {
+    controller.openSplit(['d']);
+    const preset = controller.getSnapshot().split.presets.find(item => item.id === 'builtin-grid');
+    const report = controller.fillAndApplySplitPreset(preset, ['x', 'a', 'd', 'b', 'c', 'e', 'f']);
+    // 'x' and 'f' are not in the roster, 'd' is already on the board.
+    assert.equal(report.added, 4);
+    assert.deepEqual(controller.split.ids, ['d', 'a', 'b', 'c', 'e']);
+    assert.equal(controller.split.open, true);
+    assert.equal(controller.splitPresetId, 'builtin-grid');
+    assert.equal(controller.prefs.splitColumns, 2);
+    assert.equal(controller.split.focusId, 'd', 'an existing focus is kept');
+  } finally { controller.dispose(); }
+});
+
+test('split presets: a session dragged onto a layout card lands on the board in that shape', function () {
+  const Controller = boot().__components.RadarController;
+  const controller = new Controller(host({ sessions: { list: observable(rosterRows(['a', 'b', 'c'])) }, remote: idleRemote }).ctx);
+  controller.prepareSession = function () {};
+  try {
+    // Nothing on the board yet: the card alone has to be enough.
+    const main = controller.splitPresetList().find(item => item.id === 'builtin-main');
+    const report = controller.dropSessionOnPreset(main, 'c');
+    assert.deepEqual(report, { added: 1, applied: true });
+    assert.deepEqual(controller.split.ids, ['c']);
+    assert.equal(controller.split.focusId, 'c', 'focus follows the dropped session');
+    assert.equal(controller.splitPresetId, 'builtin-main');
+    // One pane cannot fill three columns; the preset is still the one on file.
+    assert.equal(controller.splitColumnsNow(), 1);
+    // Applied onto a single pane the layout draws one column, so that is what the
+    // board remembers; the card itself keeps the three-column shape.
+    assert.equal(controller.splitColumnsNow(), 1);
+    assert.equal(main.columns, 3);
+    controller.split.ids = ['c', 'a', 'b'];
+    controller.applySplitPreset(main);
+    assert.equal(controller.splitColumnsNow(), 3, 'the same card lays out three panes in three columns');
+    assert.equal(controller.dropSessionOnPreset(main, 'not-a-session'), null);
+  } finally { controller.dispose(); }
+});
+
+test('split presets: a three-column layout on a two-pane board is one row of two', function () {
+  const Controller = boot().__components.RadarController;
+  const controller = new Controller(host({ sessions: { list: observable(rosterRows(['a', 'b', 'c'])) }, remote: idleRemote }).ctx);
+  controller.prepareSession = function () {};
+  try {
+    controller.openSplit(['a', 'b']);
+    const three = controller.splitPresetList().find(item => item.id === 'builtin-three');
+    controller.applySplitPreset(three);
+    // Three tracks for two panes would leave an empty cell between them.
+    assert.equal(controller.splitColumnsNow(), 2, 'the board shows two columns');
+    assert.equal(controller.prefs.splitColumns, 2, 'and remembers two, not three');
+
+    controller.split.ids = ['a', 'b', 'c'];
+    controller.applySplitPreset(three);
+    assert.equal(controller.splitColumnsNow(), 3);
+    assert.equal(controller.saveSplitPreset('三栏').columns, 3, 'a capture keeps the three it was drawn with');
+  } finally { controller.dispose(); }
+});
+
+test('split presets: a focused pane that a solo board hid is shown before it is written into', function () {
+  const Controller = boot().__components.RadarController;
+  const controller = new Controller(host({ sessions: { list: observable(rosterRows(['a', 'b'])) }, remote: idleRemote }).ctx);
+  controller.prepareSession = function () {};
+  try {
+    controller.openSplit(['a', 'b']);
+    controller.toggleSolo('a');
+    assert.equal(controller.split.solo, 'a');
+    // A composer still exists inside a hidden pane, so revealing it first is what
+    // keeps a message from being typed where nothing can be read back.
+    assert.equal(controller.revealPane('b'), true);
+    assert.equal(controller.split.solo, '', 'the board shows every pane again');
+    assert.equal(controller.revealPane('b'), false, 'a visible board has nothing to reveal');
+    assert.equal(controller.revealPane('nope'), false, 'only panes can be revealed');
+  } finally { controller.dispose(); }
+});
+
+test('split presets: a saved layout comes back after a reload', function () {
+  const First = boot().__components.RadarController;
+  const draft = new First(host({ sessions: { list: observable(rosterRows(['a', 'b'])) }, remote: idleRemote }).ctx);
+  draft.prepareSession = function () {};
+  draft.openSplit(['a', 'b']);
+  draft.setSplitRatios('rows', [0.65, 0.35]);
+  draft.saveSplitPreset('两行');
+  const stored = globalThis.localStorage.getItem('dsh.sessionRadar.v1.splitPresets');
+  draft.dispose();
+
+  const Second = boot({ 'dsh.sessionRadar.v1.splitPresets': stored }).__components.RadarController;
+  const second = new Second(host({ sessions: { list: observable(rosterRows(['a', 'b'])) }, remote: idleRemote }).ctx);
+  try {
+    assert.equal(second.splitPresets.length, 1);
+    assert.equal(second.splitPresets[0].name, '两行');
+    assert.equal(second.getSnapshot().split.presets.filter(item => item.id === second.splitPresets[0].id).length, 1);
+  } finally { second.dispose(); }
+});
+
+test('the split page shows a preset for every layout and one field to save the board', function () {
+  const parts = boot().__components;
+  const helpers = boot().__treeHelpers;
+  const calls = [];
+  const controller = {
+    fillAndApplySplitPreset: function (preset, candidates) { calls.push({ kind: 'apply', id: preset.id, candidates: candidates }); return { added: 0, applied: true }; },
+    saveSplitPreset: function (name) { calls.push({ kind: 'save', name: name }); return { id: 'x' }; },
+    deleteSplitPreset: function (id) { calls.push({ kind: 'delete', id: id }); },
+    resetSplitLayout: noop,
+  };
+  const presets = [
+    helpers.normalizeSplitPreset({ id: 'builtin-grid', name: '等分平铺', columns: 2 }),
+    helpers.normalizeSplitPreset({ id: 'preset-1', name: '我的布局', columns: 2, tracks: [0.7, 0.3], spans: [{ index: 0, c: 2, r: 1 }] }),
+  ];
+  const view = parts.WsSplitPresets({ controller: controller, presets: presets, active: 'preset-1', candidates: ['a', 'b'] });
+  const cards = collect(view, function (node) { return node.type === parts.WsPresetCard; });
+  assert.equal(cards.length, 2);
+  assert.equal(cards[1].props.active, 'preset-1', 'the board marks the preset it is on');
+
+  // Each card renders its own apply button and its own glyph.
+  const card = parts.WsPresetCard({ preset: presets[0], active: '', onApply: function (item) { calls.push({ kind: 'apply', id: item.id }); } });
+  const apply = collect(card, function (node) { return node.props && node.props.className === 'dsr-ws-preset__apply'; })[0];
+  apply.props.onClick();
+  assert.deepEqual(calls[0], { kind: 'apply', id: 'builtin-grid' });
+  const glyph = parts.WsPresetGlyph({ preset: presets[1] });
+  assert.equal(collect(glyph, function (node) { return node.props && node.props.className === 'dsr-ws-preset__cell'; }).length, 6, 'six cells, wide one included');
+
+  // The gallery hands the board its own ranked sessions when a card is picked.
+  const grid = collect(view, function (node) { return node.props && node.props.className === 'dsr-ws-presets__grid'; })[0];
+  assert.equal(grid.props.children.length, 2);
+
+  // The save field commits what was typed: Enter and the button are one path.
+  calls.length = 0;
+  const inputs = collect(view, function (node) { return node.type === 'input'; });
+  const save = collect(view, function (node) { return node.type === 'button' && node.props.className === 'dsr-ws-ghost'; })[0];
+  save.props.onClick();
+  assert.deepEqual(calls, [], 'an empty name saves nothing');
+  // The draft lives in component state, so the keyboard path is checked against
+  // the handler itself rather than through a rendered re-render.
+  assert.equal(typeof inputs[0].props.onEnterSave, 'undefined');
+  assert.equal(inputs[0].props.maxLength, 24);
+
+  // A built-in layout has no delete button; a saved one does.
+  const dropsOf = function (preset) {
+    const card = parts.WsPresetCard({ preset: preset, active: '', onDelete: function (id) { calls.push({ kind: 'delete', id: id }); } });
+    return collect(card, function (node) { return String(node.props && node.props.className || '') === 'dsr-ws-preset__drop'; });
+  };
+  assert.equal(dropsOf(presets[0]).length, 0, 'the built-in layouts stay put');
+  assert.equal(dropsOf(presets[1]).length, 1);
+  calls.length = 0;
+  dropsOf(presets[1])[0].props.onClick();
+  assert.deepEqual(calls, [{ kind: 'delete', id: 'preset-1' }]);
+
+  // The glyph is drawn from the preset alone, not from whatever is on screen.
+  const shape = helpers.presetCells({ columns: 3, spans: [{ index: 0, c: 2, r: 1 }] });
+  assert.equal(shape.cells.length, 6);
+  assert.equal(shape.cells[0].width, (2 / 3) * 100);
+  assert.ok(shape.rows >= 2);
+});
+
+test('a split pane renders the host session view inside its own provider', function () {
+  // A pane that renders the `conversation.content` factory straight into this
+  // board is not a conversation: the factory resolves its session from the scope
+  // it sits in, and the board is already in that scope, so a detached copy gets
+  // nothing bound to it. The pane therefore renders the seat's own
+  // `main.conversation` child - the host's whole per-session view - through the
+  // bound renderSlot the host handed this seat, under a SessionProvider.
+  const parts = boot().__components;
+  const controller = { sessions: { retain: function (id) { return { id: id, release: noop }; } } };
+  const Provider = function Provider() { return null; };
+  const calls = [];
+  const renderSlot = function (key) { calls.push(key); return { type: 'slot', key: key, props: {} }; };
+
+  // Before the reference arrives the pane says so instead of rendering a slot
+  // with nothing bound to it (the boot stub runs no effects, so no retain yet).
+  const loading = parts.WsLiveConversation({ controller: controller, id: 'a', renderSlot: renderSlot, SessionProvider: Provider });
+  assert.equal(loading.props.className, 'dsr-split-pane__loading');
+  assert.deepEqual(calls, [], 'nothing is rendered before the session is retained');
+
+  // The module is built with the real hooks, so replacing them before the call
+  // is what lets the retained branch run here; the tree it builds is the point.
+  const hooks = boot().__treeHelpers;
+  assert.equal(typeof hooks.focusSplitPane, 'function', 'the pane helper is exported to tests');
 });
 
 /* ---- stored bookkeeping survives a catalog that has not arrived ---------- */

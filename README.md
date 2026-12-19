@@ -2,7 +2,7 @@
 
 [中文](#中文) · [English](#english)
 
-把并行会话收进一套像浏览器一样的窗口系统：顶部标签栏固定你在盯的会话，右侧会话坞管理固定 / 分屏 / 归档，中间的分屏监控把最多 6 个会话并排放在一起——每个窗格都是**完整会话**，可以继续对话、批准操作、看实时输出，而不是只读的状态卡片。会话树摆在右侧栏，逐轮列出你的指令、AI 的回复和这一轮改了什么，任意一轮都能回退：可以只切对话，也可以连同工作区文件一起改回去。沉默一个月的会话自动归档，归档一个月后自动删除，两个期限都能自己改，还能给会话上锁免于自动清理。
+把并行会话收进一套像浏览器一样的窗口系统：顶部标签栏固定你在盯的会话，右侧会话坞管理固定 / 分屏 / 归档，中间的分屏监控把最多 6 个会话并排放在一起——每个窗格都是**完整会话**，可以继续对话、批准操作、看实时输出，而不是只读的状态卡片。**会话树只保留对话本身**：每一轮只显示用户消息和该轮结束时的最终回复，不显示工具调用、工具结果、思考过程或中途进度消息；树保留共享祖先和分支连接线，支持折叠、搜索、筛选和书签，并在每条消息旁提供「回退」按钮。回退会切出新分支并把它放进 DSH 自己的左侧会话栏，旧分支从左侧栏收起，只在会话管理器或会话树里保留入口；点「回到旧分支」即可把主分支切回去。**文件回退与对话树彻底拆开**：是否记录文件改动由每个工作区单独启用，启用后插件在自己的数据目录建一个隔离 Git，每轮结束只要有文件改动就自动提交一次，可在 DSH 右侧栏「Git」树里查看提交、差异并恢复工作区文件。沉默一个月的会话自动归档，归档一个月后自动删除，两个期限都能自己改，还能给会话上锁免于自动清理。
 
 <img alt="分屏监控" src="docs/screenshots/split-monitor.png" width="900" />
 
@@ -16,8 +16,8 @@
 - **`Ctrl`+`F` 悬浮搜索**：一个浮在页面上的搜索框，列出**所有未归档的会话**（归档的不参与）。匹配是**模糊**的：标题前缀 → 词首 → 包含 → 子序列（跳字也算，按跳过多少扣分），再按字段加权（标题 < 工作区 < 状态 < 正在做的事），同一档里再按「等你处理 → 卡住 → 在跑 → 最近活动」排——所以一打开，最可能要的那一行已经高亮。空格分开的多个词是**与**关系，越打越窄。输入 `@` 就变成**工作区选择器**：列出还有会话的工作区（带数量，`Tab` 补全第一个），选定后只在这一栏里搜（`@dsh-dev 雷达`），`@` 后面的工作区名本身也支持模糊（`@dsh` 就能落到 `dsh-dev`）。`↑` `↓` 走位、`Enter` 进入（分屏开着且它在分屏里就聚焦那一格），`Esc` 或点背景关掉；行上带着状态轨、固定与「当前」标记，最多渲染 40 行，底栏报出总匹配数与当前 `@` 范围。顶部标签栏右侧的放大镜是同一个入口。
 - **固定当前会话按钮**：右下角一枚小按钮，点一下就固定（再点取消）你正在看的会话——全屏会话里顶端标签栏够不到时最有用；旁边的小角标是固定总数，灯光表示固定会话里有没有在跑的、有没有等你验收的。设置里可以关掉。
 - **会话接力**：编排「A 跑完 → 自动给 A 或 B 发下一轮」。可以写死提示词，也可以让上一轮的模型按你给的规范代写；还能指定下一棒用的模型与思考强度，支持只在跑完之后触发或等你验收之后触发，可以只跑一次。
-- **会话树**：右侧栏里的面板，这一支的每一轮都在——你的指令一行、AI 的回复一行、这一轮的摘要一行。每轮自带 **diff 条**：`+新增 / −删除 / 文件数` 的总量，加最多三个文件的小标签，点开就是逐文件的行级差异（本地解析，缺少行级数据时向宿主的 `api/changes.diff` 读取）。从某轮分出去的新分支挂回那一轮下面，面包屑显示从最早祖先到当前会话的路径。**子代理在独立分区**：树底「子代理工作轨迹」把子代理会话单独折叠列出（标着从哪个会话、第几轮派出），不混进普通分支；旁边的「显示」勾选框可以整套关掉，偏好会记住。
-- **回退到任意一轮**：每轮右侧的「回退」先给出计划——会切在哪一轮、有多少处写入可以反解、哪些文件只能看不能改。默认只切对话；勾上「同时把工作区文件回退到这一轮结束时」才按相反顺序写回文件，写回前把原文件备份到系统临时目录，失败的那一处跳过并报告。
+- **会话树**：右侧栏「会话树 / Git」的第一个页签，也由顶部标签栏的会话树小按钮打开。树里只显示**用户消息**和**每轮结束时的最终回复**：中间的工具调用、工具结果、思考块和过程消息不会成为条目；同一轮以最新一条带文本的助手消息为准，并在该轮 `turn/end` 落定后才出现。同一分支用 `├─`、`└─`、`│` 连接线串成树，当前会话的叶子到根路径高亮，叶子条目标「当前」。支持搜索、默认 / 仅提问 / 仅书签筛选、折叠任意分支、给条目起书签（只存本机），点条目跳到原会话对应轮次。每条消息旁有**回退**按钮：在用户提问前切、在助手回复后切，插件调 DSH fork 新建子会话并自动打开它，子会话作为普通会话进入 DSH 左侧会话栏；原分支会被归档收起，只在会话管理器和会话树里可见。树顶部的提示条提供**回到旧分支**，恢复旧分支到左侧栏并收起当前新分支；旧分支仍可从会话管理器或会话树进入。回退只切对话分支，不改工作区文件。子代理仍单独放在「子代理工作轨迹」。
+- **私有 Git 快照与文件回退**：**每个工作区单独决定是否启用**，默认关闭。在会话树面板切到「Git」，点「启用文件快照」后，插件才在 DSH 数据目录（默认 `~/.dsh/session-manager/git`，可用 `DSH_SESSION_MANAGER_GIT_HOME` 覆盖）建一个该工作区专属的私有 Git 仓库，并先记录当前状态作为基线。之后 Host 监听每轮 `turn/end`，只要工作区相对已有快照有文件改动（含被 `.gitignore` 忽略的文件）就提交一次；没有改动的轮次不会制造空提交，同一会话同一轮也不会重复提交。私有仓库不放在工作区里，不读取或改写工作区自己的 `.git` 的分支、索引、配置或钩子，调用 Git 时还会剥离继承的 `GIT_*` 环境变量、禁用系统/全局配置与钩子；即使 DSH 数据目录恰好位于工作区内，也会从快照覆盖范围里剔除私有目录。**在 Git 树里**按时间线查看每次快照、点开看改动文件与 unified diff；「恢复工作区到此快照」只恢复工作区文件，不改对话。恢复前自动把当前状态（包括尚未提交进回合的手工改动）先备份为一个 `safety` 提交，再把目标内容作为新的 `restore` 提交追加在历史末尾，不重写已有提交；要反悔恢复，可以再恢复到那个 `safety` 提交。停用后不再产生新快照，已有私有历史保留；重新启用会先记录新的基线。旧的「回退会话树时顺带反解工具参数写回文件」实现及其宿主路由已移除。
 - **自动归档**：默认「沉默 30 天归档、归档 30 天删除」，两个天数都能改成 1–3650。运行中的会话、空白会话、上锁的会话、固定会话（可关掉这条）永远不会被自动收走。页面前台时每 30 分钟检查一次，手动「立即执行」需要点两下才会真的删除。
 - **保护会话**：雷达列表、卡片、详情、归档行、会话坞里都有锁图标，一键让某个会话逃过自动归档与自动删除。
 - **会话管理器**（原「会话雷达」）：左栏入口已改名为「会话管理器」，雷达只是其中一块；页签依次是 雷达 / 工作区 / 用量 / 统计信息 / 搜索 / 接力。雷达页（原有能力）：从左栏「会话管理器」或快捷键打开，不再有浮在边缘的雷达按钮；进行中 / 等待你 / 待验收一目了然；卡片矩阵给出轮次、步数、工具、产物、token 与上下文占用；支持按状态、时间、工作区、模型筛选与排序；疑似卡住的判定区间可调；统计页支持任意区间、按轮次归属 token、按工作区或会话收窄范围。**点卡片 / 行就是进会话**，卡片和行上的眼睛图标才开侧边详情——想进去的时候不用先点开一层详情。
@@ -95,14 +95,13 @@
 
 偏好、固定顺序、分屏布局、分支记录和归档账本都存在本机 `localStorage`（前缀 `dsh.sessionRadar.v1.`）。
 
-### 会话树性能与层级优化（开发版）
+### 会话树与隔离 Git 快照（开发版）
 
-- 会话名独立成行，状态与轮数下置；轮次保留用户要求，隐藏 AI 回答，直接显示 token、耗时、修改文件数，以及日志记录的模型和思考强度，点击「跳转」定位原对话。
-- 文件改动默认收起为一个按钮，点击后才显示 diff 列表，每批最多 6 处，支持收起和按文件名 / 路径搜索；每个文件的行级 diff 仍按需打开。历史缺少思考强度记录时显示「未记录」。
-- 长历史默认只挂载最近 40 轮；较早轮次分段展开，挂有分支的历史轮次始终保留入口。展开状态与阅读位置在会话来回切换时复用。
-- 未变化的历史缓存直接复用；并发刷新合并，分叉成功后不再等待额外目录刷新。最近访问的最多 3 个宿主会话保留 90 秒，帮助短时间往返切换。
-- 仅对话回退复用完整缓存；选择同时回退文件时仍先完整校验最新历史，读取失败会中止。回退计划加载有即时反馈并可取消。
-- `node --test --test-isolation=none test/tree-performance.test.mjs` 检查读取请求、回退与缓存；`node scripts/verify-tree-performance.mjs` 检查 1000 轮分段挂载、历史分支入口及浅色 / 深色 / 窄屏。
+- 会话树由原始事件流抽取**用户消息 + 每轮最终助手回复**：`collectConversationNodes()` 在 `turn/end` 落定每轮最新的带文本助手消息，并跳过工具/推理事件；`buildConversationTree()` 跨 fork 会话合并共享祖先、按 cut 位置挂兄弟分支并标出 active leaf；`flattenPiTree()` 负责筛选、搜索、折叠与连接线行。`rewindNeighbor()` 从 `branches` 里的 `kind: 'rewind'` 记录找出可切换的旧/新分支。对应界面是 `PiTreeView` / `PiTreeRow`。
+- 大历史仍分页读取并缓存；未变化的完整缓存直接复用，并发尾部刷新合并，新到的日志按 entry id 合并去重。轮次与 diff 缓存继续服务雷达/Diff 卡片，但文件恢复不再由这些 diff 或工具参数反解。
+- 文件快照的宿主实现独立在 `lib/git-snapshots.js`：`status / enable / disable / recordTurn / listCommits / getCommit / restore`。每个工作区一条私有仓库、一个串行队列；`turn/end` 触发 `recordTurn`。
+- 浏览器通过 `POST /api/session-manager.git` 调 `status / enable / disable / tree / commit / restore`；`GitTreePanel` 负责启用开关、提交时间线、文件列表、diff 预览和带确认的恢复。书签存 `dsh.sessionRadar.v1.treeLabels`，其余偏好仍在本机 `localStorage`。
+- 测试：`test/core.test.mjs` 覆盖 pi 树纯函数；`test/tree-performance.test.mjs` 覆盖历史读取、条目合并与 fork 语义；`test/git-snapshots.test.mjs` 用真实临时 Git 仓库验证逐轮提交、隔离性、嵌套私有目录、恢复备份与宿主路由/事件；浏览器预览台 `?mode=tree` / `?mode=git` 可看两块界面。
 
 ### 会话接力怎么编
 
@@ -278,18 +277,19 @@ pnpm add ./dsh-session-manager-1.4.4.tgz
 
 | 路径 | 内容 |
 | --- | --- |
-| `src/core.mjs` | 无框架内核：事件归约、轮次视图、diff 解析、分支森林、归档策略 |
-| `src/controller.mjs` | 雷达控制器：轮询、快照、固定 / 分屏 / 归档 / 回退 / 分支的 action |
-| `src/ui.js` | 雷达面板、总览页、统计页、会话树与入口 |
-| `src/workspace-ui.js` | 浏览器式窗口：标签栏、会话坞、分屏监控、回退对话框、设置 |
+| `src/core.mjs` | 无框架内核：事件归约、轮次视图、diff 解析、pi 风格条目树、分支森林、归档策略 |
+| `src/controller.mjs` | 雷达控制器：轮询、快照、固定 / 分屏 / 归档 / 分叉 / 私有 Git action |
+| `src/ui.js` | 雷达面板、总览页、统计页、pi 风格会话树、私有 Git 树与入口 |
+| `src/workspace-ui.js` | 浏览器式窗口：标签栏、会话坞、分屏监控、设置 |
 | `src/styles.mjs`、`src/workspace-css.mjs` | 两套样式（雷达 / 窗口系统），只用主题 token |
-| `lib/index.js` | 宿主半边：删除归档会话日志、回退文件写入 |
+| `lib/index.js` | 宿主半边：删除归档会话日志、Git 快照路由、`turn/end` 自动提交 |
+| `lib/git-snapshots.js` | 隔离的每工作区私有 Git：基线、逐轮提交、历史/差异、带自动备份的恢复 |
 | `scripts/build-client.mjs` | 把上面几块拼成 `lib/client.js`（ModuleLoader 单文件） |
 | `docs/ARCHITECTURE.md` | 架构说明：分层与数据流、每个文件的职责、插槽机制、CSS token 体系，以及由浅入深的改造练习 |
 
 想弄清代码怎么组织、或准备动手改，先读 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
 
-开发时：`pnpm build` 生成 `lib/client.js`；`pnpm harness` 生成 `test/chrome-harness.html`，用真实组件 + 假快照预览标签栏、会话坞、分屏、会话树、设置与回退对话框；`pnpm shots` 把这些界面截图到 `.local/shots/`；`pnpm test` 跑 `test/*.test.mjs`；`pnpm verify` 一次跑完构建、单元测试和 `scripts/verify-chrome.mjs` 的浏览器交互检查。
+开发时：`pnpm build` 生成 `lib/client.js`；`pnpm harness` 生成 `test/chrome-harness.html`，用真实组件 + 假快照预览标签栏、会话坞、分屏、pi 风格会话树、Git 树与设置；`pnpm shots` 把这些界面截图到 `.local/shots/`；`pnpm test` 跑 `test/*.test.mjs`；`pnpm verify` 一次跑完构建、单元测试和 `scripts/verify-chrome.mjs` 的浏览器交互检查。
 
 ### License
 
@@ -299,15 +299,15 @@ MIT
 
 ## English
 
-A browser-like window system for parallel DSH sessions. A top tab strip pins the sessions you are watching; a right-hand dock manages pinned, split and archived sessions; and the split board puts up to six sessions side by side — each pane is the **real conversation** (composer, tool cards, approvals, streaming), not a telemetry card. The session tree lives in the right Sidebar: every round with the instruction, the reply and what that round changed, plus a per-round diff strip. Any round can be rewound — conversation only, or conversation and workspace files together, with the touched files backed up first. Idle sessions archive after a month, archives are deleted a month later, both windows are configurable, and any session can be locked so the cleaner never touches it.
+A browser-like window system for parallel DSH sessions. A top tab strip pins the sessions you are watching; a right-hand dock manages pinned, split and archived sessions; and the split board puts up to six sessions side by side — each pane is the **real conversation** (composer, tool cards, approvals, streaming), not a telemetry card. The session tree is rewritten after pi agent's entry tree: individual user, assistant and tool entries rendered with branch connectors, a highlighted active leaf, fold/search/filter modes and local bookmarks. Forked DSH sessions share their inherited ancestry and split only at the fork point. File recovery is deliberately separate: each workspace opts in individually to an **isolated private Git snapshot repository** under DSH data, where a baseline is recorded on enable and every finished turn with file changes creates exactly one commit. The Sidebar's **Git** view shows those commits, changed files and diffs, and can restore workspace files with an automatic safety snapshot first; the conversation and the workspace's own user-managed `.git` are never changed by it. Idle sessions archive after a month, archives are deleted a month later, both windows are configurable, and any session can be locked so the cleaner never touches it.
 
 ### Features
 
 - **Top tab strip**: pinned sessions as browser tabs with state dots, unread badges and a split marker; drag to reorder, middle-click or × to unpin, `+` to search and pin, and two icons for the split board and the dock (the tree lives in the right Sidebar's own tab).
 - **Right dock**: four tabs — sessions / split / relay / archive — each with an icon, a short label and its own count; a draggable left edge (double-click resets to 352px) and `Esc` closes it. The **sessions page keeps live and pinned sessions in one column**: live sessions on top, a rule across the width, the rest of the pin order below, and a session that is both appears once. Above them sits a filter row — a search box (Enter opens the first match) and four state chips (all / running / waiting / unseen) — and both blocks fold from their headers. Every row carries the 3px state rail (green running, red stalled, pale yellow awaiting review, amber awaiting you); clicking a row **enters that session**, and the three icons on the right put it on the split board, lock it, or pin it. Pinned rows drag to reorder. The split tab sizes the board and adds panes ("fill" drops in every live and pinned session at once); the archive tab holds the policy and the archived list (restore, lock, delete).
 - **Split board**: up to six live sessions side by side, each rendered from the host's own `main.conversation` behind an explicit SessionProvider. Click to focus (`Alt`+`1–6`, `Alt`+`[` `]` to cycle), solo a pane, pick 2 or 3 columns, add or remove sessions at any time. **Your layout, your call**: drag the divider between panes to size columns and rows (arrow keys for fine steps, double-click for even tracks), and the ratios are remembered with the board.
-- **Session tree**: every round of the branch, one row each with the user's instruction and the agent's reply, plus a **diff strip** (`+added / −removed / files`, up to three file chips) that opens the real line diff per file. Forks hang under the round they were cut from and the breadcrumb keeps the path from the topmost ancestor. Sub-agent traces sit in their own collapsible section at the bottom, labelled with the session and round that spawned them, with a **Show** checkbox that switches the whole section off (remembered).
-- **Rewind to any round**: the dialog plans first — where it cuts, how many writes can be inverted, which files can only be viewed. It forks the conversation by default; ticking the box writes the workspace files back to the end of that round, newest first, with the originals backed up to the system temp directory and per-file failures reported instead of swallowed.
+- **pi-style session tree**: the first tab of the right Sidebar's tree surface lists individual `user`, `assistant` and `tool` entries from the append-only event log, drawn as one tree with `├─`/`└─`/`│` connectors. The current leaf and its root-to-leaf path are marked. Search, filters (default / no tools / user only / bookmarked only / all), branch folding and per-entry bookmarks (stored locally) sit on the same flattened rows. Forking a user entry follows pi's default: cut **before** that prompt, using DSH's fork primitive for a new child session; entries are shared back into the parent's ancestry and only post-cut entries become branch children. Sub-agent traces stay in their own collapsible section with a Show checkbox.
+- **Isolated Git snapshots and file restore**: opt in **per workspace** from the Sidebar's **Git** tab. Enabling creates a private repository under DSH data (`~/.dsh/session-manager/git` by default, override with `DSH_SESSION_MANAGER_GIT_HOME`) and records a baseline. The Host watches `turn/end`; each turn that leaves file changes (including files ignored by the workspace's `.gitignore`) makes one commit, clean turns make none, and repeated events for the same session/turn are deduplicated. The private repo never lives in the workspace, and Git commands strip inherited `GIT_*` variables, disable system/global config and hooks, and avoid the workspace's own `.git`; if DSH data happens to be inside the workspace, that directory is explicitly excluded from snapshot coverage. The Git view lists commits on its own `main` rail, expands files and unified diffs, and offers **restore workspace to this snapshot**. Restore touches files only, keeps the conversation intact, first commits current work as a `safety` snapshot, then appends a new `restore` commit (history is never rewritten); restoring the safety commit undoes the rollback. Disabling stops new automatic snapshots but keeps history; re-enabling records a fresh baseline. The old reverse-edit dialog and host `session-manager.revert` route are removed.
 - **Auto archive**: 30 days of silence archives, 30 days of archive deletes, both adjustable from 1 to 3650. Running, blank, locked and (by default) pinned sessions are never touched, the sweep runs every 30 minutes while the page is visible, and the manual run needs a second click before it deletes anything.
 - **Protection**: the lock on any row, card or detail makes a session immune to both automatic steps.
 - **Session manager** (former radar): the Sidebar entry opens a page with six sections — radar / workspaces / usage / statistics / search / relay. The radar keeps the live matrix with filters and sorts, stall detection with a configurable window, and statistics over any range with per-round token attribution. Cards and rows **enter the session on click**; the eye icon opens the side detail. Relay rules can be created, run and inspected from the same page.

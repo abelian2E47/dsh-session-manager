@@ -14,9 +14,12 @@ const STORAGE_KEYS = {
   prefs: 'dsh.sessionRadar.v1.prefs',
   activity: 'dsh.sessionRadar.v1.activity',
   branches: 'dsh.sessionRadar.v1.branches',
+  treeLabels: 'dsh.sessionRadar.v1.treeLabels',
   archive: 'dsh.sessionRadar.v1.archive',
   split: 'dsh.sessionRadar.v1.split',
+  splitPresets: 'dsh.sessionRadar.v1.splitPresets',
   relay: 'dsh.sessionRadar.v1.relay',
+  workflows: 'dsh.sessionRadar.v1.workflows',
 };
 
 /** Most panes one split may carry; six is the widest grid that still reads. */
@@ -162,6 +165,11 @@ function loadPrefs() {
   return prefs;
 }
 
+/** The reader's own split presets; the built-in ones live in the core. */
+function loadSplitPresets() {
+  return normalizeSplitPresets(readStoredJson(globalThis.localStorage, STORAGE_KEYS.splitPresets, []));
+}
+
 /** Pin order is the tab order; the set is only a fast membership test. */
 function loadPinOrder() {
   const value = readStoredJson(globalThis.localStorage, STORAGE_KEYS.pins, []);
@@ -221,6 +229,8 @@ function loadSplitState() {
     ids,
     focusId,
     solo: typeof source.solo === 'string' && ids.includes(source.solo) ? source.solo : '',
+    // Which named layout the board was last put on; '' after a manual drag.
+    presetId: typeof source.presetId === 'string' ? source.presetId : '',
     // Custom track sizes, empty until the reader drags a divider.
     colRatios,
     rowRatios,
@@ -315,7 +325,21 @@ function loadBranches() {
       turnIndex: Math.max(0, Number(record.turnIndex) || 0),
       at,
       title: typeof record.title === 'string' ? record.title.slice(0, 200) : '',
+      ...(record.kind === 'rewind' ? { kind: 'rewind' } : {}),
     };
+  }
+  return out;
+}
+
+/** User bookmarks on pi-style tree entries, keyed by owning session and seq. */
+function loadTreeLabels() {
+  const value = readStoredJson(globalThis.localStorage, STORAGE_KEYS.treeLabels, {});
+  const out = {};
+  if (!isRecord(value)) return out;
+  for (const [id, label] of Object.entries(value)) {
+    if (id === '' || typeof label !== 'string') continue;
+    const text = label.trim().slice(0, 60);
+    if (text !== '') out[id] = text;
   }
   return out;
 }
@@ -448,9 +472,13 @@ export class RadarController {
     this.prefs = loadPrefs();
     this.activity = loadActivity();
     this.branches = loadBranches();
+    this.treeLabels = loadTreeLabels();
     this.archiveState = loadArchiveState();
     this.protected = new Set(this.archiveState.protected);
     this.split = loadSplitState();
+    // The reader's named layouts, plus which one the board is currently on.
+    this.splitPresets = loadSplitPresets();
+    this.splitPresetId = '';
     const relayState = loadRelayState();
     this.relays = relayState.relays;
     this.relayJournal = relayState.journal;
@@ -459,8 +487,13 @@ export class RadarController {
     this.relayCatalog = null;
     this.relayCatalogAt = 0;
     this.relayBusy = false;
-        this.archiveRunning = false;
-    this.rollbackPlan = null;
+    this.workflowBook = new RelayWorkflowBook(this, STORAGE_KEYS.workflows);
+    this.archiveRunning = false;
+    this.gitWorkspaces = new Map();
+    this.gitHistory = new Map();
+    this.gitDetails = new Map();
+    this.gitNotice = null;
+    this.gitRestoring = null;
     this.treeRounds = new Map();
     this.treeLoading = new Map();
     this.treeRefreshing = new Map();
@@ -474,6 +507,7 @@ export class RadarController {
     this.workspaceDiffCache = new Map();
     this.workspaceSummaryPending = new Map();
     this.treeBusy = false;
+    this.rewindBusy = false;
     this.treeNotice = null;
     this.activityLastPersist = 0;
     this.activityDirty = false;
@@ -501,12 +535,13 @@ export class RadarController {
       prefsOpen: false,
       detailFull: false,
       fork: { status: 'idle', sessionId: '', atSeq: 0, childId: '', error: '' },
-      tree: { sessionId: '', waiting: [] },
+      rewind: { status: 'idle', sessionId: '', parentId: '', childId: '', atSeq: 0, turnIndex: 0, error: '' },
+      tree: { sessionId: '', waiting: [], mode: 'chat' },
       bulk: { status: 'idle', action: null, message: '', error: '', ids: [] },
-      rollback: { status: 'idle', sessionId: '', turnIndex: 0, revertFiles: false, childId: '', error: '', report: null, summary: null },
       // The relay editor holds a seed, not the live draft: typing stays local to
       // the dialog so a keystroke never republishes the whole radar.
       relayEditor: { open: false, seed: null },
+      workflowFocusAt: 0,
       dockTab: 'sessions',
       // The quick-open palette (Alt+K): one floating search field over the page.
       paletteOpen: false,
@@ -572,6 +607,7 @@ export class RadarController {
     if (this.disposed) return;
     this.disposed = true;
     // Unloading while the board is up must not leave the workspace column folded.
+    this.workflowBook.release();
     this.lifetime.abort();
     this.treeNavigation += 1;
     for (const warm of this.warmSessions.values()) { clearTimeout(warm.timer); warm.reference.release(); }
@@ -609,6 +645,16 @@ export class RadarController {
   syncWorkspaces() {
     const snapshot = this.workspaces?.list?.getSnapshot?.();
     this.workspaceItems = Array.isArray(snapshot?.items) ? snapshot.items : [];
+    // A workspace can contain thousands of sessions. Rebuild on each workspace
+    // notification (even for an in-place edit), not once per row per publish.
+    // First membership wins, just as with the previous Array.find lookup.
+    this.workspaceBySession = new Map();
+    for (const item of this.workspaceItems) {
+      if (!Array.isArray(item.sessionIds)) continue;
+      for (const id of item.sessionIds) {
+        if (!this.workspaceBySession.has(id)) this.workspaceBySession.set(id, item);
+      }
+    }
     this.workspaceArchived = new Set(Array.isArray(snapshot?.archivedSessionIds) ? snapshot.archivedSessionIds : []);
     // Both the archive ledger and the pane cleanup ask "is this session still
     // archived?" — a question an unloaded workspace list cannot answer. A host
@@ -618,28 +664,32 @@ export class RadarController {
       : 'pending';
   }
 
-  workspaceFor(row) {
-    if (!row) return '';
-    const item = this.workspaceItems.find(workspace => Array.isArray(workspace.sessionIds) && workspace.sessionIds.includes(row.id));
-    if (item) return item.title || basename(item.path) || '工作区';
-    if (typeof row.cwd === 'string' && row.cwd !== '') return basename(row.cwd) || row.cwd;
-    if (row.parentId !== undefined) {
-      const parent = this.rows.get(row.parentId);
-      if (parent !== undefined && parent.id !== row.id) return this.workspaceFor(parent);
+  // Prefer explicit membership, then cwd, then a parent. Both the search
+  // results and the board must tolerate cycles in a partially loaded roster.
+  resolveWorkspace(row) {
+    let seen;
+    while (row) {
+      const item = this.workspaceBySession.get(row.id);
+      if (item) {
+        const label = item.title || basename(item.path) || '工作区';
+        return { label, key: item.id || item.path || label };
+      }
+      if (typeof row.cwd === 'string' && row.cwd !== '') return { label: basename(row.cwd) || row.cwd, key: row.cwd };
+      if (row.parentId === undefined) break;
+      seen ||= new Set();
+      if (seen.has(row.id)) break;
+      seen.add(row.id);
+      row = this.rows.get(row.parentId);
     }
-    return '未分组';
+    return { label: '未分组', key: 'ungrouped' };
+  }
+
+  workspaceFor(row) {
+    return row ? this.resolveWorkspace(row).label : '';
   }
 
   workspaceKeyFor(row) {
-    const seen = new Set();
-    while (row && !seen.has(row.id)) {
-      seen.add(row.id);
-      const workspace = this.workspaceItems.find(item => Array.isArray(item.sessionIds) && item.sessionIds.includes(row.id));
-      if (workspace) return workspace.id || workspace.path || this.workspaceFor(row);
-      if (row.cwd) return row.cwd;
-      row = this.rows.get(row.parentId);
-    }
-    return 'ungrouped';
+    return this.resolveWorkspace(row).key;
   }
 
   currentMainId() {
@@ -678,7 +728,8 @@ export class RadarController {
     this.rosterPhase = snapshot.phase;
     if (snapshot.phase === 'ready') this.error = null;
     const nextRows = new Map();
-    const rosterIds = snapshot.ids.concat(Object.keys(snapshot.byId).filter(id => !snapshot.ids.includes(id)));
+    const rosterIds = new Set(snapshot.ids);
+    for (const id of Object.keys(snapshot.byId)) rosterIds.add(id);
     for (const id of rosterIds) {
       const row = snapshot.byId[id];
       if (row === undefined) continue;
@@ -775,7 +826,12 @@ export class RadarController {
       colRatios: this.split.colRatios,
       rowRatios: this.split.rowRatios,
       spans: this.split.spans,
+      presetId: this.splitPresetId,
     });
+  }
+
+  persistSplitPresets() {
+    writeStoredJson(globalThis.localStorage, STORAGE_KEYS.splitPresets, this.splitPresets);
   }
 
   /** Stamp sessions archived elsewhere, and forget stamps for ones brought back. */
@@ -1043,6 +1099,7 @@ export class RadarController {
       }
     }
     this.pumpRelays();
+    this.workflowBook.pump();
   }
 
   toggle() {
@@ -1251,6 +1308,29 @@ export class RadarController {
 
   /* ---- session relay ----------------------------------------------------- */
 
+  // Workflow configurations are separate from the legacy one-hop relay book.
+  openWorkflowStudio() {
+    this.ui.workflowFocusAt = Math.max(Date.now(), this.ui.workflowFocusAt + 1);
+    this.ui.prefsOpen = false;
+    this.openOverview();
+  }
+
+  consumeWorkflowFocus(at) {
+    if (!at || at !== this.ui.workflowFocusAt) return;
+    this.ui.workflowFocusAt = 0;
+    this.publishSoon();
+  }
+
+  workflowSessionError(id) { return this.workflowBook.sessionError(id); }
+  previewWorkflow(input) { return this.workflowBook.preview(input); }
+  upsertWorkflow(input) { return this.workflowBook.edit('save', input?.id, input); }
+  removeWorkflow(id) { return this.workflowBook.edit('remove', id); }
+  resetWorkflow(id) { return this.workflowBook.edit('reset', id); }
+  startWorkflow(id) { return this.workflowBook.start(id); }
+  pauseWorkflow(id) { return this.workflowBook.control(id, 'pause'); }
+  resumeWorkflow(id) { return this.workflowBook.control(id, 'resume'); }
+  stopWorkflow(id) { return this.workflowBook.control(id, 'stop'); }
+
   /** Every relay that watches this session, newest configuration first. */
   relaysFor(sourceId) {
     return this.relays.filter(relay => relay.sourceId === sourceId);
@@ -1294,7 +1374,7 @@ export class RadarController {
       ? existing.id
       : 'relay-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const relay = normalizeRelay({ ...(existing || {}), ...input, id, phase: 'idle', lastError: '' }, this.relays.length);
-    if (relay.sourceId === '') return null;
+    if (relay.sourceId === '' || (relay.enabled && this.workflowBook.conflicts(relay))) return null;
     if (existing !== undefined) this.relays = this.relays.map(item => (item.id === id ? relay : item));
     else this.relays = [...this.relays, relay].slice(0, 40);
     this.persistRelays();
@@ -1313,7 +1393,9 @@ export class RadarController {
   toggleRelay(id, enabled) {
     const relay = this.relays.find(item => item.id === id);
     if (relay === undefined) return false;
-    relay.enabled = enabled === undefined ? relay.enabled !== true : enabled === true;
+    const next = enabled === undefined ? relay.enabled !== true : enabled === true;
+    if (next && this.workflowBook.conflicts(relay)) return false;
+    relay.enabled = next;
     relay.phase = 'idle';
     relay.lastError = '';
     this.persistRelays();
@@ -1323,7 +1405,7 @@ export class RadarController {
   /** Fire a relay by hand, ignoring the round guard. */
   runRelayNow(id) {
     const relay = this.relays.find(item => item.id === id);
-    if (relay === undefined) return false;
+    if (relay === undefined || this.workflowBook.conflicts(relay)) return false;
     relay.lastTurn = Math.max(0, (Number(this.telemetry.get(relay.sourceId)?.turn) || 0) - 1);
     relay.phase = 'idle';
     this.startRelay(relay, 'manual');
@@ -1335,6 +1417,7 @@ export class RadarController {
    * session fires once per finished round, never twice for the same one.
    */
   fireRelays(sourceId, reason) {
+    this.workflowBook.signal(sourceId, reason);
     if (!Array.isArray(this.relays) || this.relays.length === 0) return;
     const turn = Number(this.telemetry.get(sourceId)?.turn) || 0;
     let changed = false;
@@ -1358,6 +1441,7 @@ export class RadarController {
   }
 
   startRelay(relay) {
+    if (this.workflowBook.conflicts(relay)) return false;
     if (relay.phase === 'drafting' || relay.phase === 'delivering') return false;
     const facts = this.relayFacts(relay.sourceId);
     relay.lastRunAt = Date.now();
@@ -1426,7 +1510,7 @@ export class RadarController {
   }
 
   /** One prompt through the host's own submission path. */
-  async sendPrompt(sessionId, text, label) {
+  async sendPrompt(sessionId, text, label, requireAck = false) {
     const body = String(text || '').trim();
     if (body === '') throw new Error('提示词是空的');
     const remote = this.remote && this.remote.session ? this.remote.session : null;
@@ -1441,6 +1525,7 @@ export class RadarController {
     if (result !== null && result !== undefined && result.ok === false) {
       throw new Error((result.error && result.error.message) || ((label || '投递') + '失败'));
     }
+    if (requireAck && result?.ok !== true) throw new Error('没有收到投递确认');
     return body;
   }
 
@@ -1583,6 +1668,15 @@ export class RadarController {
   }
 
   openSplit(ids) {
+    if (!this.configureSplit(ids)) return false;
+    this.persistSplit();
+    this.publish();
+    return true;
+  }
+
+  // Prepare the panes without publishing an intermediate hidden board when
+  // showSplit is opening and selecting it as a single user action.
+  configureSplit(ids) {
     const wanted = Array.isArray(ids)
       ? [...new Set(ids.filter(id => typeof id === 'string' && this.rows.has(id) && !this.workspaceArchived.has(id)))]
       : [];
@@ -1607,9 +1701,7 @@ export class RadarController {
     this.split.solo = '';
     const current = this.currentMainId();
     this.split.focusId = current !== undefined && this.split.ids.includes(current) ? current : this.split.ids[0];
-    this.persistSplit();
     for (const id of this.split.ids) this.prepareSession(id);
-    this.publish();
     return true;
   }
 
@@ -1624,7 +1716,7 @@ export class RadarController {
 
   /** Bring the split board into the center column, opening it if needed. */
   showSplit(ids) {
-    if (this.split.open !== true && this.openSplit(ids) !== true) {
+    if (this.split.open !== true && this.configureSplit(ids) !== true) {
       // No session at all to monitor: say so where the radar shows errors,
       // rather than making the entry look broken.
       if (this.rows.size === 0) {
@@ -1809,6 +1901,8 @@ export class RadarController {
   setSplitColumns(value) {
     const columns = Number(value);
     this.prefs.splitColumns = columns === 2 || columns === 3 ? columns : 0;
+    // Picking a column count by hand replaces whatever the preset said.
+    if (this.forgetPreset()) this.persistSplit();
     this.persistPrefs();
     this.publish();
   }
@@ -1825,6 +1919,9 @@ export class RadarController {
       : [];
     if (axis === 'cols') this.split.colRatios = list;
     else this.split.rowRatios = list;
+    // Dragging a divider is the reader taking the layout over by hand: the board
+    // is no longer "on" the preset it started from.
+    this.forgetPreset();
     this.persistSplit();
     this.publish();
     return true;
@@ -1845,8 +1942,32 @@ export class RadarController {
     if (next.c === 1 && next.r === 1) delete spans[id];
     else spans[id] = next;
     this.split.spans = spans;
+    this.forgetPreset();
     this.persistSplit();
     this.publish();
+    return true;
+  }
+
+  /**
+   * Give a focused-but-invisible pane its room back before it is written into.
+   * A solo board hides every other pane, and a composer inside a hidden pane
+   * still exists: without this, the message would go to a session the reader
+   * cannot see. Only the board hides panes this way, so this is a no-op on a
+   * normal layout.
+   */
+  revealPane(id) {
+    if (this.split.solo === '' || this.split.solo === id) return false;
+    if (!this.split.ids.includes(id)) return false;
+    this.split.solo = '';
+    this.persistSplit();
+    this.publish();
+    return true;
+  }
+
+  /** A preset stands for one exact picture, so any manual change drops its name. */
+  forgetPreset() {
+    if (this.splitPresetId === '') return false;
+    this.splitPresetId = '';
     return true;
   }
 
@@ -1856,9 +1977,171 @@ export class RadarController {
     this.split.colRatios = [];
     this.split.rowRatios = [];
     this.split.spans = {};
+    this.splitPresetId = '';
     this.persistSplit();
     this.publish();
     return had;
+  }
+
+  /**
+   * One click, one board: panes are topped up from the candidate list (live and
+   * pinned sessions, in the order the caller ranked them), the columns and the
+   * per-pane sizes come from the preset as it applies to the panes now, and the
+   * track ratios are what the preset stored. Everything about it is a view
+   * decision: no session is opened, moved or forgotten by applying a layout.
+   */
+  fillAndApplySplitPreset(preset, candidates) {
+    const ids = Array.isArray(this.split.ids) ? this.split.ids.slice(0, SPLIT_MAX) : [];
+    for (const id of Array.isArray(candidates) ? candidates : []) {
+      if (ids.length >= SPLIT_MAX) break;
+      if (typeof id !== 'string' || id === '' || ids.includes(id)) continue;
+      if (!this.rows.has(id) || this.workspaceArchived.has(id)) continue;
+      ids.push(id);
+    }
+    const added = ids.filter(id => !this.split.ids.includes(id));
+    this.split.ids = ids;
+    // Applying writes the column preference too, so it is saved with the rest.
+    const applied = this.applySplitPreset(preset, { publish: false });
+    this.persistPrefs();
+    if (added.length > 0 || applied) {
+      this.split.open = true;
+      this.split.solo = '';
+      if (!ids.includes(this.split.focusId)) this.split.focusId = added[0] || ids[0] || '';
+      for (const id of added) this.prepareSession(id);
+    }
+    this.persistSplit();
+    this.publish();
+    return { added: added.length, applied: applied };
+  }
+
+  /**
+   * Apply a layout preset to the board's current panes and remember which one it
+   * is. The preset is positional (first pane wide, second tall), so its spans are
+   * refitted onto the pane order the grid would produce now; a preset saved from a
+   * bigger board therefore degrades gracefully instead of spilling.
+   */
+  applySplitPreset(preset, options = {}) {
+    const normalized = normalizeSplitPreset(preset);
+    if (normalized === null) return false;
+    const fitted = splitPresetSpans(normalized, this.split.ids);
+    // The column count the preset was drawn with, capped at the panes it has to
+    // place: a two-pane board laid out for three columns is one row of two, not
+    // two panes in three tracks with an empty cell between them. Single-column
+    // layouts are stored as 0, which is the board's own "auto".
+    const drawnFor = Math.max(1, Math.min(normalized.columns, Math.max(1, this.split.ids.length)));
+    // With one pane on the board "one column" and "auto" draw the same board, so
+    // the preset's own count is kept: it is what the layout says for next time.
+    this.prefs.splitColumns = normalized.columns === 1 ? 0 : drawnFor;
+    // A single-column preset has no column split to share; rows still apply.
+    this.split.colRatios = drawnFor === 1 || normalized.tracks.length !== normalized.columns
+      ? []
+      : normalized.tracks.slice();
+    this.split.rowRatios = normalized.rows.length > 0 ? normalized.rows.slice() : [];
+    this.split.spans = fitted.spans;
+    this.splitPresetId = normalized.id;
+    if (options.publish !== false) {
+      this.persistPrefs();
+      this.persistSplit();
+      this.publish();
+    }
+    return true;
+  }
+
+  /**
+   * Drop one session onto a layout card: that session goes first on the board
+   * and the layout is laid out around it. The board opens on the dropped pane,
+   * because the drop happened in the dock and the reader is looking there.
+   */
+  dropSessionOnPreset(preset, id) {
+    if (typeof id !== 'string' || id === '' || !this.rows.has(id) || this.workspaceArchived.has(id)) return null;
+    const candidates = [id].concat(this.split.ids.filter(pane => pane !== id));
+    const report = this.fillAndApplySplitPreset(preset, candidates);
+    this.focusPane(id);
+    // The session area is what the board occupies; a drop made in the dock is
+    // only useful once the result is on screen. A host that refused the panel
+    // switch already reported why, so the layout is kept either way.
+    try { this.showSplit(); } catch (error) { /* the board stays in the dock */ }
+    this.persistPrefs();
+    this.persistSplit();
+    this.publish();
+    return report;
+  }
+
+  /** Every preset the board can apply: the built-in ones, then the reader's. */
+  splitPresetList() {
+    return [
+      ...SPLIT_PRESET_BUILTIN.map(preset => normalizeSplitPreset(preset)).filter(Boolean),
+      ...normalizeSplitPresets(this.splitPresets),
+    ];
+  }
+
+  /** Capture the board as it stands under a name. Saving twice reuses the id. */
+  saveSplitPreset(name) {
+    const label = String(name || '').trim().slice(0, 24);
+    if (label === '') return null;
+    const existing = this.splitPresets.find(preset => preset.name === label);
+    const board = this.split;
+    const preset = splitPresetFromLayout({
+      // The board's real column count, not the preference: "auto" is stored as 0.
+      columns: this.splitColumnsNow(),
+      tracks: board.colRatios,
+      rows: board.rowRatios,
+      spans: this.paneSpansInOrder(),
+    }, label, existing ? existing.id : 'preset-' + Date.now().toString(36));
+    if (preset === null) return null;
+    this.splitPresets = existing
+      ? this.splitPresets.map(item => (item.id === existing.id ? preset : item)).slice(0, SPLIT_PRESETS_MAX)
+      : [...this.splitPresets, preset].slice(-SPLIT_PRESETS_MAX);
+    this.splitPresetId = preset.id;
+    this.persistSplitPresets();
+    this.persistSplit();
+    this.publish();
+    return preset;
+  }
+
+  /** The columns the board is actually showing, for a preset captured from it. */
+  splitColumnsNow() {
+    const count = Math.max(1, this.split.ids.length);
+    return splitColumns(count, this.prefs.splitColumns);
+  }
+
+  /**
+   * The board's spans as a positional list (index order), which is what a preset
+   * stores. Reading through the same layout the grid uses keeps a capture and an
+   * apply the same picture.
+   */
+  paneSpansInOrder() {
+    const columns = this.splitColumnsNow();
+    const placed = splitPaneLayout(this.split.ids, columns, this.split.spans || {}).panes;
+    return placed.slice().sort(function (left, right) {
+      if (left.row !== right.row) return left.row - right.row;
+      return left.col - right.col;
+    }).map(pane => ({ c: pane.spanC, r: pane.spanR }));
+  }
+
+  renameSplitPreset(id, name) {
+    const label = String(name || '').trim().slice(0, 24);
+    if (label === '' || typeof id !== 'string') return false;
+    const target = this.splitPresets.find(preset => preset.id === id);
+    if (target === undefined) return false;
+    this.splitPresets = this.splitPresets.map(preset => (preset.id === id ? { ...preset, name: label } : preset));
+    this.persistSplitPresets();
+    this.publish();
+    return true;
+  }
+
+  deleteSplitPreset(id) {
+    if (typeof id !== 'string') return false;
+    const next = this.splitPresets.filter(preset => preset.id !== id);
+    if (next.length === this.splitPresets.length) return false;
+    this.splitPresets = next;
+    if (this.splitPresetId === id) {
+      this.splitPresetId = '';
+      this.persistSplit();
+    }
+    this.persistSplitPresets();
+    this.publish();
+    return true;
   }
 
   setDockOpen(open) {
@@ -2111,189 +2394,164 @@ export class RadarController {
     void this.runAutoArchive({ reason: 'timer' });
   }
 
-  /* ---- rewind to a round -------------------------------------------------- */
+  /* ---- private workspace git snapshots ----------------------------------- */
 
-  /** A compact copy of a revert plan that is safe to hand to the dialog. */
-  rollbackSummary(plan) {
+  /** Workspace target for the host routes: registered id first, then session id. */
+  gitTarget(sessionId) {
+    const id = typeof sessionId === 'string' ? sessionId : '';
+    const registered = this.workspaceBySession?.get?.(id);
+    const workspaceId = registered !== undefined && typeof registered.id === 'string' && registered.id !== '' && !registered.id.startsWith('cwd:')
+      ? registered.id
+      : '';
     return {
-      cutIndex: plan.cutIndex,
-      cutSeq: plan.cutSeq,
-      opCount: plan.ops.length,
-      revertible: plan.revertible,
-      files: plan.files.slice(0, 60),
-      skipped: plan.skipped.slice(0, 20),
-      warnings: plan.warnings,
-      observed: Array.isArray(plan.observed) ? plan.observed.slice(0, 20) : [],
-      unknown: plan.unknown.length,
+      key: workspaceId !== '' ? workspaceId : 'session:' + id,
+      workspaceId,
+      sessionId: id,
     };
   }
 
-  /**
-   * Build the plan first and show it: what would be cut, which files would be
-   * written back, and which calls are too opaque to undo. Nothing is forked or
-   * written until the dialog is confirmed.
-   */
-  async previewRollback(sessionId, turnIndex) {
-    if (typeof sessionId !== 'string' || sessionId === '' || this.ui.rollback.status === 'running') return null;
-    const index = Math.max(1, Math.floor(Number(turnIndex) || 0));
-    const request = Symbol('rollback-preview');
-    this.rollbackRequest = request;
-    this.ui.rollback = { status: 'loading', sessionId, turnIndex: index, revertFiles: false, summary: null };
-    this.publish();
-    let view = null;
-    try {
-      view = await this.refreshRounds(sessionId);
-      // A tail-only write may depend on a read baseline outside that page.
-      // Recover it before deciding whether the dialog can offer file rollback.
-      if (view?.changes?.some(change => Number(change.turn) > index && change.kind === 'write' && change.invertible !== true && String(change.reason || '').includes('没有读到过'))) {
-        view = await this.ensureRounds(sessionId, { force: true });
-      }
-    } catch { view = this.treeRounds.get(sessionId) || null; }
-    if (view !== null && view.status === 'ready') {
-      // The plan needs the host's file list to name what cannot be undone.
-      try { await this.hydrateWorkspaceChanges(sessionId, view); } catch { /* fall back to tool changes */ }
-    }
-    if (this.rollbackRequest !== request) return null;
-    if (view === null || view.status !== 'ready') {
-      this.ui.rollback = { status: 'error', sessionId, turnIndex: index, revertFiles: false, childId: '', error: '还没有读到这一轮的记录，等会话树展开后再试。', report: null, summary: null };
-      this.publish();
-      return null;
-    }
-    const plan = planRevert(view.turns, view.changes || [], index, { unknown: view.unknown || [] });
-    if (view.changeTruncated === true || view.truncated === true) plan.warnings.push('改动记录超过缓存上限，较早的文件内容没有全部保留；这次回退可能漏掉更早的改动。');
-    this.annotateObservedPlan(view, plan, index);
-    if (plan.target === null || plan.cutSeq <= 0) {
-      this.ui.rollback = { status: 'error', sessionId, turnIndex: index, revertFiles: false, childId: '', error: '这一轮还没有可用的日志位置，等它结束后再回退。', report: null, summary: null };
-      this.publish();
-      return null;
-    }
-    this.rollbackPlan = plan;
-    const summary = this.rollbackSummary(plan);
-    this.ui.rollback = {
-      status: 'confirm', sessionId, turnIndex: index, revertFiles: false,
-      childId: '', error: '', report: null, summary,
-    };
-    this.publish();
-    return summary;
-  }
-
-  async rollbackToRound(sessionId, turnIndex, options = {}) {
-    if (typeof sessionId !== 'string' || sessionId === '' || this.ui.rollback.status === 'running') return null;
-    const index = Math.max(1, Math.floor(Number(turnIndex) || 0));
-    this.ui.rollback = { ...this.ui.rollback, status: 'running', sessionId, turnIndex: index, revertFiles: options.revertFiles === true, error: '' };
-    this.publish();
-    let view = null;
-    try {
-      // File inverses need read/call pairs across page boundaries; validate a
-      // complete fresh log once when files will actually be written.
-      view = options.revertFiles === true
-        ? await this.ensureRounds(sessionId, { force: true })
-        : await this.refreshRounds(sessionId);
-    } catch { view = null; }
-    if (view !== null && view.status === 'ready') {
-      // The plan needs the host's file list to name what cannot be undone.
-      try { await this.hydrateWorkspaceChanges(sessionId, view); } catch { /* fall back to tool changes */ }
-    }
-    if (view === null || view.status !== 'ready') {
-      this.ui.rollback = { status: 'error', sessionId, turnIndex: index, revertFiles: false, childId: '', error: '还没有读到这一轮的记录，等会话树展开后再试。', report: null, summary: null };
-      this.publish();
-      return null;
-    }
-    const plan = planRevert(view.turns, view.changes || [], index, { unknown: view.unknown || [] });
-    if (view.changeTruncated === true || view.truncated === true) plan.warnings.push('改动记录超过缓存上限，较早的文件内容没有全部保留；这次回退可能漏掉更早的改动。');
-    this.annotateObservedPlan(view, plan, index);
-    if (plan.target === null || plan.cutSeq <= 0) {
-      this.ui.rollback = { status: 'error', sessionId, turnIndex: index, revertFiles: false, childId: '', error: '这一轮还没有可用的日志位置。', report: null, summary: null };
-      this.publish();
-      return null;
-    }
-    const revertFiles = options.revertFiles === true;
-    this.rollbackPlan = plan;
-    this.ui.rollback = {
-      status: 'running', sessionId, turnIndex: index, revertFiles, childId: '', error: '',
-      report: null, summary: this.rollbackSummary(plan),
-    };
-    this.publish();
-    try {
-      const childId = await this.sessions.fork({ sessionId, atSeq: plan.cutSeq, increaseTitle: true });
-      if (typeof childId !== 'string' || childId === '') throw new Error('宿主没有返回分叉会话');
-      this.noteBranch(childId, sessionId, plan.cutSeq, index);
-      let report = null;
-      if (revertFiles) {
-        if (plan.ops.length === 0) report = { ok: true, results: [], note: '这一轮之后没有可以自动回退的文件改动。', backupDir: '' };
-        else report = await this.requestRevert({ sessionId, ops: plan.ops });
-      }
-      const failed = report !== null && report.ok !== true;
-      this.ui.rollback = {
-        status: failed ? 'error' : 'done', sessionId, turnIndex: index, revertFiles, childId,
-        error: failed ? (report.error || '文件回退失败') : '', report, summary: this.rollbackSummary(plan),
-      };
-      this.publish();
-      this.openTreeIn(childId);
-      return { childId, report };
-    } catch (error) {
-      this.ui.rollback = {
-        status: 'error', sessionId, turnIndex: index, revertFiles, childId: '', error: error instanceof Error ? error.message : String(error),
-        report: null, summary: this.rollbackSummary(plan),
-      };
-      this.publish();
-      return null;
-    }
-  }
-
-  /**
-   * The host's workspace summaries see files changed by shells and scripts the
-   * inverse planner cannot rewrite. Name them in the confirmation so "同时回退
-   * 文件" is never mistaken for a complete restore.
-   */
-  annotateObservedPlan(view, plan, index) {
-    const planned = new Set((Array.isArray(plan.files) ? plan.files : []).map(file => file.path));
-    const observed = [];
-    for (const turn of Array.isArray(view.turns) ? view.turns : []) {
-      if (Number(turn.index) <= index) continue;
-      for (const change of Array.isArray(turn.changes) ? turn.changes : []) {
-        if (change.kind !== 'observed' || planned.has(change.path)) continue;
-        if (!observed.some(item => item.path === change.path)) observed.push({ path: change.path, turn: turn.index });
-      }
-    }
-    plan.observed = observed;
-    if (observed.length > 0) {
-      plan.warnings.push('另有 ' + observed.length + ' 个文件由命令或脚本改动，能显示差异但不能自动反解；需要你手动处理。');
-    }
-  }
-
-  clearRollback() {
-    this.rollbackRequest = null;
-    this.rollbackPlan = null;
-    this.ui.rollback = { status: 'idle', sessionId: '', turnIndex: 0, revertFiles: false, childId: '', error: '', report: null, summary: null };
-    this.publish();
-  }
-
-  /** Ask the host half to apply the inverse edits, newest first. */
-  async requestRevert({ sessionId, ops }) {
+  async gitRequest(action, sessionId, fields = {}) {
     if (typeof globalThis.fetch !== 'function') throw new Error('当前环境没有可用的网络接口');
-    const row = this.rows.get(sessionId);
-    const response = await globalThis.fetch('/api/session-manager.revert', {
+    const target = this.gitTarget(sessionId);
+    const identity = target.workspaceId !== '' ? { workspaceId: target.workspaceId } : { sessionId: target.sessionId };
+    if (target.sessionId === '' && target.workspaceId === '') throw new Error('还没有选中的会话');
+    const response = await globalThis.fetch('/api/session-manager.git', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        sessionId,
-        cwd: typeof row?.cwd === 'string' ? row.cwd : '',
-        ops: Array.isArray(ops) ? ops : [],
-      }),
+      body: JSON.stringify({ action, ...identity, ...(isRecord(fields) ? fields : {}) }),
     });
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload && typeof payload.error === 'string' ? payload.error : '文件回退失败（HTTP ' + response.status + '）');
-    const results = Array.isArray(payload.results) ? payload.results : [];
-    const failed = results.find(item => item && item.ok === false) || null;
-    return {
-      ok: payload.ok !== false && failed === null,
-      results,
-      backupDir: typeof payload.backupDir === 'string' ? payload.backupDir : '',
-      note: typeof payload.note === 'string' ? payload.note : '',
-      error: failed !== null && typeof failed.reason === 'string' ? failed.reason : '',
-    };
+    if (!response.ok) throw new Error(payload && typeof payload.error === 'string' ? payload.error : 'Git 快照操作失败（HTTP ' + response.status + '）');
+    return { target, payload };
+  }
+
+  async loadGitStatus(sessionId, options = {}) {
+    if (this.disposed || typeof sessionId !== 'string' || sessionId === '') return null;
+    const target = this.gitTarget(sessionId);
+    const existing = this.gitWorkspaces.get(target.key);
+    if (existing?.status === 'ready' && options.force !== true) return existing;
+    if (existing?.status === 'loading' && existing.job !== undefined) return existing;
+    const loading = { status: 'loading', job: true };
+    this.gitWorkspaces.set(target.key, loading);
+    this.publishSoon();
+    try {
+      const { payload } = await this.gitRequest('status', sessionId);
+      if (this.disposed) return null;
+      const next = { status: 'ready', ...payload, at: Date.now() };
+      this.gitWorkspaces.set(target.key, next);
+      this.publishSoon();
+      return next;
+    } catch (error) {
+      if (this.disposed) return null;
+      const failed = { status: 'error', error: error instanceof Error ? error.message : String(error), enabled: false, at: Date.now() };
+      this.gitWorkspaces.set(target.key, failed);
+      this.publishSoon();
+      return failed;
+    }
+  }
+
+  async loadGitTree(sessionId, options = {}) {
+    if (this.disposed || typeof sessionId !== 'string' || sessionId === '') return null;
+    const target = this.gitTarget(sessionId);
+    const existing = this.gitHistory.get(target.key);
+    if (existing?.status === 'ready' && options.force !== true) return existing;
+    if (existing?.status === 'loading' && existing.job !== undefined) return existing;
+    this.gitHistory.set(target.key, { status: 'loading', job: true, ...(existing?.status === 'ready' ? { commits: existing.commits, total: existing.total } : {}) });
+    this.publishSoon();
+    try {
+      const { payload } = await this.gitRequest('tree', sessionId, { limit: 200 });
+      if (this.disposed) return null;
+      const next = { status: 'ready', ...payload, at: Date.now() };
+      this.gitHistory.set(target.key, next);
+      this.publishSoon();
+      return next;
+    } catch (error) {
+      if (this.disposed) return null;
+      const failed = { status: 'error', error: error instanceof Error ? error.message : String(error), commits: [], at: Date.now() };
+      this.gitHistory.set(target.key, failed);
+      this.publishSoon();
+      return failed;
+    }
+  }
+
+  async setGitEnabled(sessionId, enabled) {
+    const target = this.gitTarget(sessionId);
+    this.gitNotice = { key: target.key, kind: 'busy', text: enabled ? '正在创建隔离快照仓库并记录基线…' : '正在停用文件快照…' };
+    this.publish();
+    try {
+      const { payload } = await this.gitRequest(enabled === true ? 'enable' : 'disable', sessionId);
+      if (this.disposed) return null;
+      this.gitWorkspaces.set(target.key, { status: 'ready', ...payload, at: Date.now() });
+      this.gitHistory.delete(target.key);
+      this.gitDetails.delete(target.key + ':');
+      this.gitNotice = {
+        key: target.key, kind: 'done',
+        text: enabled === true ? '已启用：基线已记录，之后每轮有文件改动会提交一次' : '已停用：不会再有新的自动快照，历史仍保留在私有仓库中',
+      };
+      this.publish();
+      if (enabled === true) void this.loadGitTree(sessionId, { force: true });
+      return payload;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.gitNotice = { key: target.key, kind: 'error', text: message };
+      this.publish();
+      return null;
+    }
+  }
+
+  async loadGitDetails(sessionId, oid) {
+    const target = this.gitTarget(sessionId);
+    const key = target.key + ':' + String(oid || '');
+    const existing = this.gitDetails.get(key);
+    if (existing?.status === 'ready' || existing?.status === 'loading') return existing;
+    this.gitDetails.set(key, { status: 'loading', oid });
+    this.publishSoon();
+    try {
+      const { payload } = await this.gitRequest('commit', sessionId, { commit: oid });
+      if (this.disposed) return null;
+      const next = { status: 'ready', ...payload, at: Date.now() };
+      this.gitDetails.set(key, next);
+      this.publishSoon();
+      return next;
+    } catch (error) {
+      if (this.disposed) return null;
+      const failed = { status: 'error', error: error instanceof Error ? error.message : String(error), oid };
+      this.gitDetails.set(key, failed);
+      this.publishSoon();
+      return failed;
+    }
+  }
+
+  async restoreGitCommit(sessionId, oid) {
+    if (this.gitRestoring !== null) return null;
+    const target = this.gitTarget(sessionId);
+    this.gitRestoring = { key: target.key, commit: oid };
+    this.gitNotice = { key: target.key, kind: 'busy', text: '正在备份当前状态并恢复文件…' };
+    this.publish();
+    try {
+      const { payload } = await this.gitRequest('restore', sessionId, { commit: oid });
+      if (this.disposed) return null;
+      this.gitNotice = { key: target.key, kind: 'done', text: payload.message || '工作区文件已恢复' };
+      this.gitHistory.delete(target.key);
+      this.gitDetails.clear();
+      this.gitRestoring = null;
+      this.publish();
+      await Promise.all([this.loadGitStatus(sessionId, { force: true }), this.loadGitTree(sessionId, { force: true })]);
+      return payload;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.gitRestoring = null;
+      this.gitNotice = { key: target.key, kind: 'error', text: message };
+      this.publish();
+      return null;
+    }
+  }
+
+  clearGitNotice() {
+    if (this.gitNotice === null) return;
+    this.gitNotice = null;
+    this.publish();
   }
 
   persistActivity() {
@@ -2593,7 +2851,7 @@ export class RadarController {
         this.telemetry.delete(id);
         this.metaAt.delete(id);
         this.metaInFlight.delete(id);
-        this.treeRounds.delete(id);
+        this.retireTreeRead(id);
         if (this.ui.selectedId === id) this.ui.selectedId = null;
       }
       this.persistPins();
@@ -2980,8 +3238,15 @@ export class RadarController {
     return true;
   }
 
+  /** Open the Sidebar surface directly on this workspace's private Git tree. */
+  openGitIn(sessionId, options = {}) {
+    this.ui.tree.mode = 'git';
+    this.publish();
+    return this.openTreeIn(sessionId, options);
+  }
+
   /** Remember which session and round a branch was cut from. */
-  noteBranch(childId, parentId, atSeq, turnIndex) {
+  noteBranch(childId, parentId, atSeq, turnIndex, options = {}) {
     const child = typeof childId === 'string' ? childId : '';
     const parent = typeof parentId === 'string' ? parentId : '';
     if (child === '' || parent === '' || child === parent) return;
@@ -2992,6 +3257,7 @@ export class RadarController {
       turnIndex: Math.max(0, Number(turnIndex) || 0),
       at: Date.now(),
       title: parentEntry !== undefined && typeof parentEntry.title === 'string' ? parentEntry.title.slice(0, 200) : '',
+      ...(isRecord(options) && options.kind === 'rewind' ? { kind: 'rewind' } : {}),
     };
     this.persistBranches();
     this.publishSoon();
@@ -3024,6 +3290,170 @@ export class RadarController {
     if (changed) this.persistBranches();
   }
 
+  /** Switch the session tree surface between conversation entries and git commits. */
+  setTreeMode(mode) {
+    const next = mode === 'git' ? 'git' : 'chat';
+    if (this.ui.tree.mode === next) return;
+    this.ui.tree.mode = next;
+    this.publish();
+  }
+
+  persistTreeLabels() {
+    writeStoredJson(globalThis.localStorage, STORAGE_KEYS.treeLabels, this.treeLabels);
+  }
+
+  /** Bookmark one pi-style tree entry; an empty label removes the bookmark. */
+  setTreeLabel(id, label) {
+    const key = typeof id === 'string' ? id : '';
+    if (key === '') return false;
+    const text = typeof label === 'string' ? label.trim().slice(0, 60) : '';
+    if (text === '') delete this.treeLabels[key];
+    else this.treeLabels = { ...this.treeLabels, [key]: text };
+    this.persistTreeLabels();
+    this.publish();
+    return text !== '';
+  }
+
+  /** Legacy tree action: now follows the rewind semantics (new branch in the
+   *  sidebar, old branch archived) so callers of the old fork hook get the
+   *  behavior the tree exposes. Use forkFromTurn for a plain fork. */
+  forkFromNode(sessionId, node) {
+    return this.rewindFromNode(sessionId, node);
+  }
+
+  /** Rewind from a displayed prompt or final reply: keep the selected message
+   *  in the new branch when it is an assistant reply, or cut just before the
+   *  selected prompt. */
+  rewindFromNode(sessionId, node) {
+    if (!isRecord(node)) return null;
+    const seq = Number(node.seq) || 0;
+    const cutSeq = node.role === 'user' ? seq - 1 : seq;
+    if (!(cutSeq >= 0)) return null;
+    return this.rewindFromTurn(sessionId, cutSeq, Number(node.turn) || 0);
+  }
+
+  /**
+   * Rewind by creating a child session at the cut, opening that child in DSH,
+   * and archiving the branch it left. The child is an ordinary session, so it
+   * lands in DSH's own left sidebar. The old branch stays readable through the
+   * session manager and the tree, but is hidden from the sidebar until the
+   * reader explicitly returns to it.
+   */
+  async rewindFromTurn(sessionId, atSeq, turnIndex) {
+    const seq = Number(atSeq) || 0;
+    const id = String(sessionId || '');
+    const turn = Number(turnIndex) || 0;
+    const fail = function (message, extra = {}) {
+      this.ui.rewind = {
+        status: 'error', sessionId: id, parentId: id, childId: '', atSeq: seq, turnIndex: turn, error: message, ...extra,
+      };
+      this.publish();
+      return null;
+    }.bind(this);
+    if (id === '' || !this.canFork()) return fail('当前宿主没有提供分叉能力');
+    if (!(seq > 0)) return fail('这一条还没有可用的日志位置，等这一轮结束后再回退');
+    if (this.rewindBusy === true) return null;
+    this.rewindBusy = true;
+    this.ui.rewind = { status: 'running', sessionId: id, parentId: id, childId: '', atSeq: seq, turnIndex: turn, error: '' };
+    this.publish();
+    let child = '';
+    try {
+      const childId = await this.sessions.fork({ sessionId: id, atSeq: seq, increaseTitle: true });
+      child = String(childId || '');
+      if (child === '') throw new Error('宿主没有返回分叉会话');
+      let archived = false;
+      try {
+        archived = await this.archiveSessions([id], { quiet: true, stopActivity: true, keepPins: true });
+      } catch { archived = false; }
+      if (!archived) {
+        // The new child already exists. Keep it reachable and linked even
+        // though the old branch could not be hidden, and say what failed.
+        this.noteBranch(child, id, seq, turn);
+        this.ui.rewind = {
+          status: 'error', sessionId: id, parentId: id, childId: child, atSeq: seq, turnIndex: turn,
+          error: '新分支已建立，但旧分支收起失败',
+        };
+        this.openSession(child);
+        return null;
+      }
+      this.workspaceArchived.add(id);
+      this.noteBranch(child, id, seq, turn, { kind: 'rewind' });
+      this.ui.rewind = { status: 'done', sessionId: child, parentId: id, childId: child, atSeq: seq, turnIndex: turn, error: '' };
+      this.publish();
+      this.openSession(child);
+      return child;
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      const unavailable = error instanceof Error && error.name === 'SessionForkError' && error.rpcError && error.rpcError.code === 'session/fork-unavailable';
+      this.ui.rewind = {
+        status: 'error', sessionId: id, parentId: id, childId: child, atSeq: seq, turnIndex: turn,
+        error: unavailable ? '这一条还不能回退（宿主没有可继承的对话前缀）' : '回退失败：' + raw,
+      };
+      return null;
+    } finally {
+      this.rewindBusy = false;
+      this.publish();
+    }
+  }
+
+  /**
+   * Switch the visible main branch: restore `targetId` to DSH's sidebar and
+   * open it, then archive the branch being left so only one branch stays in
+   * the sidebar. `hideId` is optional when the reader is only coming back to
+   * an already visible branch.
+   */
+  async returnToBranch(targetId, hideId = '') {
+    const target = String(targetId || '');
+    const hide = String(hideId || '');
+    if (target === '' || this.rewindBusy === true) return false;
+    if (typeof this.workspaces?.unarchiveSession !== 'function') {
+      this.setTreeNotice('error', '当前 DSH 部署没有提供会话恢复接口。');
+      return false;
+    }
+    const hideRow = hide !== '' && hide !== target ? this.rows.get(hide) : undefined;
+    if (hideRow !== undefined && hideRow.running === true) {
+      this.setTreeNotice('error', '当前分支还在运行，先停止再切回去');
+      return false;
+    }
+    this.rewindBusy = true;
+    this.treeNotice = null;
+    this.publishSoon();
+    try {
+      const liveArchived = Array.isArray(this.workspaces?.list?.getSnapshot?.()?.archivedSessionIds)
+        ? this.workspaces.list.getSnapshot().archivedSessionIds
+        : [];
+      if (this.workspaceArchived.has(target) || liveArchived.includes(target)) {
+        await this.workspaces.unarchiveSession(target);
+        this.workspaceArchived.delete(target);
+        delete this.archiveState.archivedAt[target];
+        this.persistArchive();
+      }
+      this.syncWorkspaces();
+      if (hide !== '' && hide !== target) {
+        const hidden = await this.archiveSessions([hide], { quiet: true, stopActivity: true, keepPins: true });
+        if (!hidden) throw new Error('目标分支已恢复，但收起另一支失败');
+      }
+      await Promise.resolve(this.sessions.refresh?.()).catch(() => {});
+      this.syncWorkspaces();
+      this.treeNotice = null;
+      this.openSession(target);
+      return true;
+    } catch (error) {
+      this.syncWorkspaces();
+      this.setTreeNotice('error', error instanceof Error ? error.message : String(error));
+      return false;
+    } finally {
+      this.rewindBusy = false;
+      this.publish();
+    }
+  }
+
+  clearRewindNotice() {
+    if (this.ui.rewind.status === 'running') return;
+    this.ui.rewind = { status: 'idle', sessionId: '', parentId: '', childId: '', atSeq: 0, turnIndex: 0, error: '' };
+    this.publish();
+  }
+
   setTreeNotice(kind, text) {
     this.treeNotice = kind === null ? null : { kind, text: String(text || ''), at: Date.now() };
     this.publish();
@@ -3033,6 +3463,40 @@ export class RadarController {
     if (this.treeNotice === null) return;
     this.treeNotice = null;
     this.publish();
+  }
+
+  // The wire may return a descending page or begin in the middle of a turn.
+  // Only explicit, ordered turn numbers are safe to display before page two.
+  previewRoundTail(row, records) {
+    const events = records.map(record => record?.type === 'event' ? record.event : record);
+    events.sort((a, b) => Number(a?.seq) - Number(b?.seq));
+    const starts = [];
+    let previousSeq = 0;
+    let previousTurn = 0;
+    for (let i = 0; i < events.length; i += 1) {
+      const event = events[i];
+      const seq = Number(event?.seq);
+      if (!Number.isSafeInteger(seq) || seq <= previousSeq) return [];
+      previousSeq = seq;
+      if (event.type !== 'turn/start') continue;
+      const turn = Number(event.data?.turn);
+      if (!Number.isSafeInteger(turn) || turn <= previousTurn) return [];
+      starts.push(i);
+      previousTurn = turn;
+    }
+    if (starts.length === 0) return [];
+    const tail = createTelemetry(row);
+    reduceEvents(tail, events.slice(starts[Math.max(0, starts.length - 40)]));
+    // firstSeq is a real navigation anchor; zero lastSeq disables fork/rewind.
+    return buildTurnViews(tail).map(turn => ({ ...turn, preview: true, lastSeq: 0 }));
+  }
+
+  retireTreeRead(id) {
+    this.treeRounds.delete(id);
+    this.treeLoading.delete(id);
+    this.treeRefreshing.delete(id);
+    this.treeHydrating.delete(id);
+    this.treeAccess.delete(id);
   }
 
   /** Rounds read for the tree, one entry per session, status included. */
@@ -3051,16 +3515,18 @@ export class RadarController {
     if (existing !== undefined && existing.status === 'ready' && options.force !== true) return existing;
     const inFlight = this.treeLoading.get(id);
     if (inFlight !== undefined) return inFlight;
-    this.treeRounds.set(id, {
+    const loading = {
       ...existing,
       status: 'loading',
       turns: existing !== undefined && Array.isArray(existing.turns) ? existing.turns : [],
       error: '',
       telemetry: existing !== undefined ? existing.telemetry || null : null,
       at: Date.now(),
-    });
+    };
+    this.treeRounds.set(id, loading);
     this.publishSoon();
-    const job = this.readRounds(id).catch(error => {
+    const job = this.readRounds(id, loading).catch(error => {
+      if (this.disposed || this.treeRounds.get(id) !== loading) return null;
       const failed = {
         ...existing,
         status: 'error',
@@ -3071,10 +3537,10 @@ export class RadarController {
       };
       this.treeRounds.set(id, failed);
       return failed;
-    }).then(result => {
+    }).finally(() => {
+      if (this.treeLoading.get(id) !== job) return;
       this.treeLoading.delete(id);
       this.publishSoon();
-      return result;
     });
     this.treeLoading.set(id, job);
     return job;
@@ -3090,7 +3556,7 @@ export class RadarController {
    * its own — the live telemetry of a watched session only accepts increasing
    * seqs and could never take an older page.
    */
-  async readRounds(id) {
+  async readRounds(id, loading) {
     const row = this.rows.get(id);
     if (row === undefined) throw new Error('这个会话不在当前列表里');
     const records = [];
@@ -3099,6 +3565,9 @@ export class RadarController {
       const request = { address: this.addressFor(id), maxMessages: ROUND_PAGE_SIZE };
       if (beforeSeq !== undefined) request.beforeSeq = beforeSeq;
       const result = await this.remote.session.events(request, this.lifetime.signal);
+      // A branch can be retired and even reopened while a page is in flight.
+      // Do not fetch more pages or publish over a replacement generation.
+      if (this.disposed || this.treeRounds.get(id) !== loading) return null;
       if (result?.ok !== true) throw new Error(result?.error?.message || '读取轮次失败');
       const pageRecords = Array.isArray(result.value?.records) ? result.value.records : [];
       records.push(...pageRecords);
@@ -3110,6 +3579,14 @@ export class RadarController {
       }
       if (result.value?.hasMore !== true || pageRecords.length === 0 || !(oldest > 0)) break;
       if (beforeSeq !== undefined && oldest >= beforeSeq) throw new Error('历史分页没有前进，请重新读取');
+      // Show an anchored tail only on a cold, multi-page read. Never replace
+      // a warm tree or live telemetry, and never use this preview as a cut.
+      if (beforeSeq === undefined && loading.turns.length === 0 && !this.telemetry.get(id)?.turns?.length) {
+        try {
+          const preview = this.previewRoundTail(row, pageRecords);
+          if (preview.length > 0) { loading.turns = preview; this.publishSoon(); }
+        } catch { /* A malformed preview cannot interrupt the authoritative read. */ }
+      }
       beforeSeq = oldest;
     }
     if (this.disposed) throw new Error('插件已卸载');
@@ -3124,9 +3601,11 @@ export class RadarController {
     reduceEvents(telemetry, records);
     const collected = collectRoundChanges(records);
     const trimmed = this.trimChangeLog(collected.changes);
+    const nodes = collectConversationNodes(records, { sessionId: id });
     const view = {
       status: 'ready',
       turns: attachRoundChanges(buildTurnViews(telemetry, Date.now()), trimmed.changes),
+      nodes,
       changes: trimmed.changes,
       unknown: collected.unknown,
       changeTruncated: trimmed.truncated,
@@ -3172,7 +3651,7 @@ export class RadarController {
     const failed = [];
     let cursor = 0;
     const worker = async () => {
-      while (cursor < candidates.length && !this.disposed) {
+      while (cursor < candidates.length && !this.disposed && this.treeRounds.get(id) === view) {
         const turn = candidates[cursor];
         cursor += 1;
         const summary = await this.fetchWorkspaceSummary(id, turn.workspaceSeq);
@@ -3181,12 +3660,11 @@ export class RadarController {
       }
     };
     await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, worker));
-    if (this.disposed || summaries.size === 0) {
+    if (this.disposed || this.treeRounds.get(id) !== view) return;
+    if (summaries.size === 0) {
       if (failed.length > 0) view.workspaceMiss = [...new Set([...misses, ...failed])];
       return;
     }
-    const current = this.treeRounds.get(id);
-    if (current !== view) return;
     view.turns = attachWorkspaceSummaries(view.turns, summaries);
     view.workspaceMiss = [...new Set([...misses, ...failed])];
     view.workspaceAt = Date.now();
@@ -3303,8 +3781,7 @@ export class RadarController {
     for (const [id] of oldestFirst) {
       if (this.treeRounds.size <= TREE_ROUNDS_MAX) break;
       if (keep.has(id)) continue;
-      this.treeRounds.delete(id);
-      this.treeAccess.delete(id);
+      this.retireTreeRead(id);
     }
   }
 
@@ -3347,7 +3824,8 @@ export class RadarController {
     }
     try {
       const result = await this.remote.session.events({ address: this.addressFor(id), maxMessages: 200 }, this.lifetime.signal);
-      if (this.treeRounds.get(id) !== cached) return this.treeLoading.get(id) || this.treeRounds.get(id) || cached;
+      if (this.disposed) return null;
+      if (this.treeRounds.get(id) !== cached) return this.treeLoading.get(id) || this.treeRounds.get(id) || null;
       if (result?.ok !== true || result.value === undefined) throw new Error(result?.error?.message || '读取最新轮次失败');
       let records = Array.isArray(result.value.records) ? result.value.records.slice() : [];
       const seqOf = record => {
@@ -3372,9 +3850,11 @@ export class RadarController {
       collected.unknown = collected.unknown.filter(call => call.seq > previousSeq);
       const merged = this.trimChangeLog(this.mergeChangeLog(cached.changes, collected.changes));
       const unseen = collected.unknown.filter(call => !(Array.isArray(cached.unknown) ? cached.unknown : []).some(old => old.name === call.name && old.seq === call.seq));
+      const mergedNodes = mergeConversationNodes(cached.nodes, collectConversationNodes(records, { sessionId: id, turn: knownTurn }));
       const next = {
         status: 'ready',
         turns: attachRoundChanges(buildTurnViews(cached.telemetry, Date.now()), merged.changes),
+        nodes: mergedNodes,
         changes: merged.changes,
         unknown: [...(Array.isArray(cached.unknown) ? cached.unknown : []), ...unseen],
         changeTruncated: cached.changeTruncated === true || merged.truncated,
@@ -3391,8 +3871,9 @@ export class RadarController {
       this.publishSoon();
       return next;
     } catch (error) {
+      if (this.disposed) return null;
       if (options.strict === true) throw error;
-      if (this.treeRounds.get(id) !== cached) return this.treeLoading.get(id) || this.treeRounds.get(id) || cached;
+      if (this.treeRounds.get(id) !== cached) return this.treeLoading.get(id) || this.treeRounds.get(id) || null;
       this.treeRounds.set(id, { ...cached, error: error instanceof Error ? error.message : String(error), refreshError: true });
       this.publishSoon();
       return cached;
@@ -3449,8 +3930,7 @@ export class RadarController {
         this.telemetry.delete(key);
         this.metaAt.delete(key);
         this.metaInFlight.delete(key);
-        this.treeRounds.delete(key);
-        this.treeLoading.delete(key);
+        this.retireTreeRead(key);
         this.pins.delete(key);
         this.pinOrder = this.pinOrder.filter(item => item !== key);
         this.split.ids = this.split.ids.filter(item => item !== key);
@@ -3586,8 +4066,9 @@ export class RadarController {
       if (row.blank === true) continue;
       const telemetry = this.telemetry.get(row.id);
       if (telemetry === undefined) continue;
-      const entry = deriveEntry(row, telemetry, { now, workspace: this.workspaceFor(row), stallAfterMs: this.stallAfterMs() });
-      entry.workspaceId = this.workspaceKeyFor(row);
+      const workspace = this.resolveWorkspace(row);
+      const entry = deriveEntry(row, telemetry, { now, workspace: workspace.label, stallAfterMs: this.stallAfterMs() });
+      entry.workspaceId = workspace.key;
       // An archived session has no tab, but it keeps its pin: unarchiving it
       // puts the tab back where the reader left it.
       entry.pinned = this.pins.has(row.id) && this.workspaceArchived.has(row.id) !== true;
@@ -3677,6 +4158,7 @@ export class RadarController {
       treeRounds[id] = {
         status: rounds.status,
         turns: Array.isArray(rounds.turns) ? rounds.turns : [],
+        nodes: Array.isArray(rounds.nodes) ? rounds.nodes : [],
         error: rounds.error || '',
         refreshError: rounds.refreshError === true,
         truncated: rounds.truncated === true,
@@ -3710,6 +4192,7 @@ export class RadarController {
       autoTabIds,
       relays: this.relays.map(relay => ({ ...relay })),
       relayJournal: this.relayJournal.slice(),
+      workflows: this.workflowBook.view,
       relayCatalog: this.relayCatalog,
       ringStallMs: RING_STALL_MS,
       split: {
@@ -3722,6 +4205,8 @@ export class RadarController {
         colRatios: this.split.colRatios,
         rowRatios: this.split.rowRatios,
         spans: this.split.spans || {},
+        presetId: this.splitPresetId,
+        presets: this.splitPresetList(),
       },      archive: {
         policy: archivePolicy,
         protectedIds,
@@ -3742,12 +4227,22 @@ export class RadarController {
       branches: { ...this.branches },
       tree: {
         sessionId: this.ui.tree.sessionId,
+        mode: this.ui.tree.mode === 'git' ? 'git' : 'chat',
         busy: this.treeBusy === true,
         notice: this.treeNotice === null || this.treeNotice === undefined ? null : { ...this.treeNotice },
+        labels: { ...this.treeLabels },
         rounds: treeRounds,
+      },
+      git: {
+        workspaces: Object.fromEntries([...this.gitWorkspaces].map(([key, value]) => [key, { ...value, job: undefined }])),
+        history: Object.fromEntries([...this.gitHistory].map(([key, value]) => [key, { ...value, job: undefined }])),
+        details: Object.fromEntries([...this.gitDetails].map(([key, value]) => [key, { ...value }])),
+        notice: this.gitNotice === null ? null : { ...this.gitNotice },
+        restoring: this.gitRestoring === null ? null : { ...this.gitRestoring },
       },
       detailFull: this.ui.detailFull === true,
       canFork: this.canFork(),
+      rewind: { ...this.ui.rewind },
       stallAfterMs: this.stallAfterMs(),
       phase: this.rosterPhase,
       streaming: [...this.watches.values()].some(watch => watch.stream === 'reconnecting') ? 'reconnecting' : [...this.watches.values()].some(watch => watch.stream === 'live') ? 'live' : 'idle',

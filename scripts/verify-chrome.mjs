@@ -184,29 +184,61 @@ await withFixtureBrowser(async function ({ context }) {
   assert.equal(await page.evaluate(function () { return window.__chromeState.archive.policy.enabled; }), false);
   console.log('PASS dock: one sessions page, live over pinned under a rule, filter, chips, fold, archive policy');
 
-  /* tree: per-round diff strip, expand a round, rewind confirmation */
+  /* tree: prompt/final-reply rows, active leaf, filter, fold, bookmark and rewind */
   await open('mode=tree');
-  assert.ok(await page.locator('.dsr-cv__round').count() >= 3);
-  assert.equal(await page.locator('.dsr-cv__changesbutton').count() >= 1, true);
-  assert.match(await page.locator('.dsr-cv__changesbutton').first().innerText(), /\+42/);
-  assert.equal(await page.locator('.dsr-diff__file').count(), 0);
-  await page.locator('.dsr-cv__roundmain').nth(1).click();
+  assert.ok(await page.locator('.dsr-pi__row').count() >= 6);
+  assert.equal(await page.locator('.dsr-pi__row.is-leaf').count(), 1);
+  assert.equal(await page.locator('.dsr-pi__row.is-user').count() >= 3, true);
+  assert.match(await page.locator('.dsr-pi__tree').innerText(), /线上问题/);
+  assert.equal(await page.locator('.dsr-pi__row.is-tool').count(), 0, 'tool calls are never tree rows');
+  const beforeFold = await page.locator('.dsr-pi__row').count();
+  await page.locator('.dsr-pi__fold').first().click();
   await settle(page);
-  assert.equal(await page.locator('.dsr-cv__rounddetail').count(), 1);
-  assert.equal(await page.locator('.dsr-diff__file').count(), 4);
-  await page.locator('.dsr-diff__filehead').first().click();
+  assert.ok(await page.locator('.dsr-pi__row').count() < beforeFold, 'fold hides descendants');
+  await page.locator('.dsr-pi__fold').first().click();
   await settle(page);
-  assert.equal(await page.locator('.dsr-diff__code, .dsr-diff__empty').count() >= 1, true);
-  await open('mode=rollback');
-  assert.equal(await page.locator('.dsr-rollback__panel').count(), 1);
-  assert.match(await page.locator('.dsr-rollback__check').innerText(), /同时把工作区文件回退/);
-  assert.equal(await page.locator('.dsr-rollback__check input').isChecked(), true);
-  await page.locator('.dsr-rollback__check').click();
-  assert.equal(await page.locator('.dsr-rollback__check input').isChecked(), false);
-  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await page.locator('.dsr-pi__filter').selectOption('user-only');
   await settle(page);
-  assert.equal(await page.locator('.dsr-rollback__panel').count(), 0);
-  console.log('PASS tree + rewind: diff strip, file diff, checkbox toggle, cancel');
+  assert.equal(await page.locator('.dsr-pi__row.is-user').count(), await page.locator('.dsr-pi__row').count());
+  await page.locator('.dsr-pi__filter').selectOption('default');
+  await page.locator('.dsr-pi__search').fill('回调');
+  await settle(page);
+  assert.ok(await page.locator('.dsr-pi__row').count() >= 1);
+  await page.locator('.dsr-pi__search').fill('');
+  await settle(page);
+  await page.locator('.dsr-pi__act[aria-label^="编辑书签"]').first().click();
+  await page.locator('.dsr-pi__editor input').fill('检查点 A');
+  await page.locator('.dsr-pi__editor input').press('Enter');
+  await settle(page);
+  assert.match(await page.locator('.dsr-pi__tree').innerText(), /\[检查点 A\]/);
+  await page.locator('.dsr-pi__act.is-rewind').first().click();
+  await page.waitForFunction(function () { return window.__rewindFromNode !== undefined; });
+  assert.match(await page.locator('.dsr-pi__legend').innerText(), /书签仅保存在本机/);
+  assert.match(await page.locator('.dsr-pi__legend').innerText(), /只显示提问与每轮最终回复/);
+
+  /* git tree: commits, expand diff, guarded restore confirmation, opt-out and opt-in */
+  await open('mode=git');
+  assert.equal(await page.locator('.dsr-git__node').count(), 3);
+  assert.match(await page.locator('.dsr-git__bar').innerText(), /main/);
+  assert.match(await page.locator('.dsr-git__isolated').innerText(), /工作区 \.git 保持独立/);
+  await page.locator('.dsr-git__summary').first().click();
+  await settle(page);
+  assert.equal(await page.locator('.dsr-git__file').count(), 2);
+  assert.match(await page.locator('.dsr-git__diff').innerText(), /PiTreeView/);
+  await page.locator('.dsr-git__restore .dsr-ws-primary').click();
+  await settle(page);
+  assert.match(await page.locator('.dsr-git__confirm').innerText(), /自动备份/);
+  assert.equal(await page.evaluate(function () { return window.__gitRestore !== undefined; }), false, 'restore waits for confirmation');
+  await page.locator('.dsr-git__confirm .dsr-ws-primary').click();
+  await page.waitForFunction(function () { return window.__gitRestore !== undefined; });
+  assert.equal(await page.evaluate(function () { return window.__gitRestore.commit; }), '9f3c2d1a4b5c6d7e8f901234567890abcdef1234');
+  await page.locator('.dsr-git__toggle').click();
+  await settle(page);
+  assert.match(await page.locator('.dsr-git__intro').innerText(), /启用后会在 DSH 数据目录新建/);
+  await page.locator('.dsr-git__intro .dsr-ws-primary').click();
+  await settle(page);
+  assert.equal(await page.evaluate(function () { return window.__chromeState.git.workspaces['ws:s1'].enabled; }), true);
+  console.log('PASS conversation tree + git tree: filters, fold, bookmarks, rewind, restore confirmation, workspace opt-in');
 
   /* tree: sub-agent traces get their own section with a show/hide checkbox */
   await open('mode=tree');
@@ -395,7 +427,7 @@ await withFixtureBrowser(async function ({ context }) {
 
   /* narrow viewport: nothing overflows sideways */
   await page.setViewportSize({ width: 390, height: 844 });
-  for (const query of ['mode=split', 'mode=tree', 'mode=rollback', 'mode=palette', 'mode=relay', 'mode=pinfab']) {
+  for (const query of ['mode=split', 'mode=tree', 'mode=git', 'mode=palette', 'mode=relay', 'mode=pinfab']) {
     await open(query);
     assert.equal(await page.evaluate(function () { return document.documentElement.scrollWidth > window.innerWidth + 1; }), false, query + ' must not scroll sideways');
   }

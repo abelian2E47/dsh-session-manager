@@ -1,7 +1,7 @@
 /* Visual harness for the session chrome: the browser-style tab strip, the right
-   dock, the split monitor, the settings sheet, the rewind dialog, the tree, the
+   dock, the split monitor, the settings sheet, the pi-style tree, the Git tree, the
    Ctrl+Tab card overlay, the pinned rail and the relay editor.
-   Modes: ?mode=tabs | dock | split | settings | tree | rollback | palette | relay | pinfab | all */
+   Modes: ?mode=tabs | dock | split | settings | tree | git | palette | relay | pinfab | all */
 
 const base = __STATE__;
 const params = new URLSearchParams(location.search);
@@ -59,7 +59,19 @@ state.prefs = Object.assign({}, state.prefs, {
 });
 // view is what the board reports while it is on screen; only the split mode shows
 // panes, so every other mode keeps the board closed and the pin button visible.
-state.split = { open: true, view: mode === 'split' || mode === 'all', ids: ['s1', 's2', 's3'], focusId: 's2', solo: '', columns: 0, colRatios: [], rowRatios: [], spans: {} };
+state.split = {
+  open: true, view: mode === 'split' || mode === 'all', ids: ['s1', 's2', 's3'], focusId: 's2', solo: '',
+  columns: 0, colRatios: [], rowRatios: [], spans: {},
+  presetId: 'builtin-grid',
+  presets: [
+    { id: 'builtin-grid', name: '等分平铺', columns: 2, tracks: [], rows: [], spans: [], builtin: true },
+    { id: 'builtin-three', name: '三栏并排', columns: 3, tracks: [], rows: [], spans: [], builtin: true },
+    { id: 'builtin-main', name: '主次分明', columns: 3, tracks: [0.56, 0.22, 0.22], rows: [], spans: [{ index: 0, c: 2, r: 1 }, { index: 1, c: 1, r: 2 }], builtin: true },
+    { id: 'builtin-focus', name: '单栏大图', columns: 1, tracks: [], rows: [], spans: [], builtin: true },
+    { id: 'builtin-stack', name: '上下两行', columns: 2, tracks: [], rows: [0.5, 0.5], spans: [], builtin: true },
+    { id: 'mine-review', name: '评审布局', columns: 2, tracks: [0.7, 0.3], rows: [], spans: [], builtin: false },
+  ],
+};
 const day = 24 * 60 * 60 * 1000;
 const now = Date.now();
 state.archive = {
@@ -75,36 +87,46 @@ state.archive = {
   lastRun: { at: now - 42 * 60 * 1000, archived: 2, deleted: 0, reason: 'timer' },
   running: false,
 };
+/** Fake raw-log entries, shaped like collectConversationNodes() in the real controller. */
+const nodesOf = function (id, turns) {
+  const nodes = [];
+  turns.forEach(function (turn) {
+    const base = Number(turn.firstSeq) || ((Number(turn.index) || 1) * 10 - 9);
+    if (turn.prompt) nodes.push({ id: id + ':' + base, sessionId: id, seq: base, turn: turn.index, time: Number(turn.startedAt) || now, role: 'user', text: turn.prompt, preview: turn.prompt.replace(/\s+/g, ' ').slice(0, 200) });
+    let next = base + 1;
+    if (turn.text) nodes.push({ id: id + ':' + next, sessionId: id, seq: next++, turn: turn.index, time: Number(turn.startedAt) || now, role: 'assistant', text: turn.text, preview: turn.text.replace(/\s+/g, ' ').slice(0, 200) });
+  });
+  return nodes;
+};
 const roundsOf = function (id) {
   const entry = (state.entries || []).find(function (item) { return item.id === id; }) || {};
-  return { status: 'ready', turns: entry.turns || [], error: '', truncated: false, at: now };
+  return { status: 'ready', turns: entry.turns || [], nodes: nodesOf(id, entry.turns || []), error: '', truncated: false, at: now };
 };
-state.branches = { s2: { parentId: 's1', atSeq: 40, turnIndex: 2, at: now - day } };
-state.tree = { sessionId: 's1', open: true, busy: false, notice: null, rounds: { s1: roundsOf('s1'), s2: roundsOf('s2') } };
+state.branches = { s2: { parentId: 's1', atSeq: 5, turnIndex: 1, at: now - day } };
+state.tree = { sessionId: 's1', mode: params.get('mode') === 'git' ? 'git' : 'chat', open: true, busy: false, notice: null, labels: { 's1:1': '线上问题' }, rounds: { s1: roundsOf('s1'), s2: roundsOf('s2') } };
 // Stress mode mounts the real tree against a long history and an early branch.
 if (params.get('rounds')) {
   const count = Math.max(1, Math.min(5000, Number(params.get('rounds')) || 1000));
   const sample = state.entries.find(entry => entry.id === 's1').turns[0];
-  state.tree.rounds.s1.turns = Array.from({ length: count }, (_, i) => ({ ...sample, index: i + 1, lastSeq: (i + 1) * 4, state: 'done', prompt: '第 ' + (i + 1) + ' 轮的完整指令 · 检查长会话与分支层级', text: '这是一段回复摘要，用于核对长会话的按需渲染。' }));
+  state.tree.rounds.s1.turns = Array.from({ length: count }, (_, i) => ({ ...sample, index: i + 1, firstSeq: i * 4 + 1, lastSeq: (i + 1) * 4, state: 'done', prompt: '第 ' + (i + 1) + ' 轮的完整指令 · 检查长会话与分支层级', text: '这是一段回复摘要，用于核对长会话的按需渲染。', chain: [] }));
+  state.tree.rounds.s1.nodes = nodesOf('s1', state.tree.rounds.s1.turns);
 }
-state.ui = Object.assign({}, state.ui, {
-  rollback: {
-    status: 'confirm', sessionId: 's1', turnIndex: 2, revertFiles: true, childId: '', error: '', report: null,
-    summary: {
-      cutIndex: 2, cutSeq: 40, opCount: 7, revertible: true,
-      files: [
-        { path: 'src/ui.js', added: 42, removed: 11, ops: 2, revertible: true },
-        { path: 'src/workspace-ui.js', added: 18, removed: 4, ops: 1, revertible: true },
-        { path: 'src/styles.mjs', added: 6, removed: 0, ops: 1, revertible: true },
-        { path: 'docs/README.md', added: 0, removed: 3, ops: 1, revertible: false, reason: '文本已变化' },
-      ],
-      skipped: [{ path: 'dist/bundle.js', turn: 3, reason: '文件已不存在' }],
-      observed: [{ path: 'public/logo.png', turn: 3 }],
-      warnings: ['另有 1 个文件由命令或脚本改动，能显示差异但不能自动反解；需要你手动处理。'],
-      unknown: 0,
-    },
+// Private git snapshot fixture for the Sidebar Git view (no real git in the harness).
+const gitCommits = [
+  { hash: '9f3c2d1a4b5c6d7e8f901234567890abcdef1234', short: '9f3c2d1', parents: ['8c2b1a09f3c2d1a4b5c6d7e8f901234567890abcd'], kind: 'turn', sessionId: 's1', turn: 3, title: '', subject: 'snapshot: turn 3', committedAt: now - 6 * 60 * 1000, authoredAt: now - 6 * 60 * 1000 },
+  { hash: '8c2b1a09f3c2d1a4b5c6d7e8f901234567890abcd', short: '8c2b1a0', parents: ['1aa2bb3cc4dd5ee6ff7788990011223344556677'], kind: 'turn', sessionId: 's1', turn: 2, title: '', subject: 'snapshot: turn 2', committedAt: now - 42 * 60 * 1000, authoredAt: now - 42 * 60 * 1000 },
+  { hash: '1aa2bb3cc4dd5ee6ff7788990011223344556677', short: '1aa2bb3', parents: [], kind: 'baseline', sessionId: '', turn: 0, title: 'workspace baseline', subject: 'snapshot: baseline', committedAt: now - day, authoredAt: now - day },
+];
+const gitDiff = ['diff --git a/src/ui.js b/src/ui.js', '--- a/src/ui.js', '+++ b/src/ui.js', '@@ -1182,6 +1182,8 @@', ' function SessionTree(props) {', '+  return h(PiTreeView, props);', '+}', ' }'].join('\n');
+state.git = {
+  workspaces: {
+    'ws:s1': { status: 'ready', enabled: true, hasHistory: true, workspacePath: state.entries[0].cwd || 'E:\\Code\\session-manager', branch: 'main', head: gitCommits[0].hash, commitCount: 3, baseline: gitCommits[2].hash, repoDir: 'C:\\Users\\demo\\.dsh\\session-manager\\git\\repos\\demo' },
   },
-});
+  history: { 'ws:s1': { status: 'ready', enabled: true, branch: 'main', head: gitCommits[0].hash, total: 3, commits: gitCommits } },
+  details: { ['ws:s1:' + gitCommits[0].hash]: { status: 'ready', commit: gitCommits[0], files: [{ path: 'src/ui.js', status: 'modified', added: 2, removed: 0 }, { path: 'docs/session-tree.png', status: 'added', added: null, removed: null, binary: true }], totalFiles: 2, diff: gitDiff, truncated: false } },
+  notice: null, restoring: null,
+};
+state.ui = Object.assign({}, state.ui, { tree: { sessionId: 's1', mode: params.get('mode') === 'git' ? 'git' : 'chat' } });
 
 /** The one state a tab or a card paints. Mirrors entryRing in src/core.mjs. */
 const RING_STALL_MS = 10 * 60 * 1000;
@@ -300,9 +322,32 @@ const controller = {
   ensureRounds: function () { return null; },
   refreshRounds: function () { return null; },
   clearTreeNotice: function () { state.tree = Object.assign({}, state.tree, { notice: null }); notify(); },
-  clearRollback: function () { state.ui = Object.assign({}, state.ui, { rollback: { status: 'idle' } }); notify(); },
-  previewRollback: function () { return null; },
-  rollbackToRound: function () {},
+  setTreeMode: function (mode) { state.tree = Object.assign({}, state.tree, { mode: mode === 'git' ? 'git' : 'chat' }); notify(); },
+  openGitIn: function (id) { state.tree = Object.assign({}, state.tree, { sessionId: id, mode: 'git', open: true }); notify(); },
+  setTreeLabel: function (id, label) { state.tree.labels = Object.assign({}, state.tree.labels, { [id]: label }); notify(); },
+  forkFromNode: function (sessionId, node) { window.__forkFromNode = { sessionId: sessionId, node: node }; return Promise.resolve('child'); },
+  rewindFromNode: function (sessionId, node) { window.__rewindFromNode = { sessionId: sessionId, node: node }; return Promise.resolve('child'); },
+  returnToBranch: function (target, hide) { window.__returnToBranch = { target: target, hide: hide }; return Promise.resolve(true); },
+  clearRewindNotice: function () { state.rewind = { status: 'idle' }; notify(); },
+  gitTarget: function (sessionId) { return { key: 'ws:' + sessionId, workspaceId: sessionId, sessionId: sessionId }; },
+  loadGitStatus: function () { return Promise.resolve(state.git.workspaces['ws:s1']); },
+  loadGitTree: function () { return Promise.resolve(state.git.history['ws:s1']); },
+  loadGitDetails: function () { return Promise.resolve(state.git.details['ws:s1:' + gitCommits[0].hash]); },
+  clearGitNotice: function () { state.git.notice = null; notify(); },
+  setGitEnabled: function (sessionId, enabled) {
+    const key = 'ws:' + sessionId;
+    const current = state.git.workspaces[key] || {};
+    state.git.workspaces[key] = Object.assign({}, current, { enabled: enabled === true, status: 'ready', hasHistory: enabled === true || current.hasHistory === true, commitCount: enabled === true ? 1 : current.commitCount || 0 });
+    state.git.notice = { key: key, kind: 'done', text: enabled === true ? '已启用：基线已记录，之后每轮有文件改动会提交一次' : '已停用：不会再有新的自动快照，历史仍保留在私有仓库中' };
+    notify();
+    return Promise.resolve(state.git.workspaces[key]);
+  },
+  restoreGitCommit: function (sessionId, commit) {
+    window.__gitRestore = { sessionId: sessionId, commit: commit };
+    state.git.notice = { key: 'ws:' + sessionId, kind: 'done', text: '工作区文件已恢复，当前状态已先备份' };
+    notify();
+    return Promise.resolve({ ok: true, changed: true });
+  },
   readWorkspaceDiff: function () { return Promise.resolve(null); },
   previewFile: function () {},
   jumpToRound: function (sessionId, turn, seq) { window.__roundJump = { sessionId, turn, seq }; },
@@ -446,13 +491,16 @@ if (mode === 'dock' || mode === 'all') {
   const holder = document.createElement('div');
   document.body.appendChild(holder);
   mount(holder, createElement(parts.SessionDock, { controller: controller }));
+  // The plugin's seat holds its own controller, not this one; the tabs are read
+  // back from state.ui below to see whether the press landed.
+  window.__dsrHarness.dock = holder;
 }
 if (mode === 'settings') {
   mount(document.getElementById('right'), createElement(UseRadar, null, function (value) {
     return createElement(parts.PrefsSidebar, { controller: controller, prefs: value.prefs, state: value, variant: 'sidebar' });
   }));
 }
-if (mode === 'tree') {
+if (mode === 'tree' || mode === 'git') {
   state.prefs = Object.assign({}, state.prefs, { dockOpen: false });
   mount(document.getElementById('right'), createElement(UseRadar, null, function (value) {
     return createElement(parts.TreePanel, { controller: controller, sessionId: value.currentId });
@@ -462,11 +510,6 @@ if (mode === 'split' || mode === 'all') {
   mount(document.getElementById('center'), createElement(UseRadar, null, function () {
     return createElement(parts.SplitWorkspace, { controller: controller, live: live });
   }));
-}
-if (mode === 'rollback') {
-  const holder = document.createElement('div');
-  document.body.appendChild(holder);
-  mount(holder, createElement(parts.RollbackDialog, { controller: controller }));
 }
 if (mode === 'relay') {
   // The dock on its relay page, with the editor open over it.
@@ -488,6 +531,71 @@ if (mode === 'manager') {
   mount(editor, createElement(parts.RelayDialog, { controller: controller }));
 }
 window.__dsrHarness = { controller: controller, snapshot: function () { return controller.getSnapshot(); } };
+if (params.get('report')) {
+  window.__dsrReport = [];
+  const note = function (text) {
+    window.__dsrReport.push(String(text));
+    const log = document.getElementById('dsr-report') || document.querySelector('#root').appendChild(Object.assign(document.createElement('pre'), { id: 'dsr-report' }));
+    log.textContent = window.__dsrReport.join('\n');
+  };
+  // React re-throws render errors from a timeout, which reaches us as an opaque
+  // "Script error"; the stacks this records are the only way to see the cause.
+  const lastLine = function () {
+    const stack = String(new Error().stack || '').split('\n');
+    return stack.slice(0, 6).map(function (line) { return line.trim().slice(0, 120); }).join(' | ');
+  };
+  window.addEventListener('error', function (event) {
+    note('error: ' + (event.error && event.error.stack || event.message) + ' @ ' + lastLine());
+  });
+  window.addEventListener('unhandledrejection', function (event) { note('rejection: ' + event.reason); });
+  const errorOf = function (error) {
+    return error && error.message ? (error.message + '\n' + String(error.stack || '')) : String(error);
+  };
+  const nativeTimeout = window.setTimeout;
+  window.setTimeout = function (fn, delay) {
+    const args = Array.prototype.slice.call(arguments, 2);
+    const run = args.length > 0 ? function () { return fn.apply(window, args); } : function () { return fn(); };
+    return nativeTimeout(function () {
+      try { return run(); } catch (error) { note('timeout-throw: ' + errorOf(error)); throw error; }
+    }, delay);
+  };
+  // The dock's tab click re-renders the whole panel; a throw there leaves a
+  // blank page, so it is recorded before the patched timer can swallow it.
+  var nativeAdd = window.addEventListener;
+  nativeAdd('error', function (event) { note('window-error: ' + errorOf(event.error)); }, true);
+  note('mode=' + mode + ' start');
+  const tick = function (left) {
+    note('tick ' + left + ' clicked=' + String(window.__dsrClicked) + ' seat=' + String(window.__dsrSeat) + ' tab=' + String(window.__dsrTab) + ' dock=' + String(document.querySelector('[data-docktab]') !== null));
+    if (left > 0) window.setTimeout(function () { tick(left - 1); }, 200);
+  };
+  window.setTimeout(function () { tick(4); }, 400);
+}
+// A screenshot can't click, so ?click=<docktab> presses that dock tab once the
+// strip is on the page; without it the dock stays on its first tab.
+if (params.get('click')) {
+  const want = params.get('click');
+  let tries = 0;
+  const press = function () {
+    const button = document.querySelector('[data-docktab="' + want + '"]');
+    if (button) {
+      // The plugin's seat kept its own controller instance, so the tab that is
+      // selected afterwards is what proves the press landed.
+      try {
+        button.click();
+        window.__dsrClicked = 'ok:' + String(button.getAttribute('aria-selected'));
+      } catch (error) {
+        window.__dsrClicked = 'threw:' + String(error && error.message);
+      }
+      return;
+    }
+    if (++tries < 80) setTimeout(press, 50);
+  };
+  const start = function () { window.setTimeout(press, 60); };
+  // Before the page loads there is no DOM to look in, and params.get is only
+  // read after the controller exists, which is what lands us here.
+  if (document.readyState === 'complete') start();
+  else window.addEventListener('load', start);
+}
 if (mode === 'pinfab') {
   const holder = document.createElement('div');
   document.body.appendChild(holder);

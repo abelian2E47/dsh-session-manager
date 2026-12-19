@@ -16,10 +16,13 @@ function stripExports(source) {
 }
 
 const core = stripExports(readFileSync(join(root, 'src', 'core.mjs'), 'utf8'));
+const workflow = stripExports(readFileSync(join(root, 'src', 'workflow.mjs'), 'utf8'));
 const workspaceStyles = stripExports(readFileSync(join(root, 'src', 'workspace-css.mjs'), 'utf8'));
 const styles = stripExports(readFileSync(join(root, 'src', 'styles.mjs'), 'utf8'));
 const controller = stripExports(readFileSync(join(root, 'src', 'controller.mjs'), 'utf8'));
 const ui = readFileSync(join(root, 'src', 'ui.js'), 'utf8');
+const workflowCss = stripExports(readFileSync(join(root, 'src', 'workflow-css.mjs'), 'utf8'));
+const workflowUi = readFileSync(join(root, 'src', 'workflow-ui.js'), 'utf8');
 const workspaceUi = readFileSync(join(root, 'src', 'workspace-ui.js'), 'utf8');
 
 const bundle = [
@@ -41,10 +44,12 @@ const bundle = [
   '',
   '    // ---- core -------------------------------------------------------------',
   core,
+  workflow,
   '',
   '    // ---- styles -----------------------------------------------------------',
   styles,
   workspaceStyles,
+  workflowCss,
   '',
   '    // ---- controller -------------------------------------------------------',
   controller,
@@ -52,10 +57,11 @@ const bundle = [
   '    // ---- React surfaces ---------------------------------------------------',
   ui,
   workspaceUi,
+  workflowUi,
   '',
   '    exports.apply = apply;',
   '    exports.inject = inject;',
-  "    if (globalThis.__DSR_TEST__ === true) exports.__components = { Dock, RadarPage, DetailPanel, SessionRow, PrefsMenu, EmptyRadar, UsageView, ActivityView, PageSearchView, SearchResultsPanel, SessionCard, WorkspaceBoard, HistorySessionCard, BulkBar, SessionTreeSection, SessionTree, TreeSessionNode, TreeRoundRow, TreePanel, PrefsSidebar, WorkspaceTabs, SessionDock, PinCurrentButton, SplitWorkspace, SplitPane, SplitEntryButton, SessionPalette, RelayDialog, WsRelayRow, WsPinRow, WsGroupHead, WsEmpty, RollbackDialog, SplitSettings, ArchiveSettings, WsRoundDiff, WsDiffFiles, RadarController };\n    if (globalThis.__DSR_TEST__ === true) exports.__treeHelpers = { treeChildIndex, treeSubagentTraces, splitPaneLayout };\n    if (globalThis.__DSR_TEST__ === true) exports.__paletteHelpers = { paletteMatches, paletteScore, paletteQueryOf, paletteWorkspaces, fuzzyHit };",
+  "    if (globalThis.__DSR_TEST__ === true) exports.__components = { Dock, RadarPage, DetailPanel, SessionRow, PrefsMenu, EmptyRadar, UsageView, ActivityView, PageSearchView, SearchResultsPanel, SessionCard, WorkspaceBoard, HistorySessionCard, BulkBar, SessionTreeSection, SessionTree, PiTreeView, PiTreeRow, GitTreePanel, TreePanel, PrefsSidebar, WorkspaceTabs, SessionDock, PinCurrentButton, SplitWorkspace, SplitPane, SplitEntryButton, SessionPalette, RelayDialog, WsRelayRow, WsPinRow, WsGroupHead, WsEmpty, SplitSettings, ArchiveSettings, WsRoundDiff, WsDiffFiles, RadarController, WsSplitPresets, WsPresetCard, WsPresetGlyph, WsLiveConversation, WsLiveBoundary };\n    if (globalThis.__DSR_TEST__ === true) exports.__treeHelpers = { piSubagentTraces, piScopeSessions, splitPaneLayout, splitPresetSpans, normalizeSplitPreset, splitPresetFromLayout, presetCells, focusSplitPane };\n    if (globalThis.__DSR_TEST__ === true) exports.__paletteHelpers = { paletteMatches, paletteScore, paletteQueryOf, paletteWorkspaces, fuzzyHit };",
   '    return module.exports;',
   '  },',
   '});',
