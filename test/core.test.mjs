@@ -56,6 +56,7 @@ import {
   collectRoundChanges,
   toolChangeSummaries,
   splitColumns,
+  normalizeSplitPreset,
   normalizeSplitRatios,
   resizeSplitRatios,
   splitRatiosAreEven,
@@ -864,6 +865,148 @@ test('activity statistics honour a workspace or session scope', () => {
   assert.equal(buckets.totalTokens, 700);
 });
 
+test('a turn that crosses midnight spreads tokens and time over both days', () => {
+  const at = (day, hour) => new Date(2026, 10, day, hour).getTime();
+  const hour = 60 * 60 * 1000;
+  const started = at(7, 22);
+  const midnight = at(8, 0);
+  const ended = at(8, 2);
+  const turn = { sessionId: 's1', title: '跨午夜', startedAt: started, durationMs: 4 * hour, tokens: 1000, calls: 1, models: { 'model-x': 1 }, modelTokens: { 'model-x': 1000 }, day: '2026-11-07' };
+  const turns = { ['s1:1:' + started]: turn };
+  const days = {
+    '2026-11-07': {
+      tokens: 1000, durationMs: 4 * hour, turns: 1, calls: 1, models: { 'model-x': 1 }, modelTokens: { 'model-x': 1000 },
+      spans: [[started, midnight]],
+      sessions: { s1: { title: '跨午夜', tokens: 1000, durationMs: 4 * hour, turns: 1, calls: 1, models: { 'model-x': 1 }, modelTokens: { 'model-x': 1000 }, spans: [[started, midnight]] } },
+      hours: {
+        '22': {
+          tokens: 1000, durationMs: 4 * hour, turns: 1, calls: 1, models: { 'model-x': 1 }, modelTokens: { 'model-x': 1000 },
+          sessions: { s1: { title: '跨午夜', tokens: 1000, durationMs: 4 * hour, turns: 1, calls: 1, models: { 'model-x': 1 }, modelTokens: { 'model-x': 1000 } } },
+        },
+      },
+    },
+    '2026-11-08': {
+      tokens: 0, durationMs: 0, turns: 0, calls: 0, models: {}, modelTokens: {},
+      spans: [[midnight, ended]],
+      sessions: { s1: { title: '跨午夜', tokens: 0, durationMs: 0, turns: 0, calls: 0, models: {}, modelTokens: {}, spans: [[midnight, ended]] } },
+    },
+  };
+  const now = at(8, 12);
+  const first = activityRange(days, { from: '2026-11-07', to: '2026-11-07', grain: 'hour', turns }, now);
+  const second = activityRange(days, { from: '2026-11-08', to: '2026-11-08', grain: 'hour', turns }, now);
+  for (const view of [first, second]) {
+    assert.equal(view.totalTokens, 500);
+    assert.equal(view.totalDurationMs, 2 * hour);
+    assert.equal(view.totalBusyMs, 2 * hour);
+    assert.equal(view.overlapMs, 0);
+    assert.equal(view.totalModelTokens, 500);
+    const session = view.sessionTotals.find(item => item.id === 's1');
+    assert.equal(session.tokens, 500);
+    assert.equal(session.durationMs, 2 * hour);
+    assert.equal(session.busyMs, 2 * hour);
+  }
+  assert.deepEqual(first.buckets.filter(bucket => bucket.tokens > 0).map(bucket => [bucket.label, bucket.tokens, bucket.durationMs, bucket.busyMs]), [
+    ['22:00', 250, hour, hour],
+    ['23:00', 250, hour, hour],
+  ]);
+  assert.deepEqual(second.buckets.filter(bucket => bucket.tokens > 0).map(bucket => [bucket.label, bucket.tokens, bucket.durationMs, bucket.busyMs]), [
+    ['00:00', 250, hour, hour],
+    ['01:00', 250, hour, hour],
+  ]);
+
+  const both = activityRange(days, { from: '2026-11-07', to: '2026-11-08', grain: 'day', turns }, now);
+  assert.equal(both.totalTokens, 1000);
+  assert.equal(both.totalDurationMs, 4 * hour);
+  assert.equal(both.totalBusyMs, 4 * hour);
+  assert.equal(both.overlapMs, 0);
+  assert.equal(both.totalTurns, 1);
+
+  const today = activityBuckets(days, 'today', now, { turns });
+  assert.equal(today.totalTokens, 500);
+  assert.equal(today.totalDurationMs, 2 * hour);
+  assert.equal(today.totalBusyMs, 2 * hour);
+  assert.equal(today.overlapMs, 0);
+
+  const wall = activityWall(days, now, 8, null, null, turns);
+  const cells = wall.weeks.flat().filter(cell => cell.key === '2026-11-07' || cell.key === '2026-11-08');
+  assert.deepEqual(cells.map(cell => [cell.key, cell.tokens, cell.durationMs, cell.busyMs]), [
+    ['2026-11-07', 500, 2 * hour, 2 * hour],
+    ['2026-11-08', 500, 2 * hour, 2 * hour],
+  ]);
+  assert.equal(wall.activeDays, 2);
+  assert.equal(wall.totalTokens, 1000);
+});
+
+test('custom week and month ranges clip turn shares to the requested dates', () => {
+  const at = (day, hour) => new Date(2026, 10, day, hour).getTime();
+  const hour = 60 * 60 * 1000;
+  const days = {};
+  const turns = {};
+  const dayBucket = key => {
+    if (days[key] === undefined) days[key] = { tokens: 0, durationMs: 0, turns: 0, calls: 0, models: {}, modelTokens: {}, spans: [], sessions: {} };
+    return days[key];
+  };
+  const sessionOf = (bucket, id) => {
+    if (bucket.sessions[id] === undefined) bucket.sessions[id] = { title: id, tokens: 0, durationMs: 0, turns: 0, calls: 0, models: {}, modelTokens: {}, spans: [] };
+    return bucket.sessions[id];
+  };
+  const addTurn = (id, startedAt, durationMs, tokens) => {
+    turns[id + ':1:' + startedAt] = { sessionId: id, title: id, startedAt, durationMs, tokens, calls: 1, models: { m: 1 }, modelTokens: { m: tokens }, day: localDayKey(startedAt) };
+    const origin = dayBucket(localDayKey(startedAt));
+    const session = sessionOf(origin, id);
+    for (const target of [origin, session]) {
+      target.tokens += tokens;
+      target.durationMs += durationMs;
+      target.turns += 1;
+      target.calls += 1;
+      target.models.m = (target.models.m || 0) + 1;
+      target.modelTokens.m = (target.modelTokens.m || 0) + tokens;
+    }
+    const end = startedAt + durationMs;
+    let cursor = new Date(startedAt);
+    cursor.setHours(0, 0, 0, 0);
+    for (let guard = 0; guard < 10 && cursor.getTime() < end; guard += 1) {
+      const next = new Date(cursor);
+      next.setDate(next.getDate() + 1);
+      const from = Math.max(startedAt, cursor.getTime());
+      const to = Math.min(end, next.getTime());
+      if (to > from) {
+        const bucket = dayBucket(localDayKey(cursor.getTime()));
+        bucket.spans.push([from, to]);
+        sessionOf(bucket, id).spans.push([from, to]);
+      }
+      cursor = next;
+    }
+  };
+
+  addTurn('a', at(2, 23), 4 * hour, 1000);  // ends Tuesday 03:00, entirely before the range
+  addTurn('b', at(3, 23), 4 * hour, 1000);  // Tuesday 23:00 → Wednesday 03:00
+  addTurn('c', at(6, 22), 4 * hour, 1000);  // Friday 22:00 → Saturday 02:00
+  addTurn('d', at(4, 12), hour, 400);       // inside Wednesday
+  const week = activityRange(days, { from: '2026-11-04', to: '2026-11-06', grain: 'week', turns }, at(9, 12));
+  assert.equal(week.grain, 'week');
+  assert.equal(week.totalTokens, 750 + 500 + 400);
+  assert.equal(week.totalModelTokens, 750 + 500 + 400);
+  assert.equal(week.totalDurationMs, 3 * hour + 2 * hour + hour);
+  assert.equal(week.totalBusyMs, 3 * hour + 2 * hour + hour);
+  assert.equal(week.overlapMs, 0);
+  assert.equal(week.totalTurns, 2);
+  assert.deepEqual(week.sessionTotals.map(item => item.id).sort(), ['b', 'c', 'd']);
+  assert.equal(week.sessionTotals.find(item => item.id === 'b').tokens, 750);
+  assert.equal(week.sessionTotals.find(item => item.id === 'c').tokens, 500);
+
+  addTurn('e', at(2, 10), hour, 500);       // earlier in the same month, outside the chosen day
+  addTurn('f', at(11, 23), 4 * hour, 2600); // Wednesday 23:00 → Thursday 03:00
+  addTurn('g', at(12, 23), 4 * hour, 1000); // Thursday 23:00 → Friday 03:00
+  const month = activityRange(days, { from: '2026-11-12', to: '2026-11-12', grain: 'month', turns }, at(9, 12));
+  assert.equal(month.grain, 'month');
+  assert.equal(month.totalTokens, 1950 + 250);
+  assert.equal(month.totalDurationMs, 3 * hour + hour);
+  assert.equal(month.totalBusyMs, 3 * hour + hour);
+  assert.equal(month.overlapMs, 0);
+  assert.deepEqual(month.sessionTotals.map(item => item.id).sort(), ['f', 'g']);
+});
+
 test('links ordinary forks through the forkLineage projection, not parentId', () => {
   // DSH keeps ordinary forks out of parentId; the branch facts arrive in the row's
   // projection values. The tree has to follow that link or the panel shows nothing.
@@ -921,6 +1064,16 @@ test('split grids choose a readable column count and can be fixed', () => {
   assert.equal(splitColumns(6, 2), 2);
   assert.equal(splitColumns(6, 3), 3);
   assert.equal(splitColumns(0), 1);
+});
+
+test('split presets keep their custom row ratios', () => {
+  const twoRows = normalizeSplitPreset({ id: 'two', name: '两行', columns: 2, rows: [0.65, 0.35] });
+  assert.deepEqual(twoRows.rows, [0.65, 0.35]);
+  const stack = normalizeSplitPreset({ id: 'builtin-stack', name: '上下两行', columns: 2, rows: [0.5, 0.5] });
+  assert.deepEqual(stack.rows, [0.5, 0.5]);
+  assert.deepEqual(normalizeSplitPreset({ id: 'empty', name: '空', columns: 2, rows: [] }).rows, []);
+  assert.deepEqual(normalizeSplitPreset({ id: 'bad', name: '坏', columns: 2, rows: [0, 1] }).rows, [], 'zero shares stay rejected');
+  assert.deepEqual(normalizeSplitPreset({ id: 'long', name: '过长', columns: 2, rows: [1, 1, 1, 1, 1, 1, 1] }).rows, [], 'more than six rows stay rejected');
 });
 
 test('pinned order moves one item without disturbing the rest', () => {

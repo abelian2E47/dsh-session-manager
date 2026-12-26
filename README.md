@@ -2,7 +2,7 @@
 
 [中文](#中文) · [English](#english)
 
-把并行会话收进一套像浏览器一样的窗口系统：顶部标签栏固定你在盯的会话，右侧会话坞管理固定 / 分屏 / 归档，中间的分屏监控把最多 6 个会话并排放在一起——每个窗格都是**完整会话**，可以继续对话、批准操作、看实时输出，而不是只读的状态卡片。**会话树只保留对话本身**：每一轮只显示用户消息和该轮结束时的最终回复，不显示工具调用、工具结果、思考过程或中途进度消息；树保留共享祖先和分支连接线，支持折叠、搜索、筛选和书签，并在每条消息旁提供「回退」按钮。回退会切出新分支并把它放进 DSH 自己的左侧会话栏，旧分支从左侧栏收起，只在会话管理器或会话树里保留入口；点「回到旧分支」即可把主分支切回去。**文件回退与对话树彻底拆开**：是否记录文件改动由每个工作区单独启用，启用后插件在自己的数据目录建一个隔离 Git，每轮结束只要有文件改动就自动提交一次，可在 DSH 右侧栏「Git」树里查看提交、差异并恢复工作区文件。沉默一个月的会话自动归档，归档一个月后自动删除，两个期限都能自己改，还能给会话上锁免于自动清理。
+把并行会话收进一套像浏览器一样的窗口系统：顶部标签栏固定你在盯的会话，右侧会话坞管理固定 / 分屏 / 归档，中间的分屏默认只放 3 个、最多 3 个原生会话并排放在原版 DSH 会话界面上（每个完整会话都很重，三格上限同时避免渲染进程被拖垮）——每个窗格由宿主的 `SessionProvider` 绑定一份独立保留的会话引用，直接渲染官方的 `conversation.content` 内嵌视图：原生消息流、工具卡、审批、流式输出和输入框完整保留；插件不画消息摘要，也不自定义任何消息折叠规则。**会话树只保留对话本身**：每一轮只显示用户消息和该轮结束时的最终回复，不显示工具调用、工具结果、思考过程或中途进度消息；树保留共享祖先和分支连接线，支持折叠、搜索、筛选和书签，并在每条消息旁提供「回退」按钮。回退会切出新分支并把它放进 DSH 自己的左侧会话栏，旧分支从左侧栏收起，只在会话管理器或会话树里保留入口；点「回到旧分支」即可把主分支切回去。**文件回退与对话树彻底拆开**：是否记录文件改动由每个工作区单独启用，启用后插件在自己的数据目录建一个隔离 Git，每轮结束只要有文件改动就自动提交一次，可在 DSH 右侧栏「Git」树里查看提交、差异并恢复工作区文件。沉默一个月的会话自动归档，归档一个月后自动删除，两个期限都能自己改，还能给会话上锁免于自动清理。
 
 <img alt="分屏监控" src="docs/screenshots/split-monitor.png" width="900" />
 
@@ -10,13 +10,15 @@
 
 ### 功能
 
-- **顶部标签栏**：把你在盯的会话排成浏览器标签——**正在运行 / 等你处理 / 等你验收的会话自动上栏**，再往后是你固定的那些。每枚标签带一圈状态灯：运行中亮绿灯、工具调用超过 10 分钟转红灯、跑完还没看过的整圈淡黄并挂一个点；运行中的标签左侧是呼吸灯而不是静态圆点。固定的标签可以拖动换顺序、中键或 × 取消固定（活跃自动上栏的没有关闭键），`+` 搜索并固定新会话，右侧图标分别打开分屏和会话坞（会话树在右侧栏自己的标签里）。整条栏是 `-webkit-app-region: drag`，桌面版可以拖窗口。
-- **右侧会话坞**：会话 / 分屏 / 接力 / 归档四个页签，可拖动左缘调宽度（双击恢复 352px），页签选择会记住，页签只用图标加短标签、计数挂在每个页签上，`Esc` 直接收起。**会话页把「正在跑」和「固定」放在同一栏里**：上面一段是正在跑 / 等你的会话（不用先固定，**点一行就进入那个会话**），中间一条横向分割线，下面一段是剩下的固定会话；同时既是活跃又是固定的会话只出现一次。页签顶部一条筛选：搜索框（回车进入第一个匹配）+ 全部 / 在跑 / 等你 / 待看四个状态片，两段各自可折叠。行首一条 3px 状态轨——运行绿、卡住红、等验收淡黄、等你处理橙，八行也一眼扫得完，行尾三个图标是上分屏 / 上锁 / 固定；固定段内的行可以拖动排序。分屏页签控制列数与每个窗格的会话，另有「铺满活跃」把正在跑和已固定的会话依次铺进空窗格；接力页签编排「这一轮跑完之后下一棒交给谁」；归档页签放着自动归档策略和已归档列表（恢复、上锁、永久删除）。
-- **分屏**：最多 6 个会话并排，**只加分割线、不套新界面**：每格就是宿主原本的会话界面（`conversation.content` 工厂 + 独立的 SessionProvider），输入框、审批、流式输出、壁纸全都在；管理动作在会话坞的「分屏」页签，屏幕上不多一个按钮。点击窗格即聚焦，聚焦窗格有强调描边和左上角序号；`Alt` + `1–6` 直达，`Alt` + `[` `]` 前后切换。**布局自己调**：拖动窗格之间的分隔条改列宽 / 行高（方向键微调、双击恢复等宽），比例随分屏一起记住；列宽有可读下限，窗口不够宽时自动减少列数、把窗格往下排，而不是挤成一条。分屏**不再折叠左侧会话栏**，也不另开一层工作区：新分栏就开在右边，左栏照旧可用。
-- **`Ctrl`+`F` 悬浮搜索**：一个浮在页面上的搜索框，列出**所有未归档的会话**（归档的不参与）。匹配是**模糊**的：标题前缀 → 词首 → 包含 → 子序列（跳字也算，按跳过多少扣分），再按字段加权（标题 < 工作区 < 状态 < 正在做的事），同一档里再按「等你处理 → 卡住 → 在跑 → 最近活动」排——所以一打开，最可能要的那一行已经高亮。空格分开的多个词是**与**关系，越打越窄。输入 `@` 就变成**工作区选择器**：列出还有会话的工作区（带数量，`Tab` 补全第一个），选定后只在这一栏里搜（`@dsh-dev 雷达`），`@` 后面的工作区名本身也支持模糊（`@dsh` 就能落到 `dsh-dev`）。`↑` `↓` 走位、`Enter` 进入（分屏开着且它在分屏里就聚焦那一格），`Esc` 或点背景关掉；行上带着状态轨、固定与「当前」标记，最多渲染 40 行，底栏报出总匹配数与当前 `@` 范围。顶部标签栏右侧的放大镜是同一个入口。
+- **顶部标签栏（一栏，切换置顶 / 活跃）**：只有一行标签，默认显示「置顶会话」，左侧的模式按钮或 `Alt`+`T` 可在「置顶会话」与「活跃会话」之间切换（选择会记住）。活跃指正在运行、等你处理、等你回答或跑完待验收的会话，无论是否置顶都只出现在活跃列表里；子代理会话永远不会进入标签栏，也不能被固定。每枚标签带状态灯：运行中亮绿灯、工具调用超过 10 分钟转红灯、跑完还没看过的整圈淡黄并挂一个点。置顶标签可拖动排序、中键或 × 取消固定；活跃但未置顶的标签没有关闭键，`+` 搜索并固定新会话后会切到置顶列表直接看到它。右侧图标分别打开分屏和会话坞。整条栏是 `-webkit-app-region: drag`，桌面版可以拖窗口。
+- **右侧会话坞**：会话 / 分屏 / 接力 / 归档四个页签，可拖动左缘调宽度（双击恢复 352px），页签选择会记住，`Esc` 直接收起。**会话页只有一栏列表**，和标签栏共用同一个「置顶会话 / 活跃会话」模式：顶部按钮或 `Alt`+`T` 切换，活跃列表按「等你 → 卡住 → 在跑 → 最近」排，置顶列表按固定顺序排且可拖动；同一会话只出现一次，子代理不混入活跃列表。页签顶部还有筛选：搜索框（回车进入第一个匹配）+ 全部 / 在跑 / 等你 / 待看四个状态片，标题可折叠。行首一条 3px 状态轨——运行绿、卡住红、等验收淡黄、等你处理橙；行尾是会话面板 / 上分屏 / 上锁 / 固定，**点任一行就进入那个会话**。分屏页签控制列数与每个窗格的会话，另有「铺满活跃」把活跃和置顶会话依次铺进空窗格（最多 3 格）；接力页签编排「这一轮跑完之后下一棒交给谁」；归档页签放着自动归档策略和已归档列表（恢复、上锁、永久删除）。
+- **每个会话的会话面板**：会话坞每一行尾部的叠层按钮，以及每个分屏窗格右上角的叠层按钮，都会为**那一个会话**打开原生风格的折叠面板：`后台任务`（后台 job 工具调用与状态灯）、`进度`（任务清单，已完成打勾、进行中显示序号与标签）、`Subagents`（该会话下可达的子代理及运行/完成状态，可点击打开）与`交付物`（按所在目录分组）。面板全部使用 DSH 主题 token、原生字号与折叠语气，不新开原生会话；点击分屏窗格里子代理以外打开的抽屉只覆盖当前窗格，不会离开分屏。
+- **分屏**：默认只分 **3 个**且最多 3 个完整原生会话并排（同时挂载 4–6 个完整会话会耗尽渲染进程内存并导致崩溃，已把上限收紧并自动裁剪旧的 6 格持久化布局），**在原版 DSH 界面上分屏，只加分割线**。分屏面板声明自己私有的会话作用域子槽，由此从宿主拿到 `SessionProvider` 与绑定的 `renderSlot`；每格独立 `retain` 一个会话（带 `conversation` facet），再调用官方 `renderFactorySlot('conversation.content', { variant: 'embedded', phase, hero, … })`。窗格里的消息流、思考块、工具调用、文件改动、审批、流式输出、模型选择、附件和输入框全部由宿主自己的组件绘制，沿用宿主主题；**没有插件自绘的轮次摘要，没有截断消息、只显示最近四条、把消息折叠成卡片之类的自定义渲染，也没有假的降级消息流**。宿主不兼容或单格失败时只显示错误与重试，不伪造会话。管理动作仍在会话坞的「分屏」页签；点击窗格即聚焦，`Alt` + `1–3` 直达，`Alt` + `[` `]` 在当前模式的会话间前后切换。**聚焦窗格后按 `Ctrl+F`** 仍打开全局搜索，但选中会话（`Enter` 或点击）会把**当前聚焦的那一格**替换成选中会话，分屏留在原位不跳走；选中的会话已在别的窗格里时两格交换而不是重复。**默认布局可在设置里调整**：「设置 → 分屏 → 默认窗格数（1–3，默认 3）」与「默认布局」（内置或自己保存的布局预设）；新建分屏套用所选布局，旧的 6 格状态自动迁移为前三格。**布局自己调**：拖动分隔条改列宽 / 行高（方向键微调、双击恢复等宽），比例随分屏记住；列宽有可读下限，窗口不够宽时自动减少列数并往下排。分屏**不折叠左侧会话栏**，也不另开一层工作区，左栏照旧可用。
+- **`Ctrl`+`F` 悬浮搜索**：一个浮在页面上的搜索框，列出**所有未归档的会话**（归档的不参与）。匹配是**模糊**的：标题前缀 → 词首 → 包含 → 子序列（跳字也算，按跳过多少扣分），再按字段加权（标题 < 工作区 < 状态 < 正在做的事），同一档里再按「等你处理 → 卡住 → 在跑 → 最近活动」排——所以一打开，最可能要的那一行已经高亮。空格分开的多个词是**与**关系，越打越窄。输入 `@` 就变成**范围选择器**：`@Act` 只看活跃会话，`@Pin` 只看固定会话（固定列表按你拖出来的固定顺序排），也可以继续在后面加关键词（`@Act 登录`）；`@` 同时列出还有会话的工作区（带数量，`Tab` 补全第一个），选定后只在这一栏里搜（`@dsh-dev 雷达`），`@` 后面的工作区名本身也支持模糊（`@dsh` 就能落到 `dsh-dev`）。**工作区名正好叫 Act 或 Pin 也兼容**：选择器会把它单独列出来，选中或手动写成 `@"Act" 关键词` 就按字面工作区搜索，不会和功能筛选词混淆。固定快捷键（默认 `Alt`+`P`）直接固定 / 取消固定**当前高亮的那一行**而不关闭弹窗，不会误固定弹窗背后的当前会话；固定行带拖动手柄，按住拖到另一条固定会话上即可调整固定顺序（标签栏、会话坞与这里共用同一份顺序）。活跃且非子代理的会话优先排在前面并带小绿点；`↑` `↓` 走位、`Enter` 进入（分屏开着时替换当前聚焦窗格），`Esc` 或点背景关掉；行上带着状态轨、固定与「当前」标记，最多渲染 40 行，底栏报出总匹配数与当前范围。顶部标签栏右侧的放大镜是同一个入口。
+- **`Ctrl`+`F` 的活跃优先与快捷新建**：搜索结果先显示活跃且非子代理的会话，活跃行旁有一枚小绿点；在输入框里写 `@工作区 New 提示词`（工作区支持模糊匹配、`new` 不区分大小写，提示词保留原始大小写）会出现一条置顶的新建操作，按 `Enter` 就在该工作区创建新会话并把提示词作为第一句发给它，不需要先切工作区。
 - **固定当前会话按钮**：右下角一枚小按钮，点一下就固定（再点取消）你正在看的会话——全屏会话里顶端标签栏够不到时最有用；旁边的小角标是固定总数，灯光表示固定会话里有没有在跑的、有没有等你验收的。设置里可以关掉。
 - **会话接力**：编排「A 跑完 → 自动给 A 或 B 发下一轮」。可以写死提示词，也可以让上一轮的模型按你给的规范代写；还能指定下一棒用的模型与思考强度，支持只在跑完之后触发或等你验收之后触发，可以只跑一次。
-- **会话树**：右侧栏「会话树 / Git」的第一个页签，也由顶部标签栏的会话树小按钮打开。树里只显示**用户消息**和**每轮结束时的最终回复**：中间的工具调用、工具结果、思考块和过程消息不会成为条目；同一轮以最新一条带文本的助手消息为准，并在该轮 `turn/end` 落定后才出现。同一分支用 `├─`、`└─`、`│` 连接线串成树，当前会话的叶子到根路径高亮，叶子条目标「当前」。支持搜索、默认 / 仅提问 / 仅书签筛选、折叠任意分支、给条目起书签（只存本机），点条目跳到原会话对应轮次。每条消息旁有**回退**按钮：在用户提问前切、在助手回复后切，插件调 DSH fork 新建子会话并自动打开它，子会话作为普通会话进入 DSH 左侧会话栏；原分支会被归档收起，只在会话管理器和会话树里可见。树顶部的提示条提供**回到旧分支**，恢复旧分支到左侧栏并收起当前新分支；旧分支仍可从会话管理器或会话树进入。回退只切对话分支，不改工作区文件。子代理仍单独放在「子代理工作轨迹」。
+- **会话树**：右侧栏「会话树 / Git」的第一个页签，也由顶部标签栏的会话树小按钮打开；**`Alt`+`Shift`+`T`（网页版 `Ctrl`+`Alt`+`Shift`+`T`）可以把同一棵会话树以弹窗浮在当前页面上**，不用先展开右侧栏。弹窗打开即聚焦树内搜索，`Esc`、点背景、关闭按钮或再按一次快捷键收起；标题栏的「在侧栏打开」会把它交回右侧栏页签。弹窗里的树与侧栏完全相同：只显示**用户消息**和**每轮结束时的最终回复**：中间的工具调用、工具结果、思考块和过程消息不会成为条目；同一轮以最新一条带文本的助手消息为准，并在该轮 `turn/end` 落定后才出现。同一分支用 `├─`、`└─`、`│` 连接线串成树，当前会话的叶子到根路径高亮，叶子条目标「当前」。支持搜索、默认 / 仅提问 / 仅书签筛选、折叠任意分支、给条目起书签（只存本机），点条目跳到原会话对应轮次。每条消息旁有**回退**按钮：在用户提问前切、在助手回复后切，插件调 DSH fork 新建子会话并自动打开它，子会话作为普通会话进入 DSH 左侧会话栏；原分支会被归档收起，只在会话管理器和会话树里可见。树顶部的提示条提供**回到旧分支**，恢复旧分支到左侧栏并收起当前新分支；旧分支仍可从会话管理器或会话树进入。回退只切对话分支，不改工作区文件。子代理仍单独放在「子代理工作轨迹」。
 - **私有 Git 快照与文件回退**：**每个工作区单独决定是否启用**，默认关闭。在会话树面板切到「Git」，点「启用文件快照」后，插件才在 DSH 数据目录（默认 `~/.dsh/session-manager/git`，可用 `DSH_SESSION_MANAGER_GIT_HOME` 覆盖）建一个该工作区专属的私有 Git 仓库，并先记录当前状态作为基线。之后 Host 监听每轮 `turn/end`，只要工作区相对已有快照有文件改动（含被 `.gitignore` 忽略的文件）就提交一次；没有改动的轮次不会制造空提交，同一会话同一轮也不会重复提交。私有仓库不放在工作区里，不读取或改写工作区自己的 `.git` 的分支、索引、配置或钩子，调用 Git 时还会剥离继承的 `GIT_*` 环境变量、禁用系统/全局配置与钩子；即使 DSH 数据目录恰好位于工作区内，也会从快照覆盖范围里剔除私有目录。**在 Git 树里**按时间线查看每次快照、点开看改动文件与 unified diff；「恢复工作区到此快照」只恢复工作区文件，不改对话。恢复前自动把当前状态（包括尚未提交进回合的手工改动）先备份为一个 `safety` 提交，再把目标内容作为新的 `restore` 提交追加在历史末尾，不重写已有提交；要反悔恢复，可以再恢复到那个 `safety` 提交。停用后不再产生新快照，已有私有历史保留；重新启用会先记录新的基线。旧的「回退会话树时顺带反解工具参数写回文件」实现及其宿主路由已移除。
 - **自动归档**：默认「沉默 30 天归档、归档 30 天删除」，两个天数都能改成 1–3650。运行中的会话、空白会话、上锁的会话、固定会话（可关掉这条）永远不会被自动收走。页面前台时每 30 分钟检查一次，手动「立即执行」需要点两下才会真的删除。
 - **保护会话**：雷达列表、卡片、详情、归档行、会话坞里都有锁图标，一键让某个会话逃过自动归档与自动删除。
@@ -29,9 +31,12 @@
 
 **匹配是模糊的**：标题前缀最靠前，其次是词首、包含，最后是**子序列**——`雷插` 能命中「会话雷达插件开发」，跳过几个字就多付几分，所以精确的永远排在瞎猜的前面。字段也有权重：标题 < 工作区 < 状态 < 正在做的事；命中的若是「正在做的事」，那一行会把这句显示出来，省得你猜它凭什么被选中。空格分开的多个词是与关系：`归 补写` 只会留下同时含这两段的那一条。
 
-- `@` 进入**工作区模式**：输入 `@` 立刻列出还有会话的工作区与各自数量，`Tab` 补全第一个，回车前就能看到范围（`@dsh-dev 雷达`）；`@` 后面的名字同样模糊（`@dsh` → `dsh-dev`）；
+- `@` 进入**范围模式**：输入 `@` 立刻列出功能筛选与还有会话的工作区及各自数量，`Tab` 补全第一个，回车前就能看到范围（`@dsh-dev 雷达`）；`@` 后面的工作区名同样模糊（`@dsh` → `dsh-dev`）；
+- `@Act` 只看**活跃会话**（运行中、等你处理 / 回答或跑完待验收），`@Pin` 只看**固定会话**（按固定顺序）；两者都可以再接关键词，例如 `@Act 登录`、`@Pin 文档`；
+- **同名工作区**：如果某个工作区本身就叫 `Act` 或 `Pin`，`@` 选择器里会同时出现功能筛选与这个工作区；点工作区（或直接输入 `@"Act" 关键词`）就按字面工作区限定，裸写 `@Act` / `@Pin` 始终是功能筛选；
+- 固定快捷键（默认 `Alt`+`P`，可在 DSH 快捷键设置里自定义）在弹窗里直接固定 / 取消固定当前高亮的那一行，弹窗保持打开；固定行可以**拖动**到另一条固定会话上调整固定顺序；
 - `↑` `↓` 走位，`Enter` 进入，`Esc` 或点背景关掉；
-- 分屏开着、目标又在分屏里时，进入会聚焦那一格而不是退出分屏；
+- 分屏开着时，`Ctrl`+`F` 的搜索框会标出「替换第 N 格 · 会话名」；进入结果会替换当前聚焦的那一格而不是退出分屏，选中的会话已在别格时两格交换；
 - 行上带状态轨（运行绿 / 卡住红 / 等验收淡黄 / 等你处理橙）与「已固定」「当前」标记，最多渲染 40 行，底栏报出总匹配数；
 - 顶部标签栏右侧的放大镜是同一个入口；这条手势由界面自己接管，所以浏览器自带的页内查找在这个应用里让位给会话搜索。
 
@@ -41,7 +46,7 @@
 
 ### 分屏怎么用
 
-分屏**没有自己的界面**：中间那块区域就是一份份真实的会话界面，之间只加一条可拖的分隔线。没有标题栏、没有工具条、没有窗格头，也没有底部说明条——所有管理动作都留在会话坞的「分屏」页签里，屏幕上只多出分割线本身。
+分屏**不另造一套会话界面**：中间区域放的是宿主官方 `conversation.content` 的**内嵌（embedded）原版会话**，每格与一个独立的保留会话绑定，窗格之间只加一条可拖的分隔线。没有插件自绘的标题栏、工具条、状态卡或底部说明条——所有管理动作都留在会话坞的「分屏」页签里，屏幕上只多出分割线本身。
 
 三个入口，任选其一：
 
@@ -54,7 +59,8 @@
 | 想做的事 | 怎么做 |
 | --- | --- |
 | 换一个窗格操作 | 点窗格任意位置；聚焦的窗格只有一圈发丝内描边和一条顶部细线 |
-| 键盘换窗格 | `Alt`+`1…6` 直达第 N 个；`Alt`+`[` / `Alt`+`]` 前后循环 |
+| 切换会话列表 | `Alt`+`T` 在置顶会话 / 活跃会话之间切换（也可点标签栏或会话坞的模式按钮） |
+| 键盘换窗格 | `Alt`+`1…3` 直达第 N 个；`Alt`+`[` / `Alt`+`]` 在当前会话列表前后循环 |
 | 调列宽 / 行高 | 直接拖两格之间的分隔线（悬停时变亮、拖动时变蓝）；方向键微调，双击恢复等宽 |
 | 加一格 | 会话坞 →「分屏」→「加入当前」，或「铺满活跃」一次把活跃与固定会话铺进去，也可以从「会话」页把会话拖到某一格上 |
 | 给某一格换会话 | 会话坞 →「分屏」→ 该行的换会话图标；已经在分屏里的会和它互换 |
@@ -64,9 +70,11 @@
 | 回到普通会话 | `Esc`，或顶部标签栏的分屏图标 |
 | 移出某一格 | 会话坞 →「分屏」→ 该行的 `×` |
 
-**每格都是完整的会话界面。** 窗格里渲染的是宿主的真实对话（`conversation.content` 工厂 + 独立的 `SessionProvider`），输入框、附件、模型选择、审批控件、流式输出全都在，各自独立——发给谁就只发给谁，切换窗格不会丢草稿。
+**每格都是原版 DSH 会话。** 窗格把一份独立保留的会话引用交给宿主的 `SessionProvider`，再通过 `renderFactorySlot('conversation.content', …)` 渲染官方的 `embedded` 呈现。完整的原生对话元素都在：消息气泡、思考过程、工具卡、代码与 diff、审批与提问、实时输出、输入框、附件、模型选择与状态栏。每格的原生输入区只绑定自己的会话，切换窗格不会把草稿或提交发给另一格。
 
-**背景是共用的。** 分屏不画任何自己的底色：面板、网格、窗格、会话容器全部透明，所以宿主的壁纸（或渐变、纹理）在整块区域**连续铺开一份**，而不是每一格各贴一次。你把壁纸换成什么，分屏里看到的就是什么。
+**不再自定义消息折叠。** 分屏源码里没有轮次摘要组件，也没有「只取最后四轮」「把用户与 AI 文本截成一行再折起来」之类的逻辑。宿主原生怎么显示长消息、思考、工具与折叠，分屏就怎么显示；插件只负责把原生视图摆进网格。唯一的降级是加载/错误提示与重试按钮，绝不会退回自绘消息卡片。
+
+**沿用原版主题。** 窗格不再强行透明或自造文本、气泡样式，而是用宿主的 `--dsw-alias-bg-base`、边框、字号与强调色 token 承载原生会话；原生组件内部的颜色、间距、圆角与交互全部来自 DSH。分隔线、焦点描边和空状态才属于插件的少量外壳。
 
 **列宽自己调，窄了自动降列。** 比例存进本机；一列低于可读宽度时自动减少列数并把窗格往下排，而不是把对话挤成一条。打开分屏不折叠左侧会话栏，也不再另开一层工作区。
 
@@ -77,19 +85,22 @@
 | 搜索并跳转到会话（未归档） | `Ctrl`+`F` | `Ctrl`+`F`（宿主未接管时用 `Ctrl`+`Alt`+`F`） |
 | 打开 / 关闭会话管理器 | `Alt`+`R` | `Ctrl`+`Alt`+`Shift`+`R` |
 | 打开或收起分屏监控 | `Alt`+`Shift`+`S` | `Ctrl`+`Alt`+`Shift`+`S` |
-| 聚焦第 N 个窗格 | `Alt`+`1…6` | `Ctrl`+`Alt`+`1…6` |
+| 打开 / 关闭会话树弹窗 | `Alt`+`Shift`+`T` | `Ctrl`+`Alt`+`Shift`+`T` |
+| 聚焦第 N 个窗格 | `Alt`+`1…3` | `Ctrl`+`Alt`+`1…3` |
 | 在固定会话 / 窗格间切换 | `Alt`+`[` `]` | `Ctrl`+`Alt`+`[` `]` |
 | 固定或取消固定当前会话 | `Alt`+`P` | `Ctrl`+`Alt`+`P` |
 | 退出全屏会话详情 | `Esc` | `Esc` |
 
 浏览器不允许把 `Alt` 单独用作修饰键，所以网页版一律换成 `Ctrl`+`Alt`。
 
+以上快捷键都注册在 DSH 的快捷键目录里，可在 **设置 → 快捷键**（`Ctrl`+`/`）中逐条录制新组合、清除或恢复默认，自定义会按设备保存。插件里的快捷键提示、搜索弹窗底栏与分屏弹窗都会跟随生效键位；网页版默认仍可直接按 `Ctrl`+`F` 打开搜索，一旦把搜索命令改成其他组合或清除，旧键位就不再触发。
+
 ### 设置
 
 **会话管理器 → 设置**里有四个页签：
 
 - **范围**：打开实况、工作区与用量时的默认时间范围。
-- **分屏**：顶部标签栏、右侧会话坞的开关，会话坞宽度，分屏列数，固定当前会话按钮开关，布局「等宽」还原（旁边的说明写明分隔条怎么用、会话栏始终展开），以及打开分屏监控；底部列出快捷键。
+- **分屏**：顶部标签栏、右侧会话坞的开关，会话坞宽度，**默认窗格数（默认 3、最多 3）**、**默认布局（内置或已保存的预设）**，当前分屏列数（自动 / 1 / 2 / 3），固定当前会话按钮开关，布局「等宽」还原（旁边的说明写明分隔条怎么用、会话栏始终展开），以及打开分屏监控；底部按当前生效键位列出快捷键，并提示可在 DSH 的快捷键设置里自定义。
 - **归档**：自动归档开关、两个期限、固定会话保护、当前到期数、上次执行结果，以及已归档会话列表。
 - **显示**：子会话、紧凑卡片、完成提醒与「疑似卡住」的安全区间。
 
@@ -117,6 +128,23 @@
 还能指定下一棒用哪个模型 / 思考强度（服务商 → 模型 → 强度三级联动，留空就沿用原设置）、只跑一次、随时停用。提示词里可以用 `{title}` `{turn}` `{summary}` `{workspace}` 占位符。每行有「立即跑一次」可以不等前面就先试一枪，页签底部保留最近几次执行的结果，失败会写明原因。
 
 ### 更新日志
+
+**未发布 — 会话树快捷键弹窗 · 搜索筛选活跃 / 固定会话**
+
+- **快捷键可自定义**：插件命令统一注册到 DSH 快捷键目录，可在 **设置 → 快捷键** 中录制、清除或恢复；控制器订阅宿主生效目录，插件内的提示与回退监听都改用生效键位。网页版 `Ctrl`+`F` 的默认快捷方式只在搜索命令未被自定义时保留，改键或清除后不再抢占旧键位。
+- **修复搜索弹窗里固定错会话**：`Ctrl`+`F` 搜索打开时，固定快捷键（默认 `Alt`+`P`）作用于高亮行而不是背后的当前会话；没有高亮行时什么也不做，关闭弹窗后恢复固定当前会话。
+- 新增 `SessionTreePopup` 浮层与 `Alt`+`Shift`+`T` 快捷键：弹窗复用侧栏同一个 `PiTreeView`，支持树内搜索、筛选、折叠、书签与回退；`Esc`、点背景或再按一次收起，「在侧栏打开」交回右侧栏。分屏开着时默认展示当前聚焦窗格的会话树。
+- `Ctrl`+`F` 新增功能筛选词：`@Act` 只看活跃会话，`@Pin` 只看固定会话（按固定顺序）；可与关键词组合。`@` 选择器同时列出筛选词与工作区；与筛选词同名的工作区通过 `@"Act"` / `@"Pin"` 字面形式（或点击选择器里的工作区项）仍然可用。
+- 弹窗内 `Alt`+`P` 直接固定 / 取消固定高亮会话且不关闭弹窗；固定会话行可拖动排序，顺序与标签栏、会话坞共用。
+- 新增 `session-manager.treePopup` 浮层座位与 `sessionRadar.treePopup` 快捷键；补齐单元与浏览器交互测试（含同名工作区、拖动排序、Esc 只关弹窗不关会话坞）。
+
+**未发布 — 分屏完全重写为原版内嵌会话**
+
+- 新增独立的 `src/split-ui.js` 与 `src/split-css.mjs`，旧的轮次摘要、最近四条预览与自绘消息流回退全部删除。
+- 宿主的 `main` 座位声明私有会话子槽 `session-manager.split.conversation`，宿主因此下发 `SessionProvider` 和绑定的 `renderSlot`；子槽占用者调用官方 `renderFactorySlot('conversation.content', { variant: 'embedded', … })`，不再误用 `main.conversation`，也不重复声明宿主插槽。
+- 每格按官方子会话方式 `sessions.retain(id, { source: 'sessionSplit', facets: { conversation: true } })`，卸载即释放；保留原生消息、工具、审批、流式输出和各自独立的输入框。
+- 聚焦窗格只调用 `focusPane()` / `activatePane()` 记录焦点与已读状态，**不调用宿主导航**：`uiWorkspace.openSession()` 会选回普通会话面板并立即卸载分屏；各窗格的原生输入框已经由自己的 `SessionProvider` 绑定会话，完全不需要切换宿主当前面板。原生窗格显示在宿主主题背景上，只保留分隔线、焦点描边与错误/加载状态。
+- 同步重写测试：单测校验工厂名、`embedded` 参数、原生 `phase/hero`、会话 facet、无自绘消息组件与焦点不退出分屏；浏览器测试校验每格挂载原生工厂、保留原生消息/工具/输入区且旧的摘要卡片不存在。
 
 **1.9.1 — 搜索能猜词了，还能按工作区搜**
 
@@ -280,7 +308,8 @@ pnpm add ./dsh-session-manager-1.4.4.tgz
 | `src/core.mjs` | 无框架内核：事件归约、轮次视图、diff 解析、pi 风格条目树、分支森林、归档策略 |
 | `src/controller.mjs` | 雷达控制器：轮询、快照、固定 / 分屏 / 归档 / 分叉 / 私有 Git action |
 | `src/ui.js` | 雷达面板、总览页、统计页、pi 风格会话树、私有 Git 树与入口 |
-| `src/workspace-ui.js` | 浏览器式窗口：标签栏、会话坞、分屏监控、设置 |
+| `src/workspace-ui.js` | 浏览器式窗口：标签栏、会话坞、分屏管理、设置 |
+| `src/split-ui.js`、`src/split-css.mjs` | **分屏（重写）**：独立会话引用、原生内嵌会话工厂、网格 / 分隔条 / 焦点 / 错误边界与对应主题样式 |
 | `src/styles.mjs`、`src/workspace-css.mjs` | 两套样式（雷达 / 窗口系统），只用主题 token |
 | `lib/index.js` | 宿主半边：删除归档会话日志、Git 快照路由、`turn/end` 自动提交 |
 | `lib/git-snapshots.js` | 隔离的每工作区私有 Git：基线、逐轮提交、历史/差异、带自动备份的恢复 |
@@ -299,14 +328,16 @@ MIT
 
 ## English
 
-A browser-like window system for parallel DSH sessions. A top tab strip pins the sessions you are watching; a right-hand dock manages pinned, split and archived sessions; and the split board puts up to six sessions side by side — each pane is the **real conversation** (composer, tool cards, approvals, streaming), not a telemetry card. The session tree is rewritten after pi agent's entry tree: individual user, assistant and tool entries rendered with branch connectors, a highlighted active leaf, fold/search/filter modes and local bookmarks. Forked DSH sessions share their inherited ancestry and split only at the fork point. File recovery is deliberately separate: each workspace opts in individually to an **isolated private Git snapshot repository** under DSH data, where a baseline is recorded on enable and every finished turn with file changes creates exactly one commit. The Sidebar's **Git** view shows those commits, changed files and diffs, and can restore workspace files with an automatic safety snapshot first; the conversation and the workspace's own user-managed `.git` are never changed by it. Idle sessions archive after a month, archives are deleted a month later, both windows are configurable, and any session can be locked so the cleaner never touches it.
+A browser-like window system for parallel DSH sessions. A top tab strip pins the sessions you are watching; a right-hand dock manages pinned, split and archived sessions; and the split board starts with — and caps at — three native sessions side by side, with a configurable default pane count and layout in settings; every session row and split pane also opens a native-style per-session panel for background jobs, progress, subagents and deliverables. Each pane is the **real conversation** (composer, tool cards, approvals, streaming), not a telemetry card. The session tree is rewritten after pi agent's entry tree: individual user, assistant and tool entries rendered with branch connectors, a highlighted active leaf, fold/search/filter modes and local bookmarks. Forked DSH sessions share their inherited ancestry and split only at the fork point. File recovery is deliberately separate: each workspace opts in individually to an **isolated private Git snapshot repository** under DSH data, where a baseline is recorded on enable and every finished turn with file changes creates exactly one commit. The Sidebar's **Git** view shows those commits, changed files and diffs, and can restore workspace files with an automatic safety snapshot first; the conversation and the workspace's own user-managed `.git` are never changed by it. Idle sessions archive after a month, archives are deleted a month later, both windows are configurable, and any session can be locked so the cleaner never touches it.
 
 ### Features
 
 - **Top tab strip**: pinned sessions as browser tabs with state dots, unread badges and a split marker; drag to reorder, middle-click or × to unpin, `+` to search and pin, and two icons for the split board and the dock (the tree lives in the right Sidebar's own tab).
 - **Right dock**: four tabs — sessions / split / relay / archive — each with an icon, a short label and its own count; a draggable left edge (double-click resets to 352px) and `Esc` closes it. The **sessions page keeps live and pinned sessions in one column**: live sessions on top, a rule across the width, the rest of the pin order below, and a session that is both appears once. Above them sits a filter row — a search box (Enter opens the first match) and four state chips (all / running / waiting / unseen) — and both blocks fold from their headers. Every row carries the 3px state rail (green running, red stalled, pale yellow awaiting review, amber awaiting you); clicking a row **enters that session**, and the three icons on the right put it on the split board, lock it, or pin it. Pinned rows drag to reorder. The split tab sizes the board and adds panes ("fill" drops in every live and pinned session at once); the archive tab holds the policy and the archived list (restore, lock, delete).
-- **Split board**: up to six live sessions side by side, each rendered from the host's own `main.conversation` behind an explicit SessionProvider. Click to focus (`Alt`+`1–6`, `Alt`+`[` `]` to cycle), solo a pane, pick 2 or 3 columns, add or remove sessions at any time. **Your layout, your call**: drag the divider between panes to size columns and rows (arrow keys for fine steps, double-click for even tracks), and the ratios are remembered with the board.
+- **Split board, rebuilt on the native conversation**: a fresh board defaults to three panes and a hard cap of three keeps the renderer safe; a persisted six-pane board is trimmed on load. Default pane count and default layout are settings, and the panes sit in a resizable grid. `Ctrl`+`F` inside the focused pane replaces that pane on Enter instead of leaving the board. The plugin no longer draws message summaries or a custom collapsed transcript. Its main seat declares one private session-scoped child slot, so the host supplies a bound `SessionProvider` and `renderSlot`; each pane retains its own session with the `conversation` facet and calls the host's official `renderFactorySlot('conversation.content', { variant: 'embedded', … })`. Messages, reasoning, tool calls, diffs, approvals, streaming, model/attachment controls and the composer are all DSH's own components on DSH's theme tokens, each bound to its own session. Incompatible hosts or failed panes show an error and retry action, never fabricated transcript rows. Click to focus (`Alt`+`1–6`, `Alt`+`[` `]` to cycle), solo a pane, pick columns, add or remove sessions at any time. **Your layout, your call**: drag dividers to size columns and rows (arrow keys for fine steps, double-click for even tracks), and the ratios are remembered with the board.
 - **pi-style session tree**: the first tab of the right Sidebar's tree surface lists individual `user`, `assistant` and `tool` entries from the append-only event log, drawn as one tree with `├─`/`└─`/`│` connectors. The current leaf and its root-to-leaf path are marked. Search, filters (default / no tools / user only / bookmarked only / all), branch folding and per-entry bookmarks (stored locally) sit on the same flattened rows. Forking a user entry follows pi's default: cut **before** that prompt, using DSH's fork primitive for a new child session; entries are shared back into the parent's ancestry and only post-cut entries become branch children. Sub-agent traces stay in their own collapsible section with a Show checkbox.
+- **Session tree popup (`Alt`+`Shift`+`T`, Web `Ctrl`+`Alt`+`Shift`+`T`)**: the same `PiTreeView` as the right Sidebar tab, floated over the page for the focused split pane or current session. It opens with the tree search focused; `Esc`, the backdrop, the close button or the shortcut again dismisses it; "open in sidebar" hands it back to the persistent tab. Search, filters, folds, bookmarks, rewind and sub-agent traces behave identically.
+- **Quick-open filters (`Ctrl`+`F`)**: `@Act` narrows to active sessions (running, waiting or awaiting review) and `@Pin` narrows to pinned sessions in the reader's pin order; both accept trailing keywords (`@Act login`). The `@` picker lists function filters and workspaces together. A workspace literally named `Act` or `Pin` stays reachable by picking it from the picker or quoting it (`@"Act" keywords`); a bare trigger is always the filter. `Alt`+`P` pins or unpins the highlighted row without closing the palette, and pinned rows can be dragged onto another pinned row to reorder the shared pin list.
 - **Isolated Git snapshots and file restore**: opt in **per workspace** from the Sidebar's **Git** tab. Enabling creates a private repository under DSH data (`~/.dsh/session-manager/git` by default, override with `DSH_SESSION_MANAGER_GIT_HOME`) and records a baseline. The Host watches `turn/end`; each turn that leaves file changes (including files ignored by the workspace's `.gitignore`) makes one commit, clean turns make none, and repeated events for the same session/turn are deduplicated. The private repo never lives in the workspace, and Git commands strip inherited `GIT_*` variables, disable system/global config and hooks, and avoid the workspace's own `.git`; if DSH data happens to be inside the workspace, that directory is explicitly excluded from snapshot coverage. The Git view lists commits on its own `main` rail, expands files and unified diffs, and offers **restore workspace to this snapshot**. Restore touches files only, keeps the conversation intact, first commits current work as a `safety` snapshot, then appends a new `restore` commit (history is never rewritten); restoring the safety commit undoes the rollback. Disabling stops new automatic snapshots but keeps history; re-enabling records a fresh baseline. The old reverse-edit dialog and host `session-manager.revert` route are removed.
 - **Auto archive**: 30 days of silence archives, 30 days of archive deletes, both adjustable from 1 to 3650. Running, blank, locked and (by default) pinned sessions are never touched, the sweep runs every 30 minutes while the page is visible, and the manual run needs a second click before it deletes anything.
 - **Protection**: the lock on any row, card or detail makes a session immune to both automatic steps.
@@ -314,7 +345,7 @@ A browser-like window system for parallel DSH sessions. A top tab strip pins the
 
 ### Shortcuts
 
-`Alt`+`R` toggles the radar, `Alt`+`K` floats the quick-open search over every session that is not archived, `Alt`+`Shift`+`S` the split board, `Alt`+`1…6` focuses a pane, `Alt`+`[` `]` cycles, `Alt`+`P` pins the current session (desktop). Browsers reject `Alt` as a lone modifier, so the Web build uses `Ctrl`+`Alt` instead.
+`Ctrl`+`F` floats the quick-open search over every session that is not archived, `Alt`+`R` toggles the radar, `Alt`+`Shift`+`S` the split board, `Alt`+`Shift`+`T` the session tree popup, `Alt`+`1…3` focuses a pane, `Alt`+`[` `]` cycles the current list, `Alt`+`T` switches pinned/active sessions in the single bar and dock list, `Alt`+`P` pins the current session (and inside `Ctrl`+`F`, the highlighted one). Browsers reject `Alt` as a lone modifier, so the Web build uses `Ctrl`+`Alt` instead.
 
 ### Install
 
@@ -348,6 +379,20 @@ SHA-256: the value published on that version's Release page for `dsh-session-man
 Everything is stored in the browser's `localStorage` under `dsh.sessionRadar.v1.`.
 
 ### Changelog
+
+**Unreleased — session tree shortcut popup and active/pinned quick-open filters**
+
+- Added the `SessionTreePopup` overlay and `Alt`+`Shift`+`T` (Web `Ctrl`+`Alt`+`Shift`+`T`): it renders the same `PiTreeView` as the Sidebar tab for the focused split pane or current session, focuses its search on open, closes on `Esc`/backdrop/close/shortcut, and can hand off to the Sidebar tab. It is registered as `session-manager.treePopup` with shortcut `sessionRadar.treePopup`.
+- `Ctrl`+`F` gained `@Act` (active sessions) and `@Pin` (pinned sessions in pin order), composable with keywords. The `@` picker offers both filters and workspaces; a workspace named `Act` or `Pin` remains selectable through the picker or the quoted literal form `@"Act" …`.
+- Inside the palette `Alt`+`P` toggles the highlighted session's pin without closing it. Pinned rows are draggable and reorder the shared pin list by dropping onto another pinned row.
+- Unit and browser interaction checks cover the popup lifecycle, split-pane targeting, filters, same-named workspaces, in-place pinning and drag reordering.
+
+**Unreleased — split view rebuilt on native embedded conversations**
+
+- The split renderer now lives in its own `src/split-ui.js` and `src/split-css.mjs`; the custom turn previews, last-four-turns feed and fallback transcript cards are deleted.
+- The `main#session-manager.split` seat declares a private session-scoped child slot. The host therefore supplies `SessionProvider` and a bound `renderSlot`; the child occupant calls `renderFactorySlot('conversation.content', { variant: 'embedded', phase, hero, … })` instead of misusing `main.conversation` or redeclaring host-owned slots.
+- Every pane retains its session with `sessions.retain(id, { source: 'sessionSplit', facets: { conversation: true } })` and releases it on unmount. Native messages, reasoning, tools, diffs, approvals, streaming and the pane's own composer stay intact on the host theme; the plugin adds only separators, a focus outline, loading/error notices and a recoverable boundary.
+- Focusing a pane only records read/focus state; it never calls host `openSession()`, which selects the normal conversation panel and would immediately unmount split view. Native composers already submit through their own bound sessions. Unit and browser checks assert the native factory and parameters, per-session facet, independent native composers, no host navigation on pane focus, and the absence of custom collapsed-message UI.
 
 **1.9.1 — the search guesses, and takes a workspace**
 

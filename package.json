@@ -2,7 +2,7 @@
   "name": "dsh-session-manager",
   "version": "1.9.1",
   "type": "module",
-  "description": "Browser-style session windows for DSH: a top tab strip and a right dock for pinned sessions, a split board with up to six real conversations, a conversation tree showing only human prompts and each completed turn's final reply with one-click rewind (new branch in the DSH sidebar, old branch archived and restorable), filters, bookmarks and branch connectors, plus opt-in per-workspace isolated Git snapshots (one commit per file-changing turn) with an in-DSH commit/diff viewer and safety-backed file restore, auto archive and session protection, on top of the session radar's live matrix, stall alerts, statistics and workspace history.",
+  "description": "Browser-style session windows for DSH: a top tab strip and a right dock for pinned sessions, a split board with up to three real native conversations (three by default, with a configurable default layout), a per-session native-style panel for background jobs, progress, subagents and deliverables, a conversation tree showing only human prompts and each completed turn's final reply with one-click rewind (new branch in the DSH sidebar, old branch archived and restorable), filters, bookmarks and branch connectors, plus opt-in per-workspace isolated Git snapshots (one commit per file-changing turn) with an in-DSH commit/diff viewer and safety-backed file restore, auto archive and session protection, on top of the session radar's live matrix, stall alerts, statistics and workspace history.",
   "icon": "icon.svg",
   "main": "lib/index.js",
   "exports": {
@@ -52,6 +52,7 @@
   },
   "scripts": {
     "build": "node scripts/build-client.mjs",
+    "perf:split": "node scripts/perf-split.mjs",
     "harness": "node scripts/build-client.mjs && node scripts/build-chrome-harness.mjs",
     "shots": "node scripts/build-client.mjs && node scripts/build-chrome-harness.mjs && node scripts/shots-chrome.mjs",
     "verify": "node scripts/build-client.mjs && node scripts/build-chrome-harness.mjs && node --test test/*.test.mjs && node scripts/verify-chrome.mjs",

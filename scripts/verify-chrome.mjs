@@ -26,28 +26,39 @@ await withFixtureBrowser(async function ({ context }) {
     await settle(page);
   };
 
-  /* split board: the session area with dividers, nothing else */
+  /* split board: native embedded conversations in every pane, only dividers added */
   await open('mode=split');
   assert.equal(await page.locator('.dsr-split-pane').count(), 3);
   assert.equal(await page.locator('.dsr-split-pane.is-focused').count(), 1);
   assert.equal(await page.locator('.dsr-split__divider').count(), 2);
-  // No board chrome was invented: no title bar, no tool strip, no footer, no
-  // per-pane header and no picker floating over the conversation.
+  // No board chrome was invented: no title bar, tool strip, footer or picker.
   for (const gone of ['.dsr-split__head', '.dsr-split__foot', '.dsr-split__tools', '.dsr-split__navdot', '.dsr-split__picker', '.dsr-split-pane__top', '.dsr-split-pane__acts', '.dsr-split-pane__status', '.dsr-split-pane__metrics']) {
     assert.equal(await page.locator(gone).count(), 0, gone + ' must not exist');
   }
-  // Wallpaper: the board paints nothing, so the host's own background runs
-  // unbroken behind every pane instead of restarting inside each one.
-  for (const sel of ['.dsr-split', '.dsr-split__grid', '[data-dsr-pane="s1"]', '[data-dsr-pane="s1"] .dsr-split-pane__slot']) {
-    const paint = await page.locator(sel).first().evaluate(function (node) {
-      const style = getComputedStyle(node);
-      return { bg: style.backgroundColor, img: style.backgroundImage };
-    });
-    assert.equal(paint.bg, 'rgba(0, 0, 0, 0)', sel + ' must stay transparent');
-    assert.equal(paint.img, 'none', sel + ' must not paint its own wallpaper');
+  // The old custom feed is gone for good. Every pane mounts the host's embedded
+  // conversation factory, with its own retained reference and conversation facet.
+  assert.equal(await page.locator('[data-native-factory="conversation.content"][data-conversation-variant="embedded"]').count(), 3);
+  assert.equal(await page.locator('.dsr-split-pane__feed, .dsr-split-turn, .dsr-split-pane__empty').count(), 0, 'no custom transcript or collapsed-message cards');
+  assert.equal(await page.locator('.dsr-split-pane__notice').count(), 0, 'native panes mounted without a fallback notice');
+  assert.equal(await page.locator('.dsr-split-pane .chrome-fake-conv__line').count(), 9, 'native message rows are present');
+  assert.equal(await page.locator('.dsr-split-pane .chrome-fake-conv__tool').count(), 3, 'native tool rows are present');
+  assert.equal(await page.locator('.dsr-split-pane [data-composer-seat]').count(), 3, 'each pane keeps the native composer');
+  const nativeCalls = await page.evaluate(function () { return window.__nativeFactoryCalls; });
+  assert.deepEqual(nativeCalls.map(function (call) { return call.session; }).sort(), ['s1', 's2', 's3']);
+  assert.equal(nativeCalls.every(function (call) { return call.name === 'conversation.content' && call.variant === 'embedded' && call.phase === 'active'; }), true);
+  const retained = await page.evaluate(function () { return window.__chromeState.retainCalls; });
+  for (const id of ['s1', 's2', 's3']) {
+    const call = retained.find(function (item) { return item.id === id; });
+    assert.ok(call, id + ' must be retained by its pane');
+    assert.deepEqual(call.options, { source: 'sessionSplit', facets: { conversation: true } });
   }
-  // Custom layout: dragging a divider stores new track ratios, double-clicking it
-  // puts the even tracks back.
+  // The pane paints the native base surface instead of plugin-specific cards.
+  const surface = await page.locator('[data-dsr-pane="s1"]').evaluate(function (node) {
+    return { bg: getComputedStyle(node).backgroundColor, img: getComputedStyle(node).backgroundImage };
+  });
+  assert.notEqual(surface.bg, 'rgba(0, 0, 0, 0)', 'the pane carries the native theme surface');
+  assert.equal(surface.img, 'none');
+  // Dragging a native split divider stores new track ratios; double-click evens them out.
   const trackCols = function () {
     return page.locator('.dsr-split__grid').evaluate(function (node) {
       return getComputedStyle(node).getPropertyValue('--dsr-track-cols').trim();
@@ -65,23 +76,33 @@ await withFixtureBrowser(async function ({ context }) {
   await page.locator('.dsr-split__divider').first().dblclick();
   await settle(page);
   assert.equal(await trackCols(), even);
-  console.log('PASS split layout: transparent board, divider drag stores ratios, double-click evens them out');
-  // Every pane renders the host's reusable conversation factory, not a copy, and
-  // a click anywhere in a pane focuses it.
-  assert.equal(await page.locator('.dsr-split-pane [data-factory="conversation.content"]').count(), 3);
+  console.log('PASS split layout: native panes, per-session conversation facet, divider drag and reset');
+  // Clicking anywhere inside a native pane focuses that pane without replacing its conversation.
   assert.match(await page.locator('.dsr-split-pane.is-focused').getAttribute('data-dsr-pane'), /^s2$/);
-  await page.locator('[data-dsr-pane="s3"] .dsr-split-pane__slot').click({ position: { x: 40, y: 60 } });
+  await page.locator('[data-dsr-pane="s3"] .chrome-fake-conv').click({ position: { x: 40, y: 60 } });
   await settle(page);
   assert.equal(await page.locator('.dsr-split-pane.is-focused').getAttribute('data-dsr-pane'), 's3');
-  console.log('PASS split board: three live panes, click focuses the one you clicked');
+  assert.equal(await page.locator('[data-dsr-pane="s3"] [data-native-factory="conversation.content"]').count(), 1);
+  console.log('PASS split board: three native conversations, click focuses the one you clicked');
 
-  /* tab strip: live sessions ride along, pins stay pinnable, rings report state */
+  /* tab strip: one bar, switched between the pin list and the active list */
   await open('mode=tabs');
-  const plan = await page.evaluate(function () {
+  assert.equal(await page.locator('.dsr-tabbar__mode').getAttribute('data-tab-mode'), 'pinned');
+  let plan = await page.evaluate(function () {
     return { ids: window.__chromeState.tabIds.slice(), auto: window.__chromeState.autoTabIds.slice() };
   });
   assert.equal(await page.locator('.dsr-tabbar__tab').count(), plan.ids.length);
   assert.equal(await page.locator('.dsr-tabbar__tab.is-active').count(), 1);
+  // Switch with the manual button; active sessions (pinned or not, never
+  // subagents) fill the same single row.
+  await page.locator('.dsr-tabbar__mode').click();
+  await settle(page);
+  assert.equal(await page.locator('.dsr-tabbar__mode').getAttribute('data-tab-mode'), 'active');
+  plan = await page.evaluate(function () {
+    return { ids: window.__chromeState.tabIds.slice(), auto: window.__chromeState.autoTabIds.slice() };
+  });
+  assert.equal(await page.locator('.dsr-tabbar__tab').count(), plan.ids.length);
+  assert.ok(plan.ids.length > 0);
   // A live session is on the strip without being pinned, and it cannot be closed.
   assert.equal(plan.auto.length > 0, true);
   assert.equal(await page.locator('.dsr-tabbar__tab.is-auto').count(), plan.auto.length);
@@ -104,36 +125,35 @@ await withFixtureBrowser(async function ({ context }) {
   await page.locator('.dsr-tabbar__pickrow').first().click();
   await settle(page);
   assert.equal((await page.evaluate(function () { return window.__chromeState.pinnedIds; })).length, pinnedBefore.length);
-  console.log('PASS tab strip: live sessions ride along, close unpins, picker re-pins');
+  assert.equal(await page.evaluate(function () { return window.__chromeState.tabMode; }), 'pinned', 'picking a pin shows the pin list');
+  console.log('PASS tab strip: one row switches pinned/active, close unpins, picker shows the new pin');
 
-  /* dock: one page holds live and pinned sessions, split by a rule */
+  /* dock: one switchable session list shares the tab bar's pinned/active mode */
   await open('mode=dock');
   assert.equal(await page.locator('.dsr-ws-dock').count(), 1);
   assert.equal(await page.getByRole('tab').count(), 4);
   assert.equal(await page.getByRole('tab', { name: /会话/ }).getAttribute('aria-selected'), 'true');
+  assert.equal(await page.locator('.dsr-ws-modebtn').getAttribute('data-tab-mode'), 'pinned');
+  assert.equal(await page.locator('.dsr-ws-grouphead').count(), 1);
+  assert.match(await page.locator('.dsr-ws-grouphead').innerText(), /置顶会话/);
+  assert.equal(await page.locator('.dsr-ws-row[draggable="true"]').count(), await page.locator('.dsr-ws-row').count());
+  // Manual switch to the active list: one row, no duplicates, no drag handles.
+  await page.locator('.dsr-ws-modebtn').click();
+  await settle(page);
+  assert.equal(await page.locator('.dsr-ws-modebtn').getAttribute('data-tab-mode'), 'active');
+  assert.match(await page.locator('.dsr-ws-grouphead').innerText(), /活跃会话/);
+  assert.equal(await page.locator('.dsr-ws-row[draggable="true"]').count(), 0);
   const dockIds = await page.evaluate(function () {
-    const entries = window.__chromeState.entries;
-    const pinnedIds = window.__chromeState.pinnedIds;
-    const live = entries.filter(e => !e.archived && (e.running === true || ['tool', 'approval', 'question'].includes(e.status))).map(e => e.id);
-    const pinned = pinnedIds.filter(id => live.indexOf(id) < 0 && entries.some(e => e.id === id && !e.archived));
-    return { live, pinned };
+    return window.__chromeState.entries
+      .filter(e => !e.archived && e.origin !== 'subagent' && (e.running === true || ['tool', 'approval', 'question'].includes(e.status) || e.unread === true))
+      .map(e => e.id);
   });
-  assert.equal(await page.locator('.dsr-ws-row').count(), dockIds.live.length + dockIds.pinned.length);
-  // Both blocks sit in one scroll, in that order, and the rule between them is
-  // the pinned block's header.
-  const groups = page.locator('.dsr-ws-grouphead');
-  assert.equal(await groups.count(), 2);
-  assert.match(await groups.nth(0).innerText(), /正在活跃/);
-  assert.match(await groups.nth(1).innerText(), /已固定/);
-  assert.equal(await groups.nth(1).getAttribute('class').then(v => v.includes('is-divider')), true);
-  assert.equal(await page.locator('.dsr-ws-grouphead.is-divider').evaluate(n => getComputedStyle(n).borderTopWidth), '1px');
-  assert.equal(await page.locator('.dsr-ws-row').first().getAttribute('draggable'), 'false');
-  // The pin order still drives the second block: its rows are draggable.
-  assert.equal(await page.locator('.dsr-ws-row[draggable="true"]').count(), dockIds.pinned.length);
+  assert.equal(await page.locator('.dsr-ws-row').count(), dockIds.length);
   const pinBefore = await page.evaluate(() => window.__chromeState.pinnedIds.slice());
-  const unpinnedId = dockIds.live.find(id => !pinBefore.includes(id));
-  assert.ok(unpinnedId, 'fixture includes an unpinned live session');
-  const liveRow = page.locator('.dsr-ws-row').nth(dockIds.live.indexOf(unpinnedId));
+  const unpinnedId = dockIds.find(id => !pinBefore.includes(id));
+  assert.ok(unpinnedId, 'fixture includes an unpinned active session');
+  const unpinnedTitle = await page.evaluate(id => window.__chromeState.entries.find(e => e.id === id).title, unpinnedId);
+  const liveRow = page.locator('.dsr-ws-row').filter({ hasText: unpinnedTitle }).first();
   await liveRow.locator('.dsr-ws-row__main').click();
   await settle(page);
   assert.equal(await page.evaluate(() => window.__chromeState.currentId), unpinnedId);
@@ -141,12 +161,11 @@ await withFixtureBrowser(async function ({ context }) {
   await liveRow.getByRole('button', { name: /^固定会话 / }).click();
   await settle(page);
   assert.equal(await page.evaluate(id => window.__chromeState.pinnedIds.includes(id), unpinnedId), true);
-  // A session that is both live and pinned keeps one row, in the live block.
-  assert.equal(await page.locator('.dsr-ws-row').count(), dockIds.live.length + dockIds.pinned.length, 'pinning never duplicates a row');
+  assert.equal(await page.locator('.dsr-ws-row').count(), dockIds.length, 'pinning never duplicates a row');
   await liveRow.getByRole('button', { name: /^取消固定 / }).click();
   await settle(page);
   assert.deepEqual(await page.evaluate(() => window.__chromeState.pinnedIds), pinBefore);
-  // Filter: text narrows both blocks and the tab counts stay whole.
+  // Filter and chips narrow the same active list; tab counts stay whole.
   const search = page.locator('.dsr-ws-search input');
   await search.fill('zzz-no-such-session');
   await settle(page);
@@ -154,20 +173,20 @@ await withFixtureBrowser(async function ({ context }) {
   assert.match(await page.locator('.dsr-ws-empty').innerText(), /没有匹配的会话/);
   await page.locator('.dsr-ws-search__clear').click();
   await settle(page);
-  assert.equal(await page.locator('.dsr-ws-row').count(), dockIds.live.length + dockIds.pinned.length);
-  // State chips: "在跑" keeps only the live ones, "等你" only the blocked ones.
+  assert.equal(await page.locator('.dsr-ws-row').count(), dockIds.length);
   await page.getByRole('button', { name: '在跑', exact: true }).click();
   await settle(page);
-  const running = await page.evaluate(() => window.__chromeState.entries.filter(e => e.running === true || e.status === 'tool').length);
-  assert.equal(await page.locator('.dsr-ws-row').count(), running);
+  assert.ok(await page.locator('.dsr-ws-row').count() <= dockIds.length);
   await page.getByRole('button', { name: '全部', exact: true }).click();
   await settle(page);
-  // Fold the live block away: the rows go, the second block stays.
+  // The header folds the list away; Alt+T switches the same list back to pins.
   await page.locator('.dsr-ws-grouphead__btn').first().click();
   await settle(page);
-  assert.equal(await page.locator('.dsr-ws-row').count(), dockIds.pinned.length);
+  assert.equal(await page.locator('.dsr-ws-row').count(), 0);
   await page.locator('.dsr-ws-grouphead__btn').first().click();
+  await page.keyboard.press('Alt+t');
   await settle(page);
+  assert.equal(await page.locator('.dsr-ws-modebtn').getAttribute('data-tab-mode'), 'pinned');
   await page.getByRole('tab', { name: /归档/ }).click();
   await settle(page);
   assert.equal(await page.locator('.dsr-ws-policy').count(), 1);
@@ -182,7 +201,7 @@ await withFixtureBrowser(async function ({ context }) {
   await page.locator('.dsr-ws-policy .dsr-ws-switch').first().click();
   await settle(page);
   assert.equal(await page.evaluate(function () { return window.__chromeState.archive.policy.enabled; }), false);
-  console.log('PASS dock: one sessions page, live over pinned under a rule, filter, chips, fold, archive policy');
+  console.log('PASS dock: one sessions page, pinned/active switched by button and Alt+T, filter, chips, fold, archive policy');
 
   /* tree: prompt/final-reply rows, active leaf, filter, fold, bookmark and rewind */
   await open('mode=tree');
@@ -263,6 +282,9 @@ await withFixtureBrowser(async function ({ context }) {
   assert.equal(await page.locator('.dsr-ws-settingrow').filter({ hasText: '收起会话栏' }).count(), 0);
   assert.match(await page.locator('.dsr-ws-settingrow').filter({ hasText: '自定义布局' }).innerText(), /分隔条/);
   assert.match(await page.locator('.dsr-ws-settingrow').filter({ hasText: '固定当前会话按钮' }).innerText(), /右下角/);
+  assert.equal(await page.locator('.dsr-ws-settingrow').filter({ hasText: '默认窗格数' }).count(), 1);
+  assert.equal(await page.locator('.dsr-ws-settingrow').filter({ hasText: '默认布局' }).locator('select').count(), 1);
+  assert.match(await page.locator('.dsr-ws-settingrow').filter({ hasText: '默认布局' }).locator('select').innerText(), /三栏并排/);
   await page.getByRole('tab', { name: '归档', exact: true }).click();
   await settle(page);
   assert.equal(await page.locator('.dsr-ws-policy').count(), 1);

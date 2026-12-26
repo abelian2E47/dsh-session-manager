@@ -22,8 +22,15 @@ const STORAGE_KEYS = {
   workflows: 'dsh.sessionRadar.v1.workflows',
 };
 
-/** Most panes one split may carry; six is the widest grid that still reads. */
-const SPLIT_MAX = 6;
+/**
+ * Most live native conversations one split may carry. Every pane mounts the
+ * full original conversation, so more than three at once exhausts the renderer.
+ */
+const SPLIT_MAX = 3;
+const DEFAULT_SPLIT_PRESET = 'builtin-three';
+const DEFAULT_SPLIT_PANES = 3;
+/** How long a pane's metadata stays fresh enough to skip another fetch. */
+const PREPARE_META_FRESH_MS = 15000;
 /** Tree reads kept warm at once; the sidebar follows the current branch. */
 const TREE_ROUNDS_MAX = 6;
 /** Change records kept per session read, and the text budget behind them. */
@@ -53,8 +60,17 @@ const DEFAULT_PREFS = {
   /** The right-hand session dock (fixed sessions, split and archive controls). */
   dockOpen: false,
   dockWidth: 352,
-  /** Split grid columns: 0 follows the pane count, 2 and 3 are fixed. */
+  /** Split grid columns: 0 follows the pane count, 1–3 are fixed. */
   splitColumns: 0,
+  /** Pane count a fresh split starts with; three is the safe default. */
+  defaultSplitPanes: DEFAULT_SPLIT_PANES,
+  /** Layout preset a fresh split starts with; adjustable in settings. */
+  defaultSplitPreset: DEFAULT_SPLIT_PRESET,
+  /**
+   * Which session list the single tab bar / dock row shows: `active` for the
+   * sessions doing something right now, `pinned` for the reader's pins.
+   */
+  tabMode: 'pinned',
   /** The floating rail of pinned sessions, bottom right. */
   pinnedFab: true,
   /** Auto archive: an inactive month, then an archived month, both adjustable. */
@@ -65,6 +81,164 @@ const DEFAULT_PREFS = {
   activityRange: { mode: 'today', from: '', to: '', grain: 'day', timeMode: 'busy' },
   activityScope: { workspaces: [], sessions: [] },
 };
+
+/**
+ * One source of truth for the plugin's commands: the host shortcut registry
+ * reads these defaults at registration time, and the controller/UI use the
+ * same table whenever the host has not delivered its effective catalog yet.
+ * The host remains the owner of user overrides and persists them per device.
+ */
+const SHORTCUT_DEFAULTS = {
+  'sessionRadar.toggle': {
+    desktop: { code: 'KeyR', modifiers: ['alt'] },
+    web: { code: 'KeyR', modifiers: ['primary', 'alt', 'shift'] },
+    regions: ['page', 'editable', 'terminal'],
+  },
+  'sessionRadar.pinnedNext': {
+    desktop: { code: 'BracketRight', modifiers: ['alt'] },
+    web: { code: 'BracketRight', modifiers: ['primary', 'alt'] },
+    regions: ['page', 'editable'],
+  },
+  'sessionRadar.pinnedPrev': {
+    desktop: { code: 'BracketLeft', modifiers: ['alt'] },
+    web: { code: 'BracketLeft', modifiers: ['primary', 'alt'] },
+    regions: ['page', 'editable'],
+  },
+  'sessionRadar.pinCurrent': {
+    desktop: { code: 'KeyP', modifiers: ['alt'] },
+    web: { code: 'KeyP', modifiers: ['primary', 'alt'] },
+    regions: ['page', 'editable'],
+  },
+  'sessionRadar.tabMode': {
+    desktop: { code: 'KeyT', modifiers: ['alt'] },
+    web: { code: 'KeyT', modifiers: ['primary', 'alt'] },
+    regions: ['page', 'editable'],
+  },
+  // Ctrl+F is the find gesture the reader already knows. Web hosts reject a
+  // bare primary default, so the registered Web default keeps Alt as well;
+  // the in-page fallback keeps plain Ctrl+F working until the user customizes
+  // or clears this command.
+  'sessionRadar.palette': {
+    desktop: { code: 'KeyF', modifiers: ['primary'] },
+    web: { code: 'KeyF', modifiers: ['primary', 'alt'] },
+    regions: ['page', 'editable'],
+  },
+  'sessionRadar.treePopup': {
+    desktop: { code: 'KeyT', modifiers: ['alt', 'shift'] },
+    web: { code: 'KeyT', modifiers: ['primary', 'alt', 'shift'] },
+    regions: ['page', 'editable', 'terminal'],
+  },
+  'sessionRadar.split': {
+    desktop: { code: 'KeyS', modifiers: ['alt', 'shift'] },
+    web: { code: 'KeyS', modifiers: ['primary', 'alt', 'shift'] },
+    regions: ['page', 'editable', 'terminal'],
+  },
+};
+for (let slot = 1; slot <= SPLIT_MAX; slot += 1) {
+  SHORTCUT_DEFAULTS['sessionRadar.pane' + slot] = {
+    desktop: { code: 'Digit' + slot, modifiers: ['alt'] },
+    web: { code: 'Digit' + slot, modifiers: ['primary', 'alt'] },
+    regions: ['page', 'editable'],
+  };
+}
+
+const SHORTCUT_KEY_LABELS = {
+  Slash: '/', Comma: ',', Period: '.', Backslash: '\\', Backquote: '`',
+  Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']',
+  Semicolon: ';', Quote: "'", Enter: 'Enter', Escape: 'Esc', Space: 'Space',
+  Tab: 'Tab', Backspace: 'Backspace', Delete: 'Delete',
+  ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→',
+};
+
+function shortcutIsMac() {
+  try {
+    const nav = globalThis.navigator;
+    return Boolean(nav && /mac|iphone|ipad/i.test(String(nav.platform || nav.userAgent || '')));
+  } catch (error) {
+    return false;
+  }
+}
+
+/** Present a normalized or default binding the way the host shortcut UI does. */
+function shortcutPresentBinding(binding) {
+  if (binding === null || binding === undefined || typeof binding.code !== 'string') {
+    return { binding: null, keys: [], modified: false, issue: null, conflicts: [] };
+  }
+  const mac = shortcutIsMac();
+  const modifiers = (Array.isArray(binding.modifiers) ? binding.modifiers : [])
+    .map(modifier => modifier === 'primary' ? (mac ? 'meta' : 'control') : modifier);
+  const ordered = ['control', 'alt', 'shift', 'meta'].filter(modifier => modifiers.includes(modifier));
+  const symbols = mac
+    ? { control: '⌃', alt: '⌥', shift: '⇧', meta: '⌘' }
+    : { control: 'Ctrl', alt: 'Alt', shift: 'Shift', meta: 'Meta' };
+  const codeLabel = function (code) {
+    return SHORTCUT_KEY_LABELS[code] || String(code).replace(/^(Key|Digit)/, '');
+  };
+  const labels = ordered.map(modifier => symbols[modifier]).concat([codeLabel(binding.code)]);
+  if (typeof binding.secondCode === 'string') labels.push(codeLabel(binding.secondCode));
+  const keys = mac ? labels : labels.flatMap((label, index) => index === 0 ? [label] : ['+', label]);
+  return { binding, keys, modified: false, issue: null, conflicts: [] };
+}
+
+/** Effective binding for one command, falling back to the plugin defaults. */
+function shortcutInfo(state, id) {
+  const row = state && state.shortcuts && typeof state.shortcuts === 'object' ? state.shortcuts[id] : undefined;
+  const definition = SHORTCUT_DEFAULTS[id];
+  if (row && typeof row === 'object' && Object.hasOwn(row, 'binding')) {
+    // A command registered desktop-only has no Web default (binding null,
+    // modified false). That is not a user-cleared shortcut: keep the plugin's
+    // in-page default alive until the reader records or clears something.
+    if (row.binding === null && row.modified !== true && definition) return shortcutPresentBinding(definition.desktop);
+    return row;
+  }
+  return definition ? shortcutPresentBinding(definition.desktop) : shortcutPresentBinding(null);
+}
+
+function shortcutLabel(state, id) {
+  const info = shortcutInfo(state, id);
+  if (Array.isArray(info.keys) && info.keys.length > 0) return info.keys.join('');
+  return shortcutPresentBinding(info.binding).keys.join('');
+}
+
+function shortcutModifierSet(binding) {
+  const mac = shortcutIsMac();
+  return new Set((Array.isArray(binding && binding.modifiers) ? binding.modifiers : [])
+    .map(modifier => modifier === 'primary' ? (mac ? 'meta' : 'control') : modifier));
+}
+
+/** Match one single-key binding for the in-page fallback and palette field. */
+function shortcutMatchesEvent(state, id, event) {
+  const info = shortcutInfo(state, id);
+  const binding = info && info.binding;
+  if (!binding || typeof binding.code !== 'string' || binding.secondCode !== undefined) return false;
+  const modifiers = shortcutModifierSet(binding);
+  return event.code === binding.code
+    && event.ctrlKey === modifiers.has('control')
+    && event.altKey === modifiers.has('alt')
+    && event.shiftKey === modifiers.has('shift')
+    && event.metaKey === modifiers.has('meta');
+}
+
+function shortcutIsPrimaryFindEvent(event) {
+  return (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.code === 'KeyF';
+}
+
+function shortcutIsPrimaryFindBinding(binding) {
+  if (!binding || binding.code !== 'KeyF' || binding.secondCode !== undefined) return false;
+  const modifiers = shortcutModifierSet(binding);
+  return modifiers.size === 1 && modifiers.has(shortcutIsMac() ? 'meta' : 'control');
+}
+
+/**
+ * Plain Ctrl+F stays available on Web while the command still uses its
+ * unmodified default (the host can only register Ctrl+Alt+F there). Once the
+ * reader records another binding or clears it, that choice is respected.
+ */
+function shortcutAllowsLegacyFind(state) {
+  const info = shortcutInfo(state, 'sessionRadar.palette');
+  if (info.modified === true) return false;
+  return !shortcutIsPrimaryFindBinding(info.binding);
+}
 
 /** Statistics can be narrowed to picked workspaces and/or sessions. */
 function normalizeScopeList(value, limit) {
@@ -151,7 +325,15 @@ function loadPrefs() {
   prefs.treeSubagents = prefs.treeSubagents !== false;
   prefs.dockWidth = Math.max(300, Math.min(520, Math.round(Number(prefs.dockWidth) || DEFAULT_PREFS.dockWidth)));
   const columns = Number(prefs.splitColumns);
-  prefs.splitColumns = columns === 2 || columns === 3 ? columns : 0;
+  prefs.splitColumns = Number.isInteger(columns) && columns >= 1 && columns <= SPLIT_MAX ? columns : 0;
+  const defaultPanes = Math.round(Number(prefs.defaultSplitPanes));
+  prefs.defaultSplitPanes = Number.isFinite(defaultPanes)
+    ? Math.max(1, Math.min(SPLIT_MAX, defaultPanes))
+    : DEFAULT_SPLIT_PANES;
+  prefs.defaultSplitPreset = typeof prefs.defaultSplitPreset === 'string' && prefs.defaultSplitPreset !== ''
+    ? prefs.defaultSplitPreset.slice(0, 64)
+    : DEFAULT_SPLIT_PRESET;
+  prefs.tabMode = prefs.tabMode === 'active' ? 'active' : 'pinned';
   prefs.autoArchive = prefs.autoArchive !== false;
   prefs.protectPinned = prefs.protectPinned !== false;
   const archivePolicy = normalizeArchivePolicy({
@@ -397,6 +579,21 @@ function activityDayBounds(day) {
   return { start, end: start + 24 * 60 * 60 * 1000 };
 }
 
+/** Local calendar-day keys a [start, end) wall-clock span touches, in order. */
+function activityDaysBetween(start, end) {
+  const days = [];
+  if (!(start > 0) || !(end > start)) return days;
+  const last = end - 1;
+  const cursor = new Date(start);
+  cursor.setHours(0, 0, 0, 0);
+  for (let guard = 0; guard < 400 && cursor.getTime() <= last; guard += 1) {
+    days.push(localDayKey(cursor.getTime()));
+    cursor.setDate(cursor.getDate() + 1);
+    cursor.setHours(0, 0, 0, 0);
+  }
+  return days;
+}
+
 function normalizeModelCalls(value) {
   const models = {};
   if (!isRecord(value)) return models;
@@ -414,6 +611,67 @@ function sumModelCalls(models) {
 
 function normalizeModelTokens(value) {
   return normalizeModelCalls(value);
+}
+
+/**
+ * Fast path for an already-recorded turn. The activity ledger is folded on
+ * every radar snapshot, so unchanged historical turns must be rejected with a
+ * few comparisons instead of rebuilding their normalized model maps each time.
+ * Any doubt (a duplicate normalized model name, a grown counter, a new end)
+ * returns false and lets the full pass decide.
+ */
+function turnActivityUnchanged(turn, state) {
+  if (!isRecord(state.models) || !isRecord(state.modelTokens)) return false;
+  if (Number(turn.endedAt) > 0 && state.ended !== true) return false;
+  if (Math.max(0, Number(turn.tokens) || 0) > (Number(state.tokens) || 0)) return false;
+  if (Math.max(0, Number(turn.durationMs) || 0) > (Number(state.durationMs) || 0)) return false;
+  const declaredCalls = Math.max(0, Number(turn.calls) || 0);
+  if (declaredCalls > (Number(state.calls) || 0)) return false;
+
+  let modelSum = 0;
+  let fallbackCount = 0;
+  let firstName = null;
+  let seenNames = null;
+  if (isRecord(turn.models)) {
+    for (const rawName in turn.models) {
+      if (!Object.hasOwn(turn.models, rawName)) continue;
+      const name = String(rawName || '').trim() || '未标注模型';
+      if (firstName === null) firstName = name;
+      else {
+        if (seenNames === null) seenNames = new Set([firstName]);
+        if (seenNames.has(name)) return false;
+        seenNames.add(name);
+      }
+      const count = Math.max(0, Number(turn.models[rawName]) || 0);
+      if (count <= 0) continue;
+      if (count > (Number(state.models[name]) || 0)) return false;
+      modelSum += count;
+      if (name === '未标注模型') fallbackCount += count;
+    }
+  }
+  const missingCalls = declaredCalls > modelSum ? declaredCalls - modelSum : 0;
+  if (fallbackCount + missingCalls > (Number(state.models['未标注模型']) || 0)) return false;
+  // normalizeModelCalls folds declared calls that no model accounted for into
+  // the fallback bucket; the total call count can therefore exceed modelSum.
+  if (Math.max(modelSum, declaredCalls) > (Number(state.calls) || 0)) return false;
+
+  let firstTokenName = null;
+  let seenTokenNames = null;
+  if (isRecord(turn.modelTokens)) {
+    for (const rawName in turn.modelTokens) {
+      if (!Object.hasOwn(turn.modelTokens, rawName)) continue;
+      const name = String(rawName || '').trim() || '未标注模型';
+      if (firstTokenName === null) firstTokenName = name;
+      else {
+        if (seenTokenNames === null) seenTokenNames = new Set([firstTokenName]);
+        if (seenTokenNames.has(name)) return false;
+        seenTokenNames.add(name);
+      }
+      const count = Math.max(0, Number(turn.modelTokens[rawName]) || 0);
+      if (count > 0 && count > (Number(state.modelTokens[name]) || 0)) return false;
+    }
+  }
+  return true;
 }
 
 function addActivityCounter(target, delta) {
@@ -479,6 +737,12 @@ export class RadarController {
     // The reader's named layouts, plus which one the board is currently on.
     this.splitPresets = loadSplitPresets();
     this.splitPresetId = '';
+    if (!this.splitPresetList().some(preset => preset.id === this.prefs.defaultSplitPreset)) {
+      this.prefs.defaultSplitPreset = DEFAULT_SPLIT_PRESET;
+    }
+    // Persist the sanitized copy right away, so a legacy six-pane record on
+    // disk is migrated once instead of being trimmed again on every reload.
+    this.persistSplit();
     const relayState = loadRelayState();
     this.relays = relayState.relays;
     this.relayJournal = relayState.journal;
@@ -511,11 +775,16 @@ export class RadarController {
     this.treeNotice = null;
     this.activityLastPersist = 0;
     this.activityDirty = false;
+    // Last turn-view array folded per session. buildTurnViews reuses the same
+    // array for an unchanged log, so an identical reference means there is
+    // nothing new to scan on this snapshot.
+    this.activityTurnsSeen = new Map();
     this.historyLoaded = new Set();
     this.historyLoading = new Map();
     this.historyQueue = [];
     this.historyActive = 0;
     this.activityScanAt = 0;
+    if (this.repairActivitySpans()) this.persistActivity();
     this.ui = {
       open: false,
       tab: 'live',
@@ -543,8 +812,15 @@ export class RadarController {
       relayEditor: { open: false, seed: null },
       workflowFocusAt: 0,
       dockTab: 'sessions',
-      // The quick-open palette (Alt+K): one floating search field over the page.
+      // The quick-open palette: one floating search field over the page. When
+      // opened from a focused split pane it remembers that pane until close.
       paletteOpen: false,
+      palettePaneId: '',
+      // Last workspace-create command status shown in the palette footer.
+      paletteCreate: { status: 'idle', workspace: '', error: '' },
+      // The floating conversation tree opened by shortcut. The sidebar tab is
+      // still the persistent home; this is the same PiTreeView over the page.
+      treePopup: { open: false, sessionId: '' },
     };
     this.lastRunning = new Map();
     this.metaAt = new Map();
@@ -562,6 +838,13 @@ export class RadarController {
     this.publishTimer = null;
     this.snapshot = null;
     this.hasShortcut = false;
+    // Effective host shortcut bindings keyed by command id. Empty until the
+    // host catalog arrives; UI helpers then fall back to SHORTCUT_DEFAULTS.
+    this.shortcuts = {};
+    // The highlighted row of the open quick-open palette. The host's
+    // pin-current command reads this while the palette owns the keyboard.
+    this.paletteActiveId = '';
+    this.unsubscribeShortcuts = undefined;
 
     this.syncWorkspaces();
     if (typeof this.sessions.list.subscribe === 'function') {
@@ -619,6 +902,7 @@ export class RadarController {
     clearTimeout(this.publishTimer);
     this.unsubscribeSessions?.();
     this.unsubscribeWorkspaces?.();
+    this.unsubscribeShortcuts?.();
     for (const id of [...this.watches.keys()]) this.stopWatch(id);
     this.searchAbort?.abort();
     this.listeners.clear();
@@ -734,7 +1018,16 @@ export class RadarController {
       const row = snapshot.byId[id];
       if (row === undefined) continue;
       nextRows.set(id, row);
-      this.ensureTelemetry(row);
+      const telemetry = this.ensureTelemetry(row);
+      // The host already pushes session projections through the catalog /
+      // control stream. Fold that baseline here instead of calling
+      // remote.session.projections, which on a cold session reads the whole
+      // persisted log and computes every projection on the host.
+      const pushed = row.projectionValues !== undefined
+        ? row.projectionValues
+        : (snapshot.projectionsBySession && snapshot.projectionsBySession[id]
+          ? snapshot.projectionsBySession[id].values : undefined);
+      if (pushed !== undefined) applyProjectionValues(telemetry, pushed);
     }
     // An empty roster during a refresh says nothing about a session having gone
     // away: only a catalog that arrived may forget one, or a cold start would
@@ -778,9 +1071,9 @@ export class RadarController {
     this.publishSoon();
   }
 
-  /** Drop pins whose session the loaded catalog no longer carries; true on change. */
+  /** Drop pins the loaded catalog no longer carries, and old subagent pins. */
   retireMissingPins(roster) {
-    const next = this.pinOrder.filter(id => roster.has(id));
+    const next = this.pinOrder.filter(id => roster.has(id) && roster.get(id)?.origin !== 'subagent');
     if (next.length === this.pinOrder.length) return false;
     this.pinOrder = next;
     this.pins = new Set(next);
@@ -858,14 +1151,47 @@ export class RadarController {
     if (changed) this.persistArchive();
   }
 
-  /** Ensure a session a pane watches has its metadata and one page of rounds queued. */
+  /**
+   * Make a split pane ready without competing with the host conversation it is
+   * about to mount. The native pane owns the history read the reader is waiting
+   * for; plugin telemetry history and metadata are loaded lazily by
+   * ensurePaneHistory() when a panel needs them, or by ensureActivityHistory()
+   * when the radar overview opens. Running sessions are watched once by
+   * syncRoster(), so opening or focusing a pane adds no plugin network work.
+   */
   prepareSession(id) {
     const row = this.rows.get(id);
     if (row === undefined) return;
+    // A running session is already watched by syncRoster(); this path is only
+    // opening the board, so do no network work here.
     this.ensureTelemetry(row);
-    if (row.running === true) this.ensureWatch(id);
-    else this.queueMeta(id);
-    if (!this.historyLoaded.has(id) && !this.historyLoading.has(id)) this.queueHistory(id);
+  }
+
+  /**
+   * On-demand telemetry load for a panel that is actually showing one session
+   * (the pane drawer or the dock's inline session panel). Opening the split
+   * board itself deliberately does not call this: three eager plugin reads
+   * were queued ahead of the three native conversations and doubled the
+   * history traffic the reader was waiting on.
+   */
+  ensurePaneHistory(id) {
+    if (this.disposed || typeof id !== 'string' || id === '') return false;
+    const row = this.rows.get(id);
+    if (row === undefined) return false;
+    // A watch already reads the durable history and keeps it current live.
+    if (this.watches.has(id)) return false;
+    let requested = false;
+    if (!this.historyLoaded.has(id) && !this.historyLoading.has(id)) {
+      this.queueHistory(id);
+      requested = true;
+    }
+    const at = this.metaAt.get(id);
+    if (!this.metaInFlight.has(id) && !this.preloadQueue.includes(id)
+      && (at === undefined || Date.now() - at >= PREPARE_META_FRESH_MS)) {
+      this.queueMeta(id);
+      requested = true;
+    }
+    return requested;
   }
 
   /**
@@ -879,9 +1205,16 @@ export class RadarController {
    */
   ensureSplitSessions() {
     if (this.rosterPhase === 'ready' && this.rows.size > 0) {
-      const ids = this.split.ids.filter(id => this.rows.has(id) && !this.workspaceArchived.has(id));
+      // The hard ceiling is also a migration: an older six-pane layout is
+      // trimmed before its real conversations can mount again on hot reload.
+      const ids = this.split.ids
+        .filter(id => this.rows.has(id) && !this.workspaceArchived.has(id))
+        .slice(0, SPLIT_MAX);
       if (ids.length !== this.split.ids.length) {
         this.split.ids = ids;
+        for (const id of Object.keys(this.split.spans || {})) {
+          if (!ids.includes(id)) delete this.split.spans[id];
+        }
         this.persistSplit();
       }
       if (!ids.includes(this.split.focusId)) this.split.focusId = ids[0] || '';
@@ -915,13 +1248,21 @@ export class RadarController {
   }
 
   ensureRecentMetadata() {
+    // Recent rows are already fed by the host's pushed projections. This used
+    // to queue exact projection/state RPCs for up to sixteen sessions at boot;
+    // on cold logs each projection call is a full host-side read and starves
+    // the native conversations the split board is waiting for. Keep this pass
+    // local and synchronous, and leave exact reads to an opened detail panel.
+    const snapshot = this.sessions.list.getSnapshot();
     const rows = [...this.rows.values()]
       .filter(row => row.blank !== true)
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
       .slice(0, 16);
     for (const row of rows) {
-      if (!this.telemetry.has(row.id)) this.ensureTelemetry(row);
-      if (!this.metaAt.has(row.id) && !this.metaInFlight.has(row.id)) this.queueMeta(row.id);
+      const telemetry = this.ensureTelemetry(row);
+      const block = snapshot.projectionsBySession && snapshot.projectionsBySession[row.id];
+      const pushed = row.projectionValues !== undefined ? row.projectionValues : (block ? block.values : undefined);
+      if (pushed !== undefined) applyProjectionValues(telemetry, pushed);
     }
   }
 
@@ -957,6 +1298,10 @@ export class RadarController {
     const row = this.rows.get(id);
     const telemetry = row ? this.ensureTelemetry(row) : this.telemetry.get(id);
     if (telemetry === undefined) return;
+    const snapshot = this.sessions.list.getSnapshot();
+    const block = snapshot && snapshot.projectionsBySession && snapshot.projectionsBySession[id];
+    const pushed = row && row.projectionValues !== undefined ? row.projectionValues : (block ? block.values : undefined);
+    if (pushed !== undefined) applyProjectionValues(telemetry, pushed);
     const job = (async () => {
       const signal = this.lifetime.signal;
       const [projection, state] = await Promise.allSettled([
@@ -1086,12 +1431,15 @@ export class RadarController {
     const ids = new Set();
     for (const id of this.watches.keys()) ids.add(id);
     if (this.ui.selectedId !== null) ids.add(this.ui.selectedId);
-    for (const id of this.pins) ids.add(id);
     for (const id of ids) {
       const row = this.rows.get(id);
       if (row === undefined) continue;
       const telemetry = this.telemetry.get(id);
-      const should = row.running === true || this.ui.selectedId === id || this.pins.has(id);
+      // Pinned cold sessions are not shown in a plugin detail panel; polling
+      // them with session.projections forced full cold reads in the host every
+      // fifteen seconds. Only live-watched or explicitly selected details ask
+      // for an exact metadata refresh.
+      const should = row.running === true || this.ui.selectedId === id;
       if (should && telemetry !== undefined) {
         const age = Date.now() - (this.metaAt.get(id) || 0);
         const cadence = row.running === true || this.ui.selectedId === id ? 3000 : 15000;
@@ -1193,10 +1541,6 @@ export class RadarController {
     this.publish();
   }
 
-  toggleDetailFull() {
-    this.setDetailFull(!this.ui.detailFull);
-  }
-
   select(id) {
     this.ui.selectedId = id;
     this.ui.detailFull = false;
@@ -1237,24 +1581,17 @@ export class RadarController {
   togglePin(id) {
     if (typeof id !== 'string' || id === '') return false;
     const row = this.rows.get(id);
-    if (row === undefined || this.workspaceArchived.has(id)) return false;
+    if (row === undefined || this.workspaceArchived.has(id) || row.origin === 'subagent') return false;
     if (this.pins.has(id)) {
       this.pins.delete(id);
       this.pinOrder = this.pinOrder.filter(item => item !== id);
     } else {
       this.pins.add(id);
       if (!this.pinOrder.includes(id)) this.pinOrder.push(id);
-      this.queueMeta(id);
     }
     this.persistPins();
     this.publish();
     return this.pins.has(id);
-  }
-
-  pinSession(id, on = true) {
-    if (typeof id !== 'string' || id === '') return false;
-    if (on === this.pins.has(id)) return this.pins.has(id);
-    return this.togglePin(id);
   }
 
   /** Move a tab within the pin order, from a drag or a keyboard nudge. */
@@ -1287,23 +1624,95 @@ export class RadarController {
    */
   cyclePinned(direction) {
     if (this.split.view === true) return this.cyclePane(direction);
-    const rows = switchOrder(this.snapshot !== null && Array.isArray(this.snapshot.entries) ? this.snapshot.entries : [], this.pinOrder);
+    const snapshot = this.snapshot || this.buildSnapshot();
+    const rows = Array.isArray(snapshot.tabIds) ? snapshot.tabIds : [];
     if (rows.length === 0) return false;
     const currentId = this.currentMainId();
-    const at = rows.findIndex(row => row.entry.id === currentId);
+    const at = rows.indexOf(currentId);
     const step = Number(direction) < 0 ? -1 : 1;
     const next = at < 0 ? (step < 0 ? rows.length - 1 : 0) : (at + step + rows.length) % rows.length;
-    const nextId = rows[next].entry.id;
+    const nextId = rows[next];
     if (nextId === currentId) return false;
     this.openSession(nextId);
     return true;
   }
 
   togglePinnedCurrent() {
+    // While the quick-open palette is open, "pin" means the row the reader is
+    // pointing at (↑↓ or hover), never the session hidden behind the overlay.
+    if (this.ui.paletteOpen === true) {
+      const id = typeof this.paletteActiveId === 'string' ? this.paletteActiveId : '';
+      if (id === '') return false;
+      const row = this.rows.get(id);
+      if (row === undefined || this.workspaceArchived.has(id) || row.origin === 'subagent') return false;
+      this.togglePin(id);
+      return true;
+    }
     const id = this.currentMainId();
     if (!id) return false;
     this.togglePin(id);
     return true;
+  }
+
+  /** SessionPalette reports its highlighted row here; no publish is needed. */
+  setPaletteTarget(id) {
+    this.paletteActiveId = typeof id === 'string' ? id : '';
+  }
+
+  /**
+   * Follow the host's effective shortcut catalog so hints, the palette field
+   * and the in-page fallback all agree with the reader's custom bindings.
+   */
+  watchShortcuts(service) {
+    if (this.unsubscribeShortcuts !== undefined) {
+      try { this.unsubscribeShortcuts(); } catch (error) { /* already released */ }
+      this.unsubscribeShortcuts = undefined;
+    }
+    const catalog = service && service.catalog;
+    if (!catalog || typeof catalog.getSnapshot !== 'function' || typeof catalog.subscribe !== 'function') return;
+    const apply = () => {
+      if (this.disposed) return;
+      let rows;
+      try { rows = catalog.getSnapshot(); } catch (error) { return; }
+      const next = {};
+      for (const row of Array.isArray(rows) ? rows : []) {
+        if (!row || typeof row.id !== 'string' || !Object.hasOwn(SHORTCUT_DEFAULTS, row.id)) continue;
+        const binding = row.binding && typeof row.binding.code === 'string'
+          ? {
+              code: row.binding.code,
+              ...(typeof row.binding.secondCode === 'string' ? { secondCode: row.binding.secondCode } : {}),
+              modifiers: Array.isArray(row.binding.modifiers) ? row.binding.modifiers.slice() : [],
+            }
+          : null;
+        next[row.id] = {
+          binding,
+          keys: Array.isArray(row.keys) ? row.keys.slice() : shortcutPresentBinding(binding).keys,
+          modified: row.modified === true,
+          issue: row.issue || null,
+          conflicts: Array.isArray(row.conflicts) ? row.conflicts.slice() : [],
+        };
+      }
+      if (JSON.stringify(next) === JSON.stringify(this.shortcuts)) return;
+      this.shortcuts = next;
+      this.publish();
+    };
+    try { this.unsubscribeShortcuts = catalog.subscribe(apply) || undefined; } catch (error) { this.unsubscribeShortcuts = undefined; }
+    apply();
+  }
+
+  /** Switch the single session bar between the active list and the pin list. */
+  setTabMode(mode) {
+    const next = mode === 'active' ? 'active' : 'pinned';
+    if (this.prefs.tabMode === next) return false;
+    this.prefs = { ...this.prefs, tabMode: next };
+    this.persistPrefs();
+    this.publish();
+    return true;
+  }
+
+  toggleTabMode() {
+    this.setTabMode(this.prefs.tabMode === 'active' ? 'pinned' : 'active');
+    return this.prefs.tabMode;
   }
 
   /* ---- session relay ----------------------------------------------------- */
@@ -1330,11 +1739,6 @@ export class RadarController {
   pauseWorkflow(id) { return this.workflowBook.control(id, 'pause'); }
   resumeWorkflow(id) { return this.workflowBook.control(id, 'resume'); }
   stopWorkflow(id) { return this.workflowBook.control(id, 'stop'); }
-
-  /** Every relay that watches this session, newest configuration first. */
-  relaysFor(sourceId) {
-    return this.relays.filter(relay => relay.sourceId === sourceId);
-  }
 
   relayTargetOf(relay) {
     return relay !== null && relay !== undefined && relay.mode === 'other' ? relay.targetId : relay?.sourceId || '';
@@ -1594,13 +1998,24 @@ export class RadarController {
   }
 
   /**
-   * Float the quick-open palette (Alt+K). Only the open flag lives here — the
-   * query and the highlighted row stay in the component, so typing never
-   * republishes the whole radar.
+   * Float the quick-open palette. When the split board is on screen, the
+   * focused pane is captured here so Enter replaces that pane instead of
+   * navigating the main column away from the board. Typing stays local to the
+   * component, so a keystroke never republishes the radar.
    */
-  openPalette() {
+  openPalette(paneId) {
     if (this.ui.paletteOpen === true) return false;
+    const explicit = typeof paneId === 'string' && this.split.ids.includes(paneId);
+    const target = explicit ? paneId
+      : this.split.view === true && this.split.open === true && this.split.ids.includes(this.split.focusId)
+        ? this.split.focusId : '';
     this.ui.paletteOpen = true;
+    this.ui.palettePaneId = target;
+    this.ui.paletteCreate = { status: 'idle', workspace: '', error: '' };
+    this.paletteActiveId = '';
+    // Only one floating surface at a time: the search field and the tree
+    // popup both own Esc and the backdrop.
+    this.ui.treePopup = { open: false, sessionId: '' };
     this.publish();
     return true;
   }
@@ -1608,8 +2023,85 @@ export class RadarController {
   closePalette() {
     if (this.ui.paletteOpen !== true) return false;
     this.ui.paletteOpen = false;
+    this.ui.palettePaneId = '';
+    this.ui.paletteCreate = { status: 'idle', workspace: '', error: '' };
+    this.paletteActiveId = '';
     this.publish();
     return true;
+  }
+
+  /** Enter on a search result: replace the captured pane, or open it normally. */
+  pickPaletteSession(id) {
+    const paneId = this.ui.palettePaneId;
+    const replace = typeof paneId === 'string' && paneId !== ''
+      && this.split.view === true && this.split.open === true && this.split.ids.includes(paneId);
+    this.ui.paletteOpen = false;
+    this.ui.palettePaneId = '';
+    this.ui.paletteCreate = { status: 'idle', workspace: '', error: '' };
+    this.paletteActiveId = '';
+    if (replace) {
+      if (id === paneId) { this.publish(); return true; }
+      if (this.setPaneSession(paneId, id)) return true;
+    }
+    this.openSession(id);
+    return true;
+  }
+
+  /** Resolve the `@workspace` part of a palette query to a real workspace row. */
+  paletteWorkspaceTarget(scope) {
+    const needle = String(scope || '').trim().toLowerCase();
+    if (needle === '') return null;
+    const choices = this.workspaceItems.map(item => ({
+      id: item.workspaceId,
+      title: item.title || basename(item.path) || '未命名工作区',
+      path: item.path || '',
+    }));
+    const exact = choices.find(item => item.title.toLowerCase() === needle || String(item.id).toLowerCase() === needle);
+    if (exact) return exact;
+    const fuzzy = choices
+      .map(item => ({ item, hit: fuzzyHit(needle, item.title.toLowerCase()) }))
+      .filter(row => row.hit >= 0)
+      .sort((left, right) => left.hit - right.hit)[0];
+    return fuzzy ? fuzzy.item : null;
+  }
+
+  /**
+   * Enter in the palette's `@workspace New prompt` mode: create a fresh
+   * session attached to that workspace and send the text as its first prompt.
+   */
+  async createPaletteSession(workspaceId, prompt) {
+    const text = String(prompt || '').trim();
+    const workspace = this.paletteWorkspaceTarget(workspaceId);
+    if (workspace === null || text === '') {
+      this.ui.paletteCreate = { status: 'error', workspace: workspace ? workspace.title : String(workspaceId || ''), error: workspace === null ? '找不到这个工作区' : '请先输入第一句提示词' };
+      this.publish();
+      return null;
+    }
+    if (this.ui.paletteCreate.status === 'busy') return null;
+    this.ui.paletteCreate = { status: 'busy', workspace: workspace.title, error: '' };
+    this.publish();
+    let sessionId = '';
+    try {
+      if (this.sessions === undefined || typeof this.sessions.create !== 'function') throw new Error('当前宿主不支持新建会话');
+      sessionId = String(await this.sessions.create({ workspaceId: workspace.id }) || '');
+      if (sessionId === '') throw new Error('宿主没有返回新会话 ID');
+      await this.sendPrompt(sessionId, text, '新建会话', true);
+      this.ui.paletteOpen = false;
+      this.ui.palettePaneId = '';
+      this.ui.paletteCreate = { status: 'done', workspace: workspace.title, error: '' };
+      this.ui.open = false;
+      this.split.view = false;
+      try { this.ctx.uiWorkspace.openSession(sessionId); } catch { /* catalog refresh still exposes it */ }
+      await Promise.resolve(this.sessions.refresh?.()).catch(() => {});
+      this.warmSession(sessionId);
+      this.publish();
+      return sessionId;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.ui.paletteCreate = { status: 'error', workspace: workspace.title, error: message };
+      this.publish();
+      return null;
+    }
   }
 
   openRelayEditor(seed) {
@@ -1677,23 +2169,36 @@ export class RadarController {
   // Prepare the panes without publishing an intermediate hidden board when
   // showSplit is opening and selecting it as a single user action.
   configureSplit(ids) {
-    const wanted = Array.isArray(ids)
+    const explicit = Array.isArray(ids);
+    const wanted = explicit
       ? [...new Set(ids.filter(id => typeof id === 'string' && this.rows.has(id) && !this.workspaceArchived.has(id)))]
       : [];
     let list = wanted;
-    if (list.length === 0) list = this.pinOrder.filter(id => this.rows.has(id) && !this.workspaceArchived.has(id)).slice(0, 3);
-    if (list.length === 0) {
-      const current = this.currentMainId();
-      if (current !== undefined) list = [current];
-    }
-    if (list.length === 0) {
-      // Nothing pinned and no retained main view (an app just opened, or the
-      // conversation released): seed with the most recent session so the board
-      // always has something to show instead of silently refusing to open.
-      const recent = [...this.rows.values()]
-        .filter(row => !this.workspaceArchived.has(row.id))
-        .sort((left, right) => (Number(right.updatedAt) || 0) - (Number(left.updatedAt) || 0));
-      if (recent.length > 0) list = [recent[0].id];
+    const usingDefault = list.length === 0;
+    if (usingDefault) {
+      const count = Math.max(1, Math.min(SPLIT_MAX, Number(this.prefs.defaultSplitPanes) || DEFAULT_SPLIT_PANES));
+      const candidates = [];
+      const add = (id) => {
+        if (candidates.length >= count * 3) return;
+        if (typeof id !== 'string' || id === '' || candidates.includes(id)) return;
+        const row = this.rows.get(id);
+        if (row === undefined || this.workspaceArchived.has(id) || row.origin === 'subagent') return;
+        candidates.push(id);
+      };
+      for (const id of this.pinOrder) add(id);
+      add(this.currentMainId());
+      for (const entry of this.snapshot?.entries || []) {
+        if (entryIsTabActive(entry)) add(entry.id);
+      }
+      for (const row of [...this.rows.values()]
+        .filter(item => item.origin !== 'subagent' && !this.workspaceArchived.has(item.id))
+        .sort((left, right) => (Number(right.updatedAt) || 0) - (Number(left.updatedAt) || 0))) add(row.id);
+      list = candidates.slice(0, count);
+      // withOnlyEntry: one session still opens as a single pane.
+      if (list.length === 0) {
+        const current = this.currentMainId();
+        if (current !== undefined) list = [current];
+      }
     }
     if (list.length === 0) return false;
     this.split.ids = list.slice(0, SPLIT_MAX);
@@ -1701,6 +2206,14 @@ export class RadarController {
     this.split.solo = '';
     const current = this.currentMainId();
     this.split.focusId = current !== undefined && this.split.ids.includes(current) ? current : this.split.ids[0];
+    if (usingDefault) {
+      // A fresh board takes its shape from the settings: three equal columns
+      // until the reader chooses another default layout.
+      const preset = this.splitPresetList().find(item => item.id === this.prefs.defaultSplitPreset)
+        || this.splitPresetList().find(item => item.id === DEFAULT_SPLIT_PRESET);
+      if (preset !== undefined) this.applySplitPreset(preset, { publish: false });
+      this.persistPrefs();
+    }
     for (const id of this.split.ids) this.prepareSession(id);
     return true;
   }
@@ -1726,6 +2239,10 @@ export class RadarController {
       return false;
     }
     this.split.view = true;
+    // Split panes skip eager telemetry history so native conversations load
+    // first. Returning to the overview must scan the recent sessions again
+    // instead of trusting a scan timestamp from before the board opened.
+    this.activityScanAt = 0;
     this.persistSplit();
     this.publish();
     try {
@@ -1767,20 +2284,36 @@ export class RadarController {
     if (typeof sessionId !== 'string' || sessionId === '' || !this.rows.has(sessionId) || this.workspaceArchived.has(sessionId)) return false;
     if (sessionId === paneId) return true;
     const existing = ids.indexOf(sessionId);
+    const spans = this.split.spans || {};
     if (existing >= 0) {
       // Already on the board: swap the two panes instead of duplicating it.
       ids[existing] = paneId;
       ids[at] = sessionId;
+      // Spans describe the pane's geometry, not the session's identity: swap
+      // them with the positions so a wide/tall pane keeps its shape on swap.
+      const paneSpan = spans[paneId];
+      const otherSpan = spans[sessionId];
+      if (otherSpan === undefined) delete spans[paneId];
+      else spans[paneId] = otherSpan;
+      if (paneSpan === undefined) delete spans[sessionId];
+      else spans[sessionId] = paneSpan;
       if (this.split.focusId === paneId) this.split.focusId = sessionId;
       else if (this.split.focusId === sessionId) this.split.focusId = paneId;
       if (this.split.solo === paneId) this.split.solo = sessionId;
       else if (this.split.solo === sessionId) this.split.solo = paneId;
     } else {
       ids[at] = sessionId;
+      // Replacing the session in a pane must not collapse a spanned pane or
+      // leave a stale span behind under the old session id.
+      if (spans[paneId] !== undefined) {
+        spans[sessionId] = spans[paneId];
+        delete spans[paneId];
+      }
       if (this.split.focusId === paneId) this.split.focusId = sessionId;
       if (this.split.solo === paneId) this.split.solo = sessionId;
       this.prepareSession(sessionId);
     }
+    this.split.spans = spans;
     this.split.open = true;
     this.persistSplit();
     this.publish();
@@ -1811,6 +2344,7 @@ export class RadarController {
     // hot reload) still owes the workspace column its width back.
     if (this.split.view === next) return;
     this.split.view = next;
+    if (next) this.activityScanAt = 0;
     this.publish();
   }
 
@@ -1871,12 +2405,33 @@ export class RadarController {
 
   focusPane(id) {
     if (!this.split.ids.includes(id)) return false;
+    const changed = this.split.open !== true || this.split.focusId !== id
+      || (this.split.solo !== '' && this.split.solo !== id);
     this.split.open = true;
     this.split.focusId = id;
     if (this.split.solo !== '' && this.split.solo !== id) this.split.solo = '';
-    this.persistSplit();
     this.prepareSession(id);
-    this.publish();
+    // Focus can arrive twice for one click (mousedown capture + focus/input);
+    // persisting and publishing an identical focus only churns every pane.
+    if (changed) {
+      this.persistSplit();
+      this.publish();
+    }
+    return true;
+  }
+
+  /**
+   * Record that a split pane is active. Never call the host's openSession here:
+   * it selects the normal conversation panel and would unmount the board. Each
+   * native pane is already bound to its own session by SessionProvider, so
+   * switching panes needs no host navigation at all.
+   */
+  activatePane(id) {
+    if (!this.split.open || !this.split.ids.includes(id) || this.workspaceArchived.has(id)) return false;
+    this.markRead(id);
+    // The pane already retains its own conversation reference while mounted.
+    // Warming a second controller reference here doubles the host session work
+    // and memory for every focus change, so leave warming to openSession().
     return true;
   }
 
@@ -1900,7 +2455,9 @@ export class RadarController {
 
   setSplitColumns(value) {
     const columns = Number(value);
-    this.prefs.splitColumns = columns === 2 || columns === 3 ? columns : 0;
+    // 1 is a real single-column layout (and the default of the focus preset),
+    // not a synonym for auto: 0 alone means "follow the pane count".
+    this.prefs.splitColumns = Number.isInteger(columns) && columns >= 1 && columns <= SPLIT_MAX ? columns : 0;
     // Picking a column count by hand replaces whatever the preset said.
     if (this.forgetPreset()) this.persistSplit();
     this.persistPrefs();
@@ -2026,12 +2583,10 @@ export class RadarController {
     const fitted = splitPresetSpans(normalized, this.split.ids);
     // The column count the preset was drawn with, capped at the panes it has to
     // place: a two-pane board laid out for three columns is one row of two, not
-    // two panes in three tracks with an empty cell between them. Single-column
-    // layouts are stored as 0, which is the board's own "auto".
+    // two panes in three tracks with an empty cell between them. A single-column
+    // preset keeps an explicit 1 so three stacked panes really stay in one column.
     const drawnFor = Math.max(1, Math.min(normalized.columns, Math.max(1, this.split.ids.length)));
-    // With one pane on the board "one column" and "auto" draw the same board, so
-    // the preset's own count is kept: it is what the layout says for next time.
-    this.prefs.splitColumns = normalized.columns === 1 ? 0 : drawnFor;
+    this.prefs.splitColumns = drawnFor;
     // A single-column preset has no column split to share; rows still apply.
     this.split.colRatios = drawnFor === 1 || normalized.tracks.length !== normalized.columns
       ? []
@@ -2139,6 +2694,10 @@ export class RadarController {
       this.splitPresetId = '';
       this.persistSplit();
     }
+    if (this.prefs.defaultSplitPreset === id) {
+      this.prefs.defaultSplitPreset = DEFAULT_SPLIT_PRESET;
+      this.persistPrefs();
+    }
     this.persistSplitPresets();
     this.publish();
     return true;
@@ -2168,27 +2727,9 @@ export class RadarController {
     this.publish();
   }
 
-  focusWorkspace(id) {
-    if (typeof id !== 'string' || id === '') return;
-    this.ui.workspaceFocus = id;
-    this.ui.workspaceFocusAt = Date.now();
-    this.ui.query = '';
-    this.ui.prefsOpen = false;
-    this.ui.open = false;
-    this.publish();
-    try { this.ctx.layout.selectPanel('session-manager'); } catch (error) {
-      this.error = error instanceof Error ? error.message : String(error);
-      this.publish();
-    }
-  }
-
   /** Narrow the statistics page to picked workspaces and/or sessions. */
   setActivityScope(scope) {
     this.setPref('activityScope', normalizeActivityScope(scope));
-  }
-
-  clearActivityScope() {
-    this.setActivityScope({ workspaces: [], sessions: [] });
   }
 
   /**
@@ -2309,10 +2850,6 @@ export class RadarController {
       deleteAfterDays: this.prefs.archiveDeleteDays,
       protectPinned: this.prefs.protectPinned,
     });
-  }
-
-  isProtected(id) {
-    return this.protected.has(id);
   }
 
   /** Protected sessions are skipped by auto archive and by the purge. */
@@ -2577,17 +3114,21 @@ export class RadarController {
     if (!Array.isArray(entries) || entries.length === 0) return;
     const now = Date.now();
     const touchedDays = new Set();
+    const seen = this.activityTurnsSeen;
     let changed = false;
     let completed = false;
     for (const entry of entries) {
       if (!entry || typeof entry.id !== 'string' || !Array.isArray(entry.turns)) continue;
+      if (seen !== undefined && seen.get(entry.id) === entry.turns) continue;
+      if (seen !== undefined) seen.set(entry.id, entry.turns);
       for (const turn of entry.turns) {
         const startedAt = Number(turn && turn.startedAt) || 0;
         if (startedAt <= 0) continue;
         const index = Number(turn.index) || 0;
-        const key = entry.id + ':' + index + ':' + startedAt;
-        const previous = this.activity.turns[key];
-        const tokens = Math.max(0, Number(turn.tokens) || 0);
+      const key = entry.id + ':' + index + ':' + startedAt;
+      const previous = this.activity.turns[key];
+      if (previous !== undefined && turnActivityUnchanged(turn, previous)) continue;
+      const tokens = Math.max(0, Number(turn.tokens) || 0);
         const durationMs = Math.max(0, Number(turn.durationMs) || 0);
         const ended = Number(turn.endedAt) > 0;
         const state = previous || {
@@ -2661,6 +3202,14 @@ export class RadarController {
         addActivityCounter(hourBucket, delta);
         addActivityCounter(hourSession, delta);
         addActivityCounter(sessionHour, delta);
+        // A run that crosses midnight keeps its counters on the start day
+        // (aggregation spreads them by time) but needs a day record holding the
+        // session's span on every day it actually covered.
+        for (const day of activityDaysBetween(startedAt, startedAt + state.durationMs)) {
+          const covered = ensureActivityDay(this.activity, day);
+          ensureActivitySession(covered, entry.id, state.title);
+          touchedDays.add(day);
+        }
         touchedDays.add(state.day);
         changed = true;
         if (ended) completed = true;
@@ -2683,38 +3232,73 @@ export class RadarController {
     for (const day of days || []) if (typeof day === 'string' && day !== '') wanted.add(day);
     if (wanted.size === 0) return;
     const byDay = new Map();
-    for (const day of wanted) byDay.set(day, new Map());
+    for (const day of wanted) byDay.set(day, { bounds: activityDayBounds(day), sessions: new Map() });
     for (const state of Object.values(this.activity.turns)) {
       if (!isRecord(state)) continue;
-      const sessions = byDay.get(state.day);
-      if (sessions === undefined) continue;
       const start = Math.max(0, Number(state.startedAt) || 0);
       const length = Math.max(0, Number(state.durationMs) || 0);
       if (start <= 0 || length <= 0) continue;
       const id = String(state.sessionId || '');
-      const list = sessions.get(id) || [];
-      list.push([start, start + length]);
-      sessions.set(id, list);
+      if (id === '') continue;
+      const end = start + length;
+      // One turn can run across several local days; every day it touched gets
+      // only the part of the span that actually fell inside that day.
+      for (const [day, slot] of byDay) {
+        const from = Math.max(start, slot.bounds.start);
+        const to = Math.min(end, slot.bounds.end);
+        if (to <= from) continue;
+        const list = slot.sessions.get(id) || [];
+        list.push([from, to]);
+        slot.sessions.set(id, list);
+      }
     }
-    for (const [day, sessions] of byDay) {
+    for (const [day, slot] of byDay) {
       const bucket = this.activity.days[day];
       if (!isRecord(bucket)) continue;
-      const bounds = activityDayBounds(day);
       const all = [];
-      for (const list of sessions.values()) for (const span of list) all.push(span);
-      bucket.spans = mergeSpans(all, bounds.start, bounds.end);
+      for (const list of slot.sessions.values()) for (const span of list) all.push(span);
+      bucket.spans = mergeSpans(all, slot.bounds.start, slot.bounds.end);
       if (!isRecord(bucket.sessions)) continue;
       for (const [id, session] of Object.entries(bucket.sessions)) {
         if (!isRecord(session)) continue;
-        const list = sessions.get(id) || [];
-        session.spans = list.length === 0 ? [] : mergeSpans(list, bounds.start, bounds.end);
+        const list = slot.sessions.get(id) || [];
+        session.spans = list.length === 0 ? [] : mergeSpans(list, slot.bounds.start, slot.bounds.end);
       }
     }
+  }
+
+  /**
+   * Ledgers written before spans were split per day kept a cross-midnight
+   * turn's whole run on its start day. Re-derive those day records from the
+   * turn ledger once at load so the days after midnight show their real time.
+   */
+  repairActivitySpans() {
+    const days = new Set();
+    for (const state of Object.values(this.activity.turns)) {
+      if (!isRecord(state)) continue;
+      const id = String(state.sessionId || '');
+      if (id === '') continue;
+      const start = Math.max(0, Number(state.startedAt) || 0);
+      const length = Math.max(0, Number(state.durationMs) || 0);
+      if (start <= 0 || length <= 0) continue;
+      for (const day of activityDaysBetween(start, start + length)) {
+        const bucket = ensureActivityDay(this.activity, day);
+        ensureActivitySession(bucket, id, state.title);
+        days.add(day);
+      }
+    }
+    if (days.size === 0) return false;
+    this.rebuildActivitySpans(days);
+    this.activityDirty = true;
+    return true;
   }
 
   removeActivityFor(ids) {
     const removed = new Set(Array.isArray(ids) ? ids : []);
     if (removed.size === 0) return;
+    if (this.activityTurnsSeen !== undefined) {
+      for (const id of removed) this.activityTurnsSeen.delete(id);
+    }
     const affectedDays = new Set();
     for (const [key, bucket] of Object.entries(this.activity.days)) {
       if (!isRecord(bucket) || !isRecord(bucket.sessions)) continue;
@@ -2768,6 +3352,7 @@ export class RadarController {
     if (row === undefined) return;
     const telemetry = this.ensureTelemetry(row);
     const job = (async () => {
+      let loaded = false;
       try {
         const result = await this.remote.session.events({
           address: this.addressFor(id),
@@ -2776,28 +3361,20 @@ export class RadarController {
         if (result?.ok) {
           reduceEvents(telemetry, result.value?.records || []);
           this.lastSyncAt = Date.now();
+          loaded = true;
         }
       } catch (error) {
         if (!this.lifetime.signal.aborted) telemetry.error = telemetry.error || (error instanceof Error ? error.message : String(error));
       } finally {
         this.historyLoading.delete(id);
-        this.historyLoaded.add(id);
+        // Only a successful read is final: a background prefetch that failed
+        // must not leave the pane drawer thinking its history is already there.
+        if (loaded) this.historyLoaded.add(id);
         this.publishSoon();
       }
     })();
     this.historyLoading.set(id, job);
     return job;
-  }
-
-  /** Re-read one session's history when the panel came up empty. */
-  reloadHistory(id) {
-    if (this.disposed) return;
-    const key = typeof id === 'string' ? id : '';
-    if (key === '') return;
-    this.historyLoaded.delete(key);
-    this.historyLoading.delete(key);
-    this.queueHistory(key);
-    this.publishSoon();
   }
 
   ensureActivityHistory() {
@@ -2910,7 +3487,21 @@ export class RadarController {
       value = normalizeArchivePolicy({ deleteAfterDays: value, enabled: true, protectPinned: true }).deleteAfterDays;
     }
     if (key === 'dockWidth') value = Math.max(300, Math.min(520, Math.round(Number(value) || 352)));
-    if (key === 'splitColumns') value = [0, 2, 3].includes(Number(value)) ? Number(value) : 0;
+    if (key === 'splitColumns') {
+      const columns = Number(value);
+      value = Number.isInteger(columns) && columns >= 1 && columns <= SPLIT_MAX ? columns : 0;
+    }
+    if (key === 'defaultSplitPanes') {
+      const panes = Math.round(Number(value));
+      if (!Number.isFinite(panes)) return;
+      value = Math.max(1, Math.min(SPLIT_MAX, panes));
+    }
+    if (key === 'defaultSplitPreset') {
+      const id = typeof value === 'string' ? value : '';
+      if (!this.splitPresetList().some(preset => preset.id === id)) return;
+      value = id;
+    }
+    if (key === 'tabMode') value = value === 'active' ? 'active' : 'pinned';
     if (key === 'tabBar' || key === 'dockOpen' || key === 'autoArchive' || key === 'protectPinned'
       || key === 'pinnedFab' || key === 'treeSubagents') value = value === true;
     this.prefs = { ...this.prefs, [key]: value };
@@ -2976,6 +3567,9 @@ export class RadarController {
     // Cheap state first: no floating surface may survive the switch.
     this.ui.open = false;
     this.ui.paletteOpen = false;
+    this.ui.palettePaneId = '';
+    this.ui.paletteCreate = { status: 'idle', workspace: '', error: '' };
+    this.ui.treePopup = { open: false, sessionId: '' };
     this.split.view = false;
     if (this.split.open && this.split.ids.includes(id)) this.split.focusId = id;
     this.markRead(id);
@@ -3055,6 +3649,7 @@ export class RadarController {
 
   openOverview() {
     this.ui.open = false;
+    this.ui.treePopup = { open: false, sessionId: '' };
     this.split.view = false;
     this.publish();
     try { this.ctx.layout.selectPanel('session-manager'); } catch (error) {
@@ -3121,11 +3716,6 @@ export class RadarController {
     }
   }
 
-  clearForkNotice() {
-    this.ui.fork = { status: 'idle', sessionId: '', atSeq: 0, childId: '', error: '' };
-    this.publish();
-  }
-
   // ---- conversation tree -------------------------------------------------
   // One right-Sidebar surface per session: every round of the session on
   // screen, the branch each fork was cut from, and the actions that create or
@@ -3153,53 +3743,6 @@ export class RadarController {
     let tabs = [];
     try { tabs = sidebar.tabsIn(sessionId) || []; } catch { tabs = []; }
     return tabs.find(tab => tab !== undefined && tab !== null && tab.kind === TREE_TAB_KIND);
-  }
-
-  /** Whether this session is showing the tree right now. */
-  treePanelOpen(sessionId) {
-    const sidebar = this.treeSidebar();
-    if (sidebar === undefined) return false;
-    const tab = this.treeTab(sessionId);
-    if (tab === undefined) return false;
-    if (typeof sidebar.isExpanded === 'function' && sidebar.isExpanded() !== true) return false;
-    const active = typeof sidebar.active === 'function' ? sidebar.active() : undefined;
-    return active === undefined || active.id === tab.id;
-  }
-
-  /**
-   * Open the tree in a session, or hide it when it is already in front. The tab
-   * type is registered by the browser half; a host without the right Sidebar
-   * simply reports that nothing happened.
-   */
-  toggleTreeSidebar(sessionId) {
-    const id = typeof sessionId === 'string' && sessionId !== '' ? sessionId : this.treeFocusedSession();
-    const sidebar = this.treeSidebar();
-    if (sidebar === undefined) {
-      // Without the right Sidebar there is no seat for the panel; say so where
-      // the radar can be read instead of failing silently.
-      this.error = '当前宿主没有右侧栏服务，会话树面板打不开';
-      this.setTreeNotice('error', this.error);
-      return false;
-    }
-    if (id === '') {
-      this.setTreeNotice('error', '还没有选中的会话，先打开一个会话再开会话树');
-      return false;
-    }
-    try {
-      const tab = this.treeTab(id);
-      if (tab !== undefined) {
-        if (this.treePanelOpen(id)) { sidebar.hide(tab.id); return false; }
-        sidebar.focus(tab.id);
-        if (typeof sidebar.isExpanded === 'function' && sidebar.isExpanded() !== true) sidebar.toggleExpanded();
-        return true;
-      }
-      sidebar.openTabIn(id, TREE_TAB_KIND);
-      return true;
-    } catch (error) {
-      this.error = '打开会话树失败：' + (error instanceof Error ? error.message : String(error));
-      this.publish();
-      return false;
-    }
   }
 
   /**
@@ -3236,6 +3779,52 @@ export class RadarController {
     };
     attempt();
     return true;
+  }
+
+  /**
+   * The session a floating tree should speak for: the focused split pane when
+   * the board is on screen, otherwise the session the reader is looking at.
+   */
+  treePopupTarget() {
+    if (this.split.view === true && Array.isArray(this.split.ids) && this.split.ids.includes(this.split.focusId)) {
+      return this.split.focusId;
+    }
+    const focused = this.treeFocusedSession();
+    if (typeof focused === 'string' && focused !== '') return focused;
+    const main = this.currentMainId();
+    return typeof main === 'string' ? main : '';
+  }
+
+  /** Float the conversation tree for one session (default: the one on screen). */
+  openTreePopup(sessionId) {
+    const explicit = typeof sessionId === 'string' && sessionId !== '' ? sessionId : '';
+    const target = explicit !== '' ? explicit : this.treePopupTarget();
+    if (target === '') return false;
+    if (this.ui.treePopup.open === true && this.ui.treePopup.sessionId === target) return false;
+    // The tree and the quick-open field are both modal: opening one closes the
+    // other so the reader never has two dialogs fighting over Esc.
+    this.ui.paletteOpen = false;
+    this.ui.palettePaneId = '';
+    this.ui.paletteCreate = { status: 'idle', workspace: '', error: '' };
+    this.ui.treePopup = { open: true, sessionId: target };
+    this.publish();
+    return true;
+  }
+
+  closeTreePopup() {
+    if (this.ui.treePopup.open !== true) return false;
+    this.ui.treePopup = { open: false, sessionId: '' };
+    this.publish();
+    return true;
+  }
+
+  /** Alt+Shift+T: open the tree popup, or close it when it is already up. */
+  toggleTreePopup(sessionId) {
+    if (this.ui.treePopup.open === true) {
+      this.closeTreePopup();
+      return false;
+    }
+    return this.openTreePopup(sessionId);
   }
 
   /** Open the Sidebar surface directly on this workspace's private Git tree. */
@@ -3312,13 +3901,6 @@ export class RadarController {
     this.persistTreeLabels();
     this.publish();
     return text !== '';
-  }
-
-  /** Legacy tree action: now follows the rewind semantics (new branch in the
-   *  sidebar, old branch archived) so callers of the old fork hook get the
-   *  behavior the tree exposes. Use forkFromTurn for a plain fork. */
-  forkFromNode(sessionId, node) {
-    return this.rewindFromNode(sessionId, node);
   }
 
   /** Rewind from a displayed prompt or final reply: keep the selected message
@@ -4176,20 +4758,28 @@ export class RadarController {
     this.recordActivity(allEntries);
     const pinnedIds = this.pinOrder.filter(id => {
       const entry = byId.get(id);
-      return entry !== undefined && entry.archived !== true;
+      return entry !== undefined && entry.archived !== true && entry.origin !== 'subagent';
     });
-    // Everything doing something rides the tab strip automatically, then the
-    // reader's own pins in their order. `autoTabIds` marks the unpinned ones so
-    // a tab knows whether its close affordance means anything.
-    const tabIds = tabOrderIds(entries, this.pinOrder);
-    const autoTabIds = tabIds.filter(id => !this.pins.has(id));
+    // One visible bar, two switchable lists. Active shows every active
+    // non-subagent session (pinned or not); pinned shows the pins in pin order.
+    // Sub-agent traces never enter either list. `autoTabIds` still marks the
+    // unpinned active sessions so their close affordance stays meaningful.
+    const tabRows = switchOrder(entries, this.pinOrder);
+    const activeTabIds = tabRows.filter(row => row.active).map(row => row.entry.id);
+    const pinnedTabIds = this.pinOrder.filter(id => pinnedIds.includes(id));
+    const tabMode = this.prefs.tabMode === 'active' ? 'active' : 'pinned';
+    const tabIds = tabMode === 'pinned' ? pinnedTabIds : activeTabIds;
+    const autoTabIds = tabMode === 'active' ? tabIds.filter(id => !this.pins.has(id)) : [];
     return {
       entries,
       workspaces: workspaceGroups,
       archivedEntries,
       pinnedIds,
+      tabMode,
       tabIds,
       autoTabIds,
+      activeTabIds,
+      pinnedTabIds,
       relays: this.relays.map(relay => ({ ...relay })),
       relayJournal: this.relayJournal.slice(),
       workflows: this.workflowBook.view,
@@ -4207,6 +4797,9 @@ export class RadarController {
         spans: this.split.spans || {},
         presetId: this.splitPresetId,
         presets: this.splitPresetList(),
+        maxPanes: SPLIT_MAX,
+        defaultPanes: this.prefs.defaultSplitPanes,
+        defaultPreset: this.prefs.defaultSplitPreset,
       },      archive: {
         policy: archivePolicy,
         protectedIds,
@@ -4220,9 +4813,15 @@ export class RadarController {
       counts,
       activity: this.activity.days,
       activityTurns: this.activity.turns,
-      ui: { ...this.ui, filters: { ...this.ui.filters }, searchResults: this.ui.searchResults.slice(), bulk: { ...this.ui.bulk } },
+      ui: { ...this.ui, filters: { ...this.ui.filters }, searchResults: this.ui.searchResults.slice(), bulk: { ...this.ui.bulk }, paletteCreate: { ...this.ui.paletteCreate } },
       currentId: this.currentMainId() || null,
       prefs: { ...this.prefs },
+      shortcuts: Object.fromEntries(Object.entries(this.shortcuts).map(([id, info]) => [id, {
+        ...info,
+        binding: info.binding ? { ...info.binding, modifiers: info.binding.modifiers.slice() } : null,
+        keys: info.keys.slice(),
+        conflicts: info.conflicts.slice(),
+      }])),
       fork: { ...this.ui.fork },
       branches: { ...this.branches },
       tree: {

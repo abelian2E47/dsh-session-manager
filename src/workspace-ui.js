@@ -10,61 +10,8 @@
  */
 
 const WS_TAB_HEIGHT = 38;
-const WS_MAX_PANES = 6;
-/** Width/height of one draggable divider inside the split grid, in px. */
-const SPLIT_DIVIDER_SIZE = 14;
-/** Below this a pane cannot hold a readable conversation, so it stops being a column. */
-const SPLIT_MIN_COL = 236;
-
-/**
- * Place the panes on the track grid, honouring per-pane spans.
- *
- * Row-major first fit: a pane that asks for two columns jumps to the next row
- * when it cannot fit, so a big pane never leaves a hole behind it. Returns the
- * placements plus how many rows the board now needs.
- */
-function splitPaneLayout(ids, columns, spans) {
-  const count = Math.max(1, columns);
-  const taken = [];
-  const isFree = function (row, col, spanC, spanR) {
-    for (let r = row; r < row + spanR; r += 1) {
-      for (let c = col; c < col + spanC; c += 1) {
-        if (taken.some(cell => cell.r === r && cell.c === c)) return false;
-      }
-    }
-    return true;
-  };
-  const panes = [];
-  let row = 0;
-  let col = 0;
-  for (const id of ids) {
-    const span = spans[id] || null;
-    const spanC = Math.min(Math.max(1, Number(span?.c) || 1), count);
-    const spanR = Math.max(1, Number(span?.r) || 1);
-    let guard = 0;
-    while (!(col + spanC <= count && isFree(row, col, spanC, spanR))) {
-      col += 1;
-      if (col + spanC > count) {
-        col = 0;
-        row += 1;
-      }
-      guard += 1;
-      if (guard > 400) break;
-    }
-    for (let r = row; r < row + spanR; r += 1) {
-      for (let c = col; c < col + spanC; c += 1) taken.push({ r: r, c: c });
-    }
-    panes.push({ id: id, row: row, col: col, spanC: spanC, spanR: spanR });
-    col += spanC;
-    if (col >= count) {
-      col = 0;
-      row += 1;
-    }
-  }
-  const rows = panes.reduce(function (max, pane) { return Math.max(max, pane.row + pane.spanR); }, 1);
-  return { panes: panes, rows: rows };
-}
-
+/** Matches the controller ceiling: each pane mounts one full native conversation. */
+const WS_MAX_PANES = 3;
 /* ---- small shared reads --------------------------------------------------- */
 
 function wsEntry(state, id) {
@@ -87,6 +34,12 @@ function wsWorkspace(entry) {
 
 function wsMark(entry, id) {
   return sessionMark(wsTitle(entry, id));
+}
+
+/** Active session chrome: working, waiting on you, or finished and unreviewed. */
+function wsTabActive(entry) {
+  return typeof entryIsTabActive === 'function' ? entryIsTabActive(entry) : entry !== null && entry !== undefined && entry.origin !== 'subagent'
+    && (entry.running === true || entry.unread === true || ['running', 'tool', 'approval', 'question'].includes(entry.status));
 }
 
 function wsTone(entry) {
@@ -129,19 +82,6 @@ function wsAgo(at, now) {
   if (delta < 24 * 60 * 60 * 1000) return Math.floor(delta / 3600000) + ' 小时前';
   if (delta < 30 * 24 * 60 * 60 * 1000) return Math.floor(delta / 86400000) + ' 天前';
   return Math.floor(delta / (30 * 86400000)) + ' 个月前';
-}
-
-function wsClock(ms) {
-  const value = Math.max(0, Number(ms) || 0);
-  if (value <= 0) return '';
-  return formatDuration(value);
-}
-
-function wsTurnList(state, id) {
-  const rounds = state.tree && state.tree.rounds ? state.tree.rounds[id] : null;
-  if (rounds && Array.isArray(rounds.turns) && rounds.turns.length > 0) return rounds.turns;
-  const entry = wsEntry(state, id);
-  return entry && Array.isArray(entry.turns) ? entry.turns : [];
 }
 
 function wsShortPath(path) {
@@ -210,7 +150,7 @@ function WsTabPicker(props) {
     const pinned = new Set(Array.isArray(state.pinnedIds) ? state.pinnedIds : []);
     const needle = query.trim().toLowerCase();
     return wsLive(state)
-      .filter(entry => !pinned.has(entry.id))
+      .filter(entry => entry.origin !== 'subagent' && !pinned.has(entry.id))
       .filter(entry => needle === '' || (wsTitle(entry, entry.id) + ' ' + wsWorkspace(entry)).toLowerCase().includes(needle))
       .sort(function (a, b) { return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0); })
       .slice(0, 30);
@@ -228,6 +168,9 @@ function WsTabPicker(props) {
   }, [props.onClose]);
   const choose = function (entry) {
     controller.togglePin(entry.id);
+    // The new pin must be visible at once, so the bar follows it to pin mode.
+    if (typeof controller.setTabMode === 'function') controller.setTabMode('pinned');
+    else if (typeof controller.setPref === 'function') controller.setPref('tabMode', 'pinned');
     if (split.view === true) controller.addToSplit(entry.id);
     else controller.openSession(entry.id);
     props.onClose();
@@ -244,7 +187,7 @@ function WsTabPicker(props) {
       }),
     ]),
     h('div', { className: 'dsr-tabbar__picklist', key: 'list' }, entries.length === 0
-      ? h('p', { className: 'dsr-tabbar__pickempty' }, query.trim() === '' ? '所有活跃会话都已经在标签栏里了。' : '没有匹配的会话。')
+      ? h('p', { className: 'dsr-tabbar__pickempty' }, query.trim() === '' ? '没有更多可固定的会话了。' : '没有匹配的会话。')
       : entries.map(function (entry) {
         return h('button', {
           type: 'button', key: entry.id, className: 'dsr-tabbar__pickrow',
@@ -283,6 +226,14 @@ function WorkspaceTabs(props) {
   const [dragId, setDragId] = useState('');
   const [overId, setOverId] = useState('');
   const listRef = useRef(null);
+  const autoIds = Array.isArray(state.autoTabIds) ? state.autoTabIds : [];
+  const mode = (state.tabMode || prefs.tabMode) === 'active' ? 'active' : 'pinned';
+  const orderedTabIds = Array.isArray(state.tabIds) ? state.tabIds : pinned;
+  const tabEntry = function (id) {
+    const entry = wsEntry(state, id);
+    return entry === null || entry.origin === 'subagent' ? null : entry;
+  };
+  const shownTabCount = orderedTabIds.filter(function (id) { return tabEntry(id) !== null; }).length;
   useEffect(function () {
     if (!visible) return undefined;
     document.body.classList.add('dsr-has-tabs');
@@ -319,7 +270,7 @@ function WorkspaceTabs(props) {
     if (!visible || !listRef.current) return;
     const active = listRef.current.querySelector('[data-active="true"]');
     if (active && typeof active.scrollIntoView === 'function') active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [activeId, visible, pinned.length]);
+  }, [activeId, visible, shownTabCount, mode]);
   if (!visible) return null;
   const focus = function (id) {
     if (splitView) {
@@ -344,10 +295,8 @@ function WorkspaceTabs(props) {
     // yet), and an index from the filtered list lands one slot off.
     if (typeof controller.reorderPinOnto === 'function') controller.reorderPinOnto(dragId, targetId);
   };
-  const autoIds = Array.isArray(state.autoTabIds) ? state.autoTabIds : [];
-  const tabIds = Array.isArray(state.tabIds) && state.tabIds.length > 0 ? state.tabIds : pinned;
-  const tabs = tabIds.map(function (id) {
-    const entry = wsEntry(state, id);
+  const tabs = orderedTabIds.map(function (id) {
+    const entry = tabEntry(id);
     if (entry === null) return null;
     const title = wsTitle(entry, id);
     const active = activeId === id && (splitView || currentId === id);
@@ -358,7 +307,7 @@ function WorkspaceTabs(props) {
     // round nobody has looked at yet.
     const ring = entryRing(entry, { stallMs: state.ringStallMs });
     const auto = autoIds.includes(id);
-    return h('div', {
+    const tab = h('div', {
       key: 'tab-' + id,
       className: cx('dsr-tabbar__tab', active && 'is-active', inSplit && split.open && 'is-split', overId === id && dragId !== id && 'is-over', dragId === id && 'is-dragging', auto && 'is-auto'),
       role: 'tab',
@@ -415,24 +364,45 @@ function WorkspaceTabs(props) {
           onClick: function (event) { event.stopPropagation(); remove(id); },
         }, h(Icon, { name: 'close', size: 9 })),
     ]);
+    return tab;
   });
   const working = wsLive(state).filter(entry => entry.running === true).length;
   const reviewing = wsLive(state).filter(entry => entry.unread === true && entry.running !== true).length;
-  return h('div', { className: 'dsr-tabbar', role: 'navigation', 'aria-label': '固定会话标签栏' }, [
+  const addTab = h('button', {
+    type: 'button', key: 'add', className: cx('dsr-tabbar__add', picker && 'is-open'),
+    title: '固定一个会话', 'aria-label': '固定一个会话',
+    onClick: function () { setPicker(!picker); },
+  }, h(Icon, { name: 'plus', size: 11 }));
+  const switchMode = function () {
+    if (typeof controller.toggleTabMode === 'function') controller.toggleTabMode();
+    else if (typeof controller.setPref === 'function') controller.setPref('tabMode', mode === 'active' ? 'pinned' : 'active');
+  };
+  const modeButton = h('button', {
+    type: 'button', key: 'mode', className: cx('dsr-tabbar__mode', 'is-' + mode),
+    'data-tab-mode': mode, 'aria-label': '切换会话列表，当前显示' + (mode === 'pinned' ? '置顶会话' : '活跃会话') + '（Alt+T）',
+    title: mode === 'pinned'
+      ? '当前：置顶会话 · 点击或按 Alt+T 切换到活跃会话'
+      : '当前：活跃会话 · 点击或按 Alt+T 切换到置顶会话',
+    onClick: switchMode,
+  }, [
+    h(Icon, { name: mode === 'pinned' ? 'pin-filled' : 'spark', size: 11, key: 'i' }),
+    h('span', { key: 't' }, mode === 'pinned' ? '置顶' : '活跃'),
+  ]);
+  const visibleTabs = tabs.filter(Boolean);
+  return h('div', { className: 'dsr-tabbar', role: 'navigation', 'aria-label': '会话标签栏', 'data-tab-mode': mode }, [
     h('button', {
       type: 'button', key: 'brand', className: 'dsr-tabbar__brand',
       title: '打开会话雷达', 'aria-label': '打开会话雷达',
       onClick: function () { controller.openOverview(); },
     }, h(ManagerPanelIcon, { size: 15 })),
-    h('div', { className: 'dsr-tabbar__list', key: 'list', ref: listRef, role: 'tablist', 'aria-label': '固定会话' }, [
-      tabs.length === 0
-        ? h('span', { className: 'dsr-tabbar__empty', key: 'empty' }, '活跃会话会自动上栏，也可以点 + 固定')
-        : tabs,
-      h('button', {
-        type: 'button', key: 'add', className: cx('dsr-tabbar__add', picker && 'is-open'),
-        title: '固定一个会话', 'aria-label': '固定一个会话',
-        onClick: function () { setPicker(!picker); },
-      }, h(Icon, { name: 'plus', size: 11 })),
+    modeButton,
+    h('div', { className: 'dsr-tabbar__list', key: 'list', ref: listRef, role: 'tablist', 'aria-label': mode === 'pinned' ? '置顶会话' : '活跃会话' }, [
+      visibleTabs.length === 0
+        ? h('span', { className: 'dsr-tabbar__empty', key: 'empty' }, mode === 'pinned'
+          ? '还没有置顶会话，点 + 固定一个'
+          : '当前没有活跃会话，切换到置顶会话或点 + 固定')
+        : visibleTabs,
+      addTab,
     ]),
     h('div', { className: 'dsr-tabbar__right', key: 'right' }, [
       working > 0 ? h('span', { className: 'dsr-tabbar__working', key: 'work', title: working + ' 个会话正在运行' }, h('i', { className: 'dsr-tabbar__pulse', 'aria-hidden': 'true' }), String(working)) : null,
@@ -486,7 +456,7 @@ function PinCurrentButton(props) {
   if (state.split && state.split.view === true) return null;
   const currentId = state.currentId || '';
   const entry = currentId === '' ? null : wsEntry(state, currentId);
-  if (entry === null) return null;
+  if (entry === null || entry.origin === 'subagent') return null;
   const pinned = Array.isArray(state.pinnedIds) ? state.pinnedIds : [];
   const isPinned = pinned.includes(currentId);
   const rows = pinned.map(function (id) { return wsEntry(state, id); }).filter(Boolean);
@@ -733,7 +703,8 @@ function WsPinRow(props) {
   const inSplit = Array.isArray(split.ids) && split.ids.includes(entry.id);
   const pinned = Array.isArray(state.pinnedIds) && state.pinnedIds.includes(entry.id);
   const reorderable = props.reorderable !== false;
-  return h('div', {
+  const [panelOpen, setPanelOpen] = useState(false);
+  const row = h('div', {
     className: cx('dsr-ws-row', state.currentId === entry.id && 'is-current', props.dragging && 'is-dragging', props.over && 'is-over'),
     'data-ring': wsRing(entry),
     draggable: reorderable,
@@ -763,6 +734,13 @@ function WsPinRow(props) {
     ]),
     h('div', { className: 'dsr-ws-row__acts', key: 'acts' }, [
       h('button', {
+        type: 'button', className: cx('dsr-ws-icon', panelOpen && 'is-active'),
+        title: panelOpen ? '收起会话面板' : '查看会话面板：后台任务 / 进度 / Subagents / 交付物',
+        'aria-label': (panelOpen ? '收起会话面板：' : '查看会话面板：') + wsTitle(entry, entry.id),
+        'aria-expanded': panelOpen ? 'true' : 'false',
+        onClick: function () { setPanelOpen(function (value) { return !value; }); },
+      }, h(Icon, { name: 'layers', size: 11 })),
+      h('button', {
         type: 'button', className: cx('dsr-ws-icon', inSplit && 'is-active'),
         title: inSplit ? '从分屏里移除' : '加入分屏监控', 'aria-label': inSplit ? '移出分屏' : '加入分屏',
         onClick: function () { if (inSplit) controller.removeFromSplit(entry.id); else controller.addToSplit(entry.id); },
@@ -773,7 +751,7 @@ function WsPinRow(props) {
         'aria-pressed': entry.protected === true ? 'true' : 'false',
         onClick: function () { controller.toggleProtected(entry.id); },
       }, h(Icon, { name: 'lock', size: 11 })),
-      h('button', {
+      entry.origin === 'subagent' ? null : h('button', {
         type: 'button', className: cx('dsr-ws-icon', pinned && 'is-active'),
         title: pinned ? '取消固定' : '固定会话',
         'aria-label': (pinned ? '取消固定 ' : '固定会话 ') + wsTitle(entry, entry.id),
@@ -781,6 +759,12 @@ function WsPinRow(props) {
         onClick: function () { controller.togglePin(entry.id); },
       }, h(Icon, { name: pinned ? 'pin-filled' : 'pin', size: 11 })),
     ]),
+  ]);
+  if (!panelOpen) return row;
+  return h(Fragment, null, [
+    row,
+    h('div', { className: 'dsr-ws-panelwrap', key: 'panel-' + entry.id },
+      h(SessionLivePanel, { entry: entry, state: state, controller: controller, now: now, variant: 'inline' })),
   ]);
 }
 
@@ -794,14 +778,16 @@ function WsPinRow(props) {
  * possible cells, not the sessions that happen to be on screen right now.
  */
 function presetCells(preset) {
-  const columns = Math.max(1, Math.min(WS_MAX_PANES, Number(preset && preset.columns) || 1));
+  // The glyph describes the saved layout shape, not the live panes: draw the
+  // same six stand-in cells even though a live board is capped at three.
+  const columns = Math.max(1, Math.min(6, Number(preset && preset.columns) || 1));
   const spans = {};
   for (const span of Array.isArray(preset && preset.spans) ? preset.spans : []) {
     const index = Math.floor(Number(span.index));
     if (!Number.isFinite(index) || index < 0) continue;
     spans['p' + index] = { c: Math.min(columns, Number(span.c) || 1), r: Math.max(1, Math.min(2, Number(span.r) || 1)) };
   }
-  const layout = splitPaneLayout(Array.from({ length: WS_MAX_PANES }, function (_, index) { return 'p' + index; }), columns, spans);
+  const layout = splitPaneLayout(Array.from({ length: 6 }, function (_, index) { return 'p' + index; }), columns, spans);
   const rows = Math.max(1, layout.rows);
   return {
     rows: rows,
@@ -1020,6 +1006,194 @@ function wsTriage(a, b) {
   return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
 }
 
+/* ---- per-session native-style activity panel ------------------------------ */
+
+/** Background-job tool calls for one session, newest first. */
+function sessionPanelJobs(entry) {
+  const out = [];
+  const seen = new Set();
+  const add = function (item, status, text) {
+    if (item === null || item === undefined) return;
+    const name = String(item.name || '');
+    if (name !== '' && !/^job_/.test(name) && toolCategory(name) !== 'job' && item.category !== 'job') return;
+    const id = String(item.id || (name + ':' + String(item.startedAt || '')) + ':' + text);
+    if (seen.has(id)) return;
+    seen.add(id);
+    out.push({ id: id, status: status, text: text || item.label || name || '后台任务', at: Number(item.startedAt) || Number(item.endedAt) || 0 });
+  };
+  const statusOf = function (item) {
+    if (item.status === 'running' || item.status === 'pending') return 'running';
+    if (item.isError === true || item.status === 'error' || item.status === 'failed') return 'failed';
+    if (item.status === 'approval' || item.status === 'question' || item.status === 'waiting') return 'waiting';
+    return 'done';
+  };
+  const current = entry && entry.currentTool;
+  if (current && (toolCategory(current.name) === 'job' || /^job_/.test(String(current.name || '')))) {
+    add({ ...current, id: 'current:' + String(current.name || '') + ':' + String(current.startedAt || '') }, 'running',
+      [current.label || current.name, current.detail].filter(Boolean).join(' · '));
+  }
+  for (const action of entry && Array.isArray(entry.actions) ? entry.actions : []) {
+    add(action, statusOf(action), [action.label || action.name, action.detail].filter(Boolean).join(' · '));
+  }
+  return out.slice(0, 12);
+}
+
+/** Every reachable local subagent beneath a session, depth first. */
+function sessionPanelSubagents(state, id) {
+  const pool = new Map();
+  for (const entry of (Array.isArray(state.entries) ? state.entries : []).concat(Array.isArray(state.archivedEntries) ? state.archivedEntries : [])) {
+    if (entry !== null && entry !== undefined && entry.origin !== 'subagent' || (entry && entry.origin === 'subagent')) pool.set(entry.id, entry);
+  }
+  const kids = new Map();
+  for (const entry of pool.values()) {
+    if (entry.origin !== 'subagent' || typeof entry.parentId !== 'string' || entry.parentId === '') continue;
+    if (!kids.has(entry.parentId)) kids.set(entry.parentId, []);
+    kids.get(entry.parentId).push(entry);
+  }
+  const out = [];
+  const seen = new Set([id]);
+  const walk = function (parentId, depth) {
+    const list = (kids.get(parentId) || []).slice().sort(function (left, right) {
+      const leftLive = left.running === true || left.status === 'tool' ? 0 : 1;
+      const rightLive = right.running === true || right.status === 'tool' ? 0 : 1;
+      if (leftLive !== rightLive) return leftLive - rightLive;
+      return (Number(right.updatedAt) || 0) - (Number(left.updatedAt) || 0);
+    });
+    for (const child of list) {
+      if (seen.has(child.id)) continue;
+      seen.add(child.id);
+      out.push({ entry: child, depth: depth });
+      walk(child.id, depth + 1);
+    }
+  };
+  walk(id, 0);
+  return out;
+}
+
+function sessionPanelDeliverableGroups(entry) {
+  const groups = new Map();
+  for (const item of entry && Array.isArray(entry.deliverables) ? entry.deliverables : []) {
+    const parts = String(item.path || item.name || '').replace(/\\/g, '/').split('/').filter(Boolean);
+    const folder = parts.length > 1 ? parts[parts.length - 2] : (item.kind === 'presented' ? '交付物' : '文件改动');
+    if (!groups.has(folder)) groups.set(folder, []);
+    groups.get(folder).push(item);
+  }
+  return [...groups.entries()].map(function (pair) { return { name: pair[0], items: pair[1] }; });
+}
+
+/**
+ * The native DSH session-panel language, repeated for every session in this
+ * plugin: background jobs, progress, subagents and deliverables as quiet
+ * folding groups using the host's own surface, line, accent and status tokens.
+ */
+function SessionLivePanel(props) {
+  const entry = props.entry || {};
+  const state = props.state || {};
+  const controller = props.controller;
+  const now = Number(props.now) || Date.now();
+  const [folded, setFolded] = useState({});
+  // Opening a session panel is the moment its history is needed. Split panes
+  // no longer fetch three histories ahead of their native conversations, so
+  // the drawer (and this inline dock panel) asks for its one session lazily.
+  useEffect(function () {
+    if (entry.id && controller && typeof controller.ensurePaneHistory === 'function') controller.ensurePaneHistory(entry.id);
+  }, [controller, entry.id]);
+  const toggle = function (key) {
+    setFolded(function (prev) { return Object.assign({}, prev, { [key]: prev[key] !== true }); });
+  };
+  const jobs = sessionPanelJobs(entry);
+  const todos = Array.isArray(entry.todos) ? entry.todos : [];
+  const subagents = sessionPanelSubagents(state, entry.id);
+  const groups = sessionPanelDeliverableGroups(entry);
+  const deliverableCount = groups.reduce(function (sum, group) { return sum + group.items.length; }, 0);
+  const done = entry.progress && Number.isFinite(Number(entry.progress.done))
+    ? Number(entry.progress.done) : todos.filter(function (todo) { return todo.status === 'completed'; }).length;
+  const section = function (key, title, count, children) {
+    const collapsed = folded[key] === true;
+    return h('section', { className: cx('dsr-sp__section', 'is-' + key), key: key, 'data-panel-section': key }, [
+      h('button', {
+        type: 'button', className: 'dsr-sp__head', key: 'head',
+        'aria-expanded': collapsed ? 'false' : 'true',
+        onClick: function () { toggle(key); },
+      }, [
+        h(Icon, { name: collapsed ? 'chevron-right' : 'chevron-down', size: 9, key: 'chev' }),
+        h('span', { className: 'dsr-sp__title', key: 'title' }, title),
+        count !== '' && count !== null && count !== undefined ? h('span', { className: 'dsr-sp__count', key: 'count' }, String(count)) : null,
+      ]),
+      collapsed ? null : h('div', { className: 'dsr-sp__body', key: 'body' }, children),
+    ]);
+  };
+  const empty = function (text) {
+    return h('p', { className: 'dsr-sp__empty' }, text);
+  };
+  const jobRows = jobs.length === 0 ? empty('暂无后台任务') : jobs.map(function (job) {
+    return h('div', { className: 'dsr-sp__row dsr-sp__job', key: job.id, 'data-status': job.status, title: job.text }, [
+      h('span', { className: 'dsr-sp__dot', key: 'dot', 'data-status': job.status, 'aria-hidden': 'true' }),
+      h('span', { className: 'dsr-sp__text', key: 't' }, job.text),
+    ]);
+  });
+  const progressRows = todos.length === 0 ? empty('暂无进度') : todos.map(function (todo, index) {
+    const status = todo.status === 'completed' ? 'done' : todo.status === 'in_progress' ? 'doing' : 'todo';
+    return h('div', { className: cx('dsr-sp__row', 'dsr-sp__todo', 'is-' + status), key: index, 'data-status': status }, [
+      status === 'done'
+        ? h('span', { className: 'dsr-sp__check', key: 'mark', 'aria-label': '已完成' }, h(Icon, { name: 'check', size: 9 }))
+        : h('span', { className: 'dsr-sp__step', key: 'mark' }, String(index + 1)),
+      h('span', { className: 'dsr-sp__text', key: 't' }, String(todo.content || '')),
+      status === 'doing' ? h('span', { className: 'dsr-sp__doing', key: 'doing' }, '进行中') : null,
+    ]);
+  });
+  const subRows = subagents.length === 0 ? empty('暂无子代理') : subagents.map(function (item) {
+    const child = item.entry;
+    const running = child.running === true || child.status === 'tool' || child.status === 'running';
+    const failed = child.error !== undefined && child.error !== null && child.error !== '';
+    const status = running ? 'running' : failed ? 'failed' : 'done';
+    const open = function () {
+      if (controller && typeof controller.openSession === 'function') controller.openSession(child.id);
+    };
+    return h('button', {
+      type: 'button', className: 'dsr-sp__row dsr-sp__sub', key: child.id, 'data-status': status,
+      style: { paddingLeft: String(item.depth * 10) + 'px' },
+      title: (running ? '子代理运行中：' : '打开子代理：') + wsTitle(child, child.id),
+      onClick: open,
+    }, [
+      h('span', { className: 'dsr-sp__subicon', key: 'i' }, h(Icon, { name: 'agent', size: 11 })),
+      h('span', { className: 'dsr-sp__text', key: 't' }, wsTitle(child, child.id)),
+      h('span', { className: 'dsr-sp__status', key: 's', 'data-status': status, 'aria-label': running ? '运行中' : failed ? '失败' : '已完成' },
+        running ? h('span', { className: 'dsr-sp__pulse', 'aria-hidden': 'true' }) : h(Icon, { name: failed ? 'warning' : 'check', size: 9 })),
+    ]);
+  });
+  const deliverableNodes = deliverableCount === 0 ? [empty('暂无交付物')] : groups.map(function (group) {
+    return h('div', { className: 'dsr-sp__group', key: group.name }, [
+      h('div', { className: 'dsr-sp__groupname', key: 'n' }, group.name),
+      group.items.map(function (item, index) {
+        const name = String(item.description || item.name || item.path || '文件');
+        const sub = String(item.name || '') !== name ? String(item.name || '') : '';
+        return h('div', { className: 'dsr-sp__row dsr-sp__file', key: String(item.path || '') + ':' + index, title: String(item.path || name) }, [
+          h(Icon, { name: /^\.(png|jpe?g|gif|webp|svg|bmp)$/i.test(String(item.extension || item.name || '')) ? 'image' : 'file', size: 12, key: 'i' }),
+          h('span', { className: 'dsr-sp__filecopy', key: 'c' }, [
+            h('span', { className: 'dsr-sp__text', key: 't' }, name),
+            sub !== '' ? h('span', { className: 'dsr-sp__subtext', key: 's' }, sub) : null,
+          ]),
+        ]);
+      }),
+    ]);
+  });
+  return h('section', {
+    className: cx('dsr-sp', props.variant === 'inline' ? 'is-inline' : 'is-drawer'),
+    'data-session-panel': props.variant || 'drawer', 'data-session-id': entry.id || '',
+    'aria-label': wsTitle(entry, entry.id) + ' 的会话面板',
+  }, [
+    props.onClose ? h('header', { className: 'dsr-sp__top', key: 'top' }, [
+      h('span', { className: 'dsr-sp__sessiontitle', key: 't' }, wsTitle(entry, entry.id)),
+      h('button', { type: 'button', className: 'dsr-sp__close', key: 'x', title: '收起会话面板', 'aria-label': '收起会话面板', onClick: props.onClose }, h(Icon, { name: 'close', size: 11 })),
+    ]) : null,
+    section('jobs', '后台任务', jobs.length > 0 ? jobs.length : '', jobRows),
+    section('progress', '进度', todos.length > 0 ? done + '/' + todos.length : '', progressRows),
+    section('subagents', 'Subagents', subagents.length > 0 ? subagents.length : '', subRows),
+    section('deliverables', '交付物', deliverableCount > 0 ? deliverableCount : '', deliverableNodes),
+  ]);
+}
+
 /** One block header inside the dock; `divider` turns it into the rule between the two lists. */
 function WsGroupHead(props) {
   const collapsed = props.collapsed === true;
@@ -1101,13 +1275,18 @@ function SessionDock(props) {
   const state = useRadar(controller);
   const prefs = state.prefs || {};
   const open = prefs.dockOpen === true;
+  // Read in the render that owns the Esc listener, not from an older closure:
+  // the palette and the tree popup can open long after the dock itself did.
+  const paletteOpen = state.ui && state.ui.paletteOpen === true;
+  const treePopupOpen = Boolean(state.ui && state.ui.treePopup && state.ui.treePopup.open === true);
   const split = state.split || {};
   const pinned = Array.isArray(state.pinnedIds) ? state.pinnedIds : [];
   const archived = Array.isArray(state.archivedEntries) ? state.archivedEntries : [];
   const relays = Array.isArray(state.relays) ? state.relays : [];
-  const active = wsLive(state).filter(function (entry) {
-    return entry.running === true || entry.status === 'tool' || entry.status === 'approval' || entry.status === 'question';
-  }).sort(wsTriage);
+  // One switchable list, sharing the tab bar's mode: active sessions (pinned
+  // or not) or the pin list. Unread-but-idle work counts as active.
+  const tabMode = (state.tabMode || prefs.tabMode) === 'active' ? 'active' : 'pinned';
+  const active = wsLive(state).filter(wsTabActive).sort(wsTriage);
   // The chosen page outlives the panel: reopening the dock lands where you left it.
   const tab = dockTabOf(state.ui && state.ui.dockTab);
   const setTab = function (value) { controller.setDockTab(value); };
@@ -1141,7 +1320,9 @@ function SessionDock(props) {
       const tag = target && typeof target.tagName === 'string' ? target.tagName.toLowerCase() : '';
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || (target && target.isContentEditable === true)) return;
       // The quick-open field is layered over the dock and owns Esc while it is up.
-      if (state.ui && state.ui.paletteOpen === true) return;
+      if (paletteOpen) return;
+      // The floating session tree is layered over the dock and owns Esc too.
+      if (treePopupOpen) return;
       // A dialog opened over the dock owns Esc; closing the dock under it would
       // leave the reader looking at a dialog with nothing behind it.
       if (typeof document.querySelector === 'function'
@@ -1150,7 +1331,7 @@ function SessionDock(props) {
     };
     window.addEventListener('keydown', onKey);
     return function () { window.removeEventListener('keydown', onKey); };
-  }, [open, controller]);
+  }, [open, controller, paletteOpen, treePopupOpen]);
   const resize = function (event) {
     event.preventDefault();
     const handle = event.currentTarget;
@@ -1178,20 +1359,22 @@ function SessionDock(props) {
   // is rendered through the guard and the message names which one failed.
   const pageId = tab === 'split' ? 'split' : (tab === 'relay' ? 'relay' : (tab === 'archive' ? 'archive' : 'sessions'));
   const paneIds = Array.isArray(split.ids) ? split.ids : [];
-  // Pinned rows that are also live ride in the live block, so a session never
-  // shows up twice in one list; an archived session keeps its pin on disk but is
-  // not "pinned to the strip" any more, so it does not belong here either.
-  const liveIds = new Set(active.map(function (entry) { return entry.id; }));
+  // The pin list is shown on its own, in pin order; archived sessions keep the
+  // record on disk but never appear here, and subagents are never pinned.
   const pinnedRows = pinned
     .map(function (id) { return wsEntry(state, id); })
-    .filter(function (entry) { return entry !== null && entry.archived !== true && !liveIds.has(entry.id); });
+    .filter(function (entry) { return entry !== null && entry.archived !== true && entry.origin !== 'subagent'; });
   const matches = function (entry) {
     return wsScopeHit(entry, scope) && wsQueryHit(entry, entry.id, query);
   };
-  const liveRows = active.filter(matches);
+  const activeRows = active.filter(matches);
   const pinRows = pinnedRows.filter(matches);
+  const modeRows = tabMode === 'pinned' ? pinRows : activeRows;
   const filtering = query.trim() !== '' || scope !== 'all';
-  const sessionCount = liveRows.length + pinRows.length;
+  const switchMode = function () {
+    if (typeof controller.toggleTabMode === 'function') controller.toggleTabMode();
+    else if (typeof controller.setPref === 'function') controller.setPref('tabMode', tabMode === 'active' ? 'pinned' : 'active');
+  };
   const drop = function (targetId) {
     if (dragId === '' || dragId === targetId) return;
     if (pinned.indexOf(targetId) < 0) return;
@@ -1255,7 +1438,7 @@ function SessionDock(props) {
       ]),
     ]),
     h('div', { className: 'dsr-ws-dock__tabs', key: 'tabs', role: 'tablist', 'aria-label': '会话坞分类' }, [
-      { value: 'sessions', label: '会话', icon: 'turn', count: active.length + pinnedRows.length },
+      { value: 'sessions', label: '会话', icon: 'turn', count: tabMode === 'pinned' ? pinnedRows.length : active.length },
       { value: 'split', label: '分屏', icon: 'split', count: paneIds.length },
       { value: 'relay', label: '接力', icon: 'relay', count: (relays || []).length },
       { value: 'archive', label: '归档', icon: 'archive', count: archived.length },
@@ -1279,7 +1462,7 @@ function SessionDock(props) {
               onKeyDown: function (event) {
                 if (event.key === 'Escape') { event.stopPropagation(); resetFilters(); return; }
                 if (event.key !== 'Enter') return;
-                const first = liveRows[0] || pinRows[0];
+                const first = modeRows[0];
                 if (first === undefined) return;
                 event.preventDefault();
                 controller.openSession(first.id);
@@ -1298,48 +1481,49 @@ function SessionDock(props) {
             }, item.label);
           })),
         ]));
-        if (sessionCount === 0) {
+        nodes.push(h('div', { className: 'dsr-ws-modebar', key: 'modebar' }, [
+          h('button', {
+            type: 'button', className: cx('dsr-ws-modebtn', 'is-' + tabMode),
+            'data-tab-mode': tabMode, 'aria-label': '切换会话列表，当前显示' + (tabMode === 'pinned' ? '置顶会话' : '活跃会话') + '（Alt+T）',
+            title: tabMode === 'pinned' ? '当前：置顶会话 · 点击或按 Alt+T 切换到活跃会话' : '当前：活跃会话 · 点击或按 Alt+T 切换到置顶会话',
+            onClick: switchMode,
+          }, [
+            h(Icon, { name: tabMode === 'pinned' ? 'pin-filled' : 'spark', size: 11, key: 'i' }),
+            h('span', { key: 't' }, tabMode === 'pinned' ? '置顶会话' : '活跃会话'),
+            h('span', { className: 'dsr-ws-modebtn__hint', key: 'h' }, 'Alt+T 切换'),
+          ]),
+        ]));
+        if (modeRows.length === 0) {
           nodes.push(filtering
             ? h(WsEmpty, {
               key: 'nomatch', icon: 'search', title: '没有匹配的会话',
               text: '换个词，或把筛选切回「全部」。', label: '清空筛选', onAction: resetFilters,
             })
-            : h(WsEmpty, {
-              key: 'empty', icon: 'turn', title: '还没有活跃或固定的会话',
-              text: '运行中或等你的会话会自动上这里；固定过的会话排在下面的分栏里。',
-              label: '打开雷达', onAction: function () { controller.openOverview(); },
-            }));
+            : tabMode === 'pinned'
+              ? h(WsEmpty, {
+                key: 'empty', icon: 'pin', title: '还没有置顶会话',
+                text: '点会话行尾的图钉，或用顶部标签栏的 + 固定一个；需要时再切回活跃会话。',
+                label: active.length > 0 ? '查看活跃会话' : '打开雷达',
+                onAction: active.length > 0 ? switchMode : function () { controller.openOverview(); },
+              })
+              : h(WsEmpty, {
+                key: 'empty', icon: 'turn', title: '当前没有活跃会话',
+                text: '运行中、等你处理或待验收的会话会自动上这里；固定过的会话在置顶列表里。',
+                label: pinnedRows.length > 0 ? '查看置顶会话' : '打开雷达',
+                onAction: pinnedRows.length > 0 ? switchMode : function () { controller.openOverview(); },
+              }));
         } else {
           nodes.push(h(WsGroupHead, {
-            key: 'livehead', title: '正在活跃', count: liveRows.length,
-            collapsed: folded.live === true, hint: '无需固定',
-            onToggle: function () { toggleFold('live'); },
+            key: 'modehead', title: tabMode === 'pinned' ? '置顶会话' : '活跃会话', count: modeRows.length,
+            collapsed: folded[tabMode] === true,
+            hint: tabMode === 'pinned' ? (modeRows.length > 1 ? '拖动排序' : '') : '无需固定',
+            onToggle: function () { toggleFold(tabMode); },
           }));
-          if (folded.live === true) {
-            // folded: the header alone stands in for the rows
-          } else if (liveRows.length === 0) {
-            nodes.push(h('p', { className: 'dsr-ws-groupnote', key: 'livenone' }, filtering ? '筛选里没有正在跑的会话。' : '现在没有正在跑或等你处理的会话。'));
-          } else {
-            for (const entry of liveRows) {
-              nodes.push(h(WsPinRow, {
-                key: 'live-' + entry.id, entry: entry, state: state,
-                controller: controller, now: now, reorderable: false,
-              }));
+          if (folded[tabMode] !== true) {
+            for (const entry of modeRows) {
+              if (tabMode === 'pinned') nodes.push(pinRow(entry));
+              else nodes.push(h(WsPinRow, { key: 'live-' + entry.id, entry: entry, state: state, controller: controller, now: now, reorderable: false }));
             }
-          }
-          nodes.push(h(WsGroupHead, {
-            key: 'pinhead', divider: true, title: '已固定', count: pinRows.length,
-            collapsed: folded.pinned === true, hint: pinRows.length > 1 ? '拖动排序' : '',
-            onToggle: function () { toggleFold('pinned'); },
-          }));
-          if (folded.pinned === true) {
-            // folded: the rule and its label are the whole block
-          } else if (pinRows.length === 0) {
-            nodes.push(h('p', { className: 'dsr-ws-groupnote', key: 'pinnone' }, pinnedRows.length > 0
-              ? '筛选里没有已固定的会话。'
-              : '还没有固定会话：点行尾的图钉，或用顶部标签栏的 + 挑一个。'));
-          } else {
-            for (const entry of pinRows) nodes.push(pinRow(entry));
           }
         }
         return nodes;
@@ -1352,6 +1536,9 @@ function SessionDock(props) {
         // picking a layout on an empty board fills it in one click.
         const presetCandidates = [state.currentId].concat(active.map(function (entry) { return entry.id; }), pinnedRows.map(function (entry) { return entry.id; }))
           .filter(function (id, index, list) { return typeof id === 'string' && id !== '' && list.indexOf(id) === index; });
+        const splitCandidates = active.map(function (entry) { return entry.id; })
+          .concat(pinnedRows.map(function (entry) { return entry.id; }))
+          .filter(function (id, index, list) { return list.indexOf(id) === index; });
         return [
           h('div', { className: 'dsr-ws-sectionhead', key: 'head' }, [
             h('span', { className: 'dsr-ws-sectionhead__title', key: 't' }, '分屏'),
@@ -1366,7 +1553,7 @@ function SessionDock(props) {
               h('span', { className: 'dsr-ws-splitctl__label', key: 'l' }, '列数'),
               h(WsSegmented, {
                 key: 'cols', label: '分屏列数', value: Number(safeSplit.columns) || 0,
-                options: [{ value: 0, label: '自动', title: '按窗格数量自动排布' }, { value: 2, label: '2 列' }, { value: 3, label: '3 列' }],
+                options: [{ value: 0, label: '自动', title: '按窗格数量自动排布' }, { value: 1, label: '1 列' }, { value: 2, label: '2 列' }, { value: 3, label: '3 列' }],
                 onChange: function (value) { controller.setSplitColumns(value); },
               }),
             ]),
@@ -1377,10 +1564,10 @@ function SessionDock(props) {
               }, safeSplit.open ? '进入分屏面板' : '打开分屏监控'),
               h('button', {
                 type: 'button', className: 'dsr-ws-ghost', key: 'fill',
-                disabled: paneIds.length >= WS_MAX_PANES || active.length + pinnedRows.length === 0,
+                disabled: paneIds.length >= WS_MAX_PANES || splitCandidates.length === 0,
                 title: '把正在活跃、已固定的会话依次铺到空窗格里，最多 ' + WS_MAX_PANES + ' 格',
                 onClick: function () {
-                  controller.fillSplit(active.concat(pinnedRows).map(function (entry) { return entry.id; }));
+                  controller.fillSplit(splitCandidates);
                 },
               }, '铺满活跃'),
               h('button', {
@@ -1402,8 +1589,7 @@ function SessionDock(props) {
               label: '开始分屏', onAction: function () { controller.showSplit(); },
             })
             : paneIds.map(function (id, index) {
-              const entry = wsEntry(state, id);
-              if (entry === null) return null;
+              const entry = wsEntry(state, id) || { id: id, title: id };
               const focused = split.focusId === id;
               const picking = panePicker === id;
               const candidates = wsLive(state).filter(function (item) { return item.id !== id; });
@@ -1499,7 +1685,7 @@ function SessionDock(props) {
               ]);
             }),
           paneIds.length > 0 ? h('div', { className: 'dsr-ws-splitfoot', key: 'foot' }, [
-            h('span', { key: 'hint' }, [h('kbd', { key: 'k' }, 'Alt'), ' + ', h('kbd', { key: 'n' }, '1–6'), ' 聚焦窗格']),
+            h('span', { key: 'hint' }, [h('kbd', { key: 'k' }, 'Alt'), ' + ', h('kbd', { key: 'n' }, '1–3'), ' 聚焦窗格']),
             h('button', { type: 'button', className: 'dsr-ws-link', key: 'close', onClick: function () { controller.closeSplit(); } }, '关闭分屏'),
           ]) : null,
         ];
@@ -1599,663 +1785,6 @@ class WsDockPage extends React.Component {
   }
 }
 
-/* ---- split board ---------------------------------------------------------- */
-
-function WsTurnPreview(props) {
-  const turn = props.turn;
-  const asked = String(turn.prompt || '').replace(/\s+/g, ' ').trim();
-  const replied = String(turn.text || '').replace(/\s+/g, ' ').trim();
-  const running = turn.state === 'running';
-  return h('div', { className: cx('dsr-split-turn', running && 'is-running') }, [
-    h('div', { className: 'dsr-split-turn__head', key: 'head' }, [
-      h('span', { className: 'dsr-split-turn__idx', key: 'i' }, '第 ' + turn.index + ' 轮'),
-      h('span', { className: cx('dsr-split-turn__state', 'is-' + turn.state), key: 's' }, TURN_STATE_LABEL[turn.state] || turn.state),
-      turn.durationMs > 0 ? h('span', { className: 'dsr-split-turn__time', key: 't' }, wsClock(turn.durationMs)) : null,
-    ]),
-    asked !== '' ? h('p', { className: 'dsr-split-turn__say is-user', key: 'ask' }, [h('span', { className: 'dsr-split-turn__who', key: 'w' }, '你'), h('span', { key: 'x' }, truncate(asked, 180))]) : null,
-    replied !== '' ? h('p', { className: 'dsr-split-turn__say', key: 'say' }, [h('span', { className: 'dsr-split-turn__who', key: 'w' }, 'AI'), h('span', { key: 'x' }, truncate(replied, 220))]) : (running ? h('p', { className: 'dsr-split-turn__say is-live', key: 'live' }, '正在生成回复…') : null),
-    Array.isArray(turn.changes) && turn.changes.length > 0 ? h('div', { className: 'dsr-split-turn__diff', key: 'diff' }, [
-      h('span', { className: 'dsr-split-turn__plus', key: 'p' }, '+' + (turn.diff ? turn.diff.added : 0)),
-      h('span', { className: 'dsr-split-turn__minus', key: 'm' }, '−' + (turn.diff ? turn.diff.removed : 0)),
-      h('span', { className: 'dsr-split-turn__files', key: 'f' }, (turn.diff ? turn.diff.files : turn.changes.length) + ' 个文件'),
-    ]) : null,
-  ]);
-}
-
-function wsErrorMessage(error) {
-  return error instanceof Error ? error.message : String(error || '未知错误');
-}
-
-/** Retain one Session for a split pane; released as soon as the pane unmounts. */
-function useSessionReference(controller, id) {
-  const [sessionState, setSessionState] = useState({ reference: null, error: '' });
-  useEffect(function () {
-    let reference = null;
-    let active = true;
-    const sessions = controller && (controller.sessions || (controller.ctx && controller.ctx.sessions));
-    if (!sessions || typeof sessions.retain !== 'function') {
-      setSessionState({ reference: null, error: '宿主没有暴露会话引用接口' });
-      return undefined;
-    }
-    try {
-      reference = sessions.retain(id, { source: 'sessionSplit' });
-    } catch (error) {
-      setSessionState({ reference: null, error: wsErrorMessage(error) });
-      return undefined;
-    }
-    setSessionState({ reference: reference, error: '' });
-    if (reference && reference.ready && typeof reference.ready.catch === 'function') {
-      reference.ready.catch(function (error) {
-        if (active) setSessionState({ reference: null, error: wsErrorMessage(error) });
-      });
-    }
-    return function () {
-      active = false;
-      try { reference.release(); } catch (error) { /* already released by the host */ }
-    };
-  }, [controller, id]);
-  return sessionState;
-}
-
-/** A broken conversation must not take the whole split board down with it. */
-class WsLiveBoundary extends React.Component {
-  constructor(props) {
-    super(props);
-    this.state = { error: '' };
-  }
-
-  static getDerivedStateFromError(error) {
-    return { error: wsErrorMessage(error) };
-  }
-
-  componentDidCatch(error) {
-    console.warn('[dsh-session-manager] split conversation failed:', error);
-  }
-
-  render() {
-    if (this.state.error !== '') {
-      return h('div', { className: 'dsr-split-pane__livefail' }, [
-        h(Icon, { name: 'warning', size: 14, key: 'i' }),
-        h('p', { key: 't' }, '这个会话的界面没有加载出来'),
-        h('code', { key: 'e' }, this.state.error),
-      ]);
-    }
-    return this.props.children;
-  }
-}
-
-/**
- * The real conversation, not a telemetry copy.
- *
- * A pane is the host's own conversation seat, rendered under an explicit
- * SessionProvider bound to one retained session: the same slot tree an ordinary
- * session renders, so the pane has that session's header, message stream, tool
- * cards, approvals and composer. The pane renders the seat's own
- * `main.conversation` child, which is the host's whole per-session view -
- * header, transcript, composer and all. That view also publishes the width its
- * chat column is allowed to use, so every pane wraps its text at a readable
- * measure no matter how narrow the pane gets; rendering pieces of it separately
- * would lose exactly that.
- */
-// Memoised so the board's clock never re-renders a live conversation subtree;
-// its session binding owns its own updates.
-const WsLiveConversation = React.memo(function WsLiveConversation(props) {
-  const sessionState = useSessionReference(props.controller, props.id);
-  if (sessionState.error !== '') {
-    return h('div', { className: 'dsr-split-pane__livefail' }, [
-      h(Icon, { name: 'warning', size: 14, key: 'i' }),
-      h('p', { key: 't' }, '这个会话没有打开'),
-      h('code', { key: 'e' }, sessionState.error),
-    ]);
-  }
-  if (!sessionState.reference) {
-    return h('div', { className: 'dsr-split-pane__loading' }, [
-      h('span', { className: 'dsr-split-pane__spinner', key: 's' }),
-      h('span', { key: 't' }, '正在连接会话…'),
-    ]);
-  }
-  return h(props.SessionProvider, { session: sessionState.reference }, h('div', { className: 'dsr-split-pane__slot' }, [
-    props.renderSlot('main.conversation', {}),
-  ]));
-});
-
-/**
- * One pane's clock. It owns its own second: the board does not re-render a
- * pane (or its live conversation) just to move a number forward.
- */
-function PaneClock(props) {
-  const base = Math.max(0, Number(props.ms) || 0);
-  const running = props.running === true;
-  const [extra, setExtra] = useState(0);
-  useEffect(function () {
-    setExtra(0);
-    if (!running) return undefined;
-    const anchored = Date.now();
-    const timer = setInterval(function () { setExtra(Date.now() - anchored); }, 1000);
-    return function () { clearInterval(timer); };
-  }, [base, running]);
-  const ms = base + extra;
-  if (ms <= 0) return null;
-  return h('span', { className: 'dsr-split-pane__clock', title: running ? '本轮已运行' : '本轮耗时' }, wsClock(ms));
-}
-
-// Keyboard navigation follows the actual rectangles, including stacked panes and
-// merged tracks. At most six bounds are read, only on a pane-shell key press.
-function adjacentSplitPane(current, key) {
-  const panes = Array.from(current.parentElement.querySelectorAll(':scope > [data-dsr-pane]'));
-  if (key === 'Home' || key === 'End') return key === 'Home' ? panes[0] : panes[panes.length - 1];
-  const horizontal = key === 'ArrowLeft' || key === 'ArrowRight';
-  const forward = key === 'ArrowRight' || key === 'ArrowDown';
-  const start = horizontal ? 'left' : 'top';
-  const end = horizontal ? 'right' : 'bottom';
-  const near = horizontal ? 'top' : 'left';
-  const far = horizontal ? 'bottom' : 'right';
-  const from = current.getBoundingClientRect();
-  let winner = null;
-  let score = Infinity;
-  for (const pane of panes) {
-    if (pane === current) continue;
-    const rect = pane.getBoundingClientRect();
-    const distance = forward ? rect[start] - from[end] : from[start] - rect[end];
-    if (distance < 0) continue;
-    const offset = Math.max(0, rect[near] - from[far], from[near] - rect[far]);
-    const rank = distance + offset * 2 + Math.abs(rect[near] - from[near]) / 100;
-    if (rank < score) { winner = pane; score = rank; }
-  }
-  return winner;
-}
-
-/** One monitored session: its chrome, its live status and its conversation. */
-const SplitPane = React.memo(function SplitPane(props) {
-  const controller = props.controller;
-  const entry = props.entry;
-  const id = props.id;
-  const focused = props.focused;
-  const solo = props.solo;
-  const paneRef = useRef(null);
-  const wasFocused = useRef(focused);
-  useEffect(function () {
-    // Moving focus between panes should be usable without a mouse. Only take
-    // the caret when the previous focus was empty or another composer; a click
-    // on a tool card must keep its own focus.
-    const active = typeof document !== 'undefined' ? document.activeElement : null;
-    const typing = active === null || active === undefined || active === document.body
-      || active.tagName === 'TEXTAREA' || active.isContentEditable === true;
-    // Never redirect a click or Tab already inside this pane (e.g. from
-    // the second editor to the first), or a caret that moved before the timer.
-    if (focused && !wasFocused.current && typing && paneRef.current && !paneRef.current.contains(active)) {
-      const timer = setTimeout(function () {
-        if (!paneRef.current || document.activeElement !== active) return;
-        const input = paneRef.current.querySelector('textarea, [contenteditable="true"]');
-        if (input && typeof input.focus === 'function') input.focus({ preventScroll: true });
-      }, 0);
-      wasFocused.current = true;
-      return function () { clearTimeout(timer); };
-    }
-    wasFocused.current = focused;
-    return undefined;
-  }, [focused]);
-  const turns = props.turns;
-  const live = props.live;
-  const canLive = live && typeof live.renderSlot === 'function' && typeof live.SessionProvider === 'function';
-  const fallbackFeed = h('div', { className: 'dsr-split-pane__feed', key: 'feed' }, turns.length === 0
-    ? h('div', { className: 'dsr-split-pane__empty', key: 'empty' }, [
-      h(Icon, { name: 'turn', size: 15, key: 'i' }),
-      h('p', { key: 't' }, entry.running === true ? '这一轮还没有记录到完整轮次，先看上面的实时动作。' : '还没有读到这个会话的轮次。'),
-      h('button', { type: 'button', className: 'dsr-ws-link', key: 'b', onClick: function (event) { event.stopPropagation(); controller.ensureRounds(id, { force: true }); } }, '重新读取'),
-    ])
-    : turns.slice(-4).reverse().map(function (turn) { return h(WsTurnPreview, { key: 'turn-' + turn.index, turn: turn }); }));
-  // A pane is the session area and nothing else: the host draws its own header,
-  // status bar and composer, so the board adds no frame of its own.
-  const shell = {
-    ref: paneRef,
-    'data-dsr-pane': id,
-    className: cx('dsr-split-pane', focused && 'is-focused', entry.running === true && 'is-running', props.base === true && 'is-base'),
-    'data-ring': entryRing(entry, { stallMs: props.stallMs }),
-    // Placed explicitly: the grid reserves a divider track between panes, so
-    // panes and dividers share one template that the reader can drag. A pane can
-    // also span two tracks, which is how one session gets more room than its
-    // neighbours without resizing the whole column.
-    style: {
-      gridColumn: String(props.column * 2 + 1) + ' / span ' + (Math.max(1, props.spanC || 1) * 2 - 1),
-      gridRow: String(props.row * 2 + 1) + ' / span ' + (Math.max(1, props.spanR || 1) * 2 - 1),
-    },
-    tabIndex: 0,
-    'aria-label': wsTitle(entry, id) + ' 的分屏',
-    'aria-current': focused ? 'true' : undefined,
-    'aria-keyshortcuts': 'ArrowLeft ArrowRight ArrowUp ArrowDown Home End Enter Escape',
-    'aria-description': '方向键切换窗格，Enter ' + (solo ? '恢复全部窗格' : '只看此窗格') + '，Esc 返回。',
-    onMouseDown: function () { if (!focused) controller.focusPane(id); },
-    // Clicking straight into a pane's composer must count as choosing that pane:
-    // typing here decides which session the next question goes to, and the
-    // dock's highlighted row has to follow it.
-    onInput: function () { if (!focused) controller.focusPane(id); },
-    onFocus: function (event) {
-      // Keyboard focus entering the shell or a child control should follow the
-      // same session as a click, but a host dialog rendered into a portal should not.
-      if (!focused && event.currentTarget.contains(event.target)) controller.focusPane(id);
-    },
-    onKeyDown: function (event) {
-      if (event.target !== event.currentTarget || event.defaultPrevented || event.isComposing
-        || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-      const key = event.key;
-      if (key === 'Enter' || key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        if (event.repeat) return;
-        if (key === 'Escape' && !solo) controller.hideSplit();
-        else controller.toggleSolo(id);
-      } else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(key)) {
-        event.preventDefault();
-        event.stopPropagation();
-        const next = adjacentSplitPane(event.currentTarget, key);
-        if (next) next.focus();
-      }
-    },
-  };
-    // The mount is what the board's own `[data-dsr-pane]` counts and what the
-    // grid tracks anchor to; it must also survive as the outer box around the
-    // article, which is why the article is the only thing inside it.
-  // A host that gave this seat its session-scoped child renders the real
-  // conversation. Any other host gets the turn list - but it cannot be handed
-  // to `article` as its child: a stray child would be parented into the host's
-  // own conversation and break its layout.
-  if (!canLive) {
-    return h('article', shell, h('div', { className: 'dsr-split-pane__body', key: 'body' }, fallbackFeed));
-  }
-  return h('div', { className: 'dsr-split-pane__mount' }, h('article', shell,
-    h(WsLiveBoundary, { key: 'live-boundary' }, h(WsLiveConversation, {
-      controller: controller,
-      id: id,
-      renderSlot: live.renderSlot,
-      SessionProvider: live.SessionProvider,
-    }))));
-}, function (a, b) {
-  return a.id === b.id && a.entry === b.entry && a.turns === b.turns
-    && a.focused === b.focused && a.live === b.live
-    && a.solo === b.solo
-    && a.column === b.column && a.row === b.row && a.spanC === b.spanC && a.spanR === b.spanR
-    && a.base === b.base && a.stallMs === b.stallMs;
-});
-
-/** How many columns of a readable width fit the board's track area right now. */
-function useBoardFit(columns) {
-  const [fit, setFit] = useState({ width: 0, rightInset: 0 });
-  // A callback ref, not a mount-time effect: an empty board renders no grid at
-  // all, so the node this has to watch appears and disappears with the panes.
-  const observerRef = useRef(null);
-  const ref = useCallback(function (node) {
-    const observer = observerRef.current;
-    if (observer !== null) {
-      observer.disconnect();
-      observerRef.current = null;
-    }
-    if (node === null || typeof ResizeObserver !== 'function') return;
-    const next = new ResizeObserver(function (entries) {
-      const width = Math.round(entries[0].contentRect.width);
-      // The host's right sidebar may already occupy most of the dock.
-      // Do not deduct that area twice when calculating readable columns.
-      const rightInset = Math.max(0, Math.round(window.innerWidth - node.getBoundingClientRect().right));
-      setFit(prev => prev.width === width && prev.rightInset === rightInset ? prev : { width, rightInset });
-    });
-    observerRef.current = next;
-    next.observe(node);
-  }, []);
-  useEffect(function () {
-    return function () {
-      if (observerRef.current !== null) {
-        observerRef.current.disconnect();
-        observerRef.current = null;
-      }
-    };
-  }, []);
-  // n columns need n - 1 dividers, not the maximum layout's divider count.
-  const count = Math.max(1, Math.floor((fit.width + SPLIT_DIVIDER_SIZE) / (SPLIT_MIN_COL + SPLIT_DIVIDER_SIZE)));
-  return { ref, columns: fit.width > 0 ? count : columns, rightInset: fit.rightInset };
-}
-
-/**
- * Keeps --dsr-sidebar-w and --dsr-center-left in sync with the host's columns.
- * Neither has a public token, so anything that parks itself at the conversation
- * area's left edge (the tab strip, the pin button) measures the real columns.
- */
-function useHostSidebarVar() {
-  useEffect(function () {
-    const root = typeof document !== 'undefined' ? document.documentElement : null;
-    if (root === null || typeof root.style.setProperty !== 'function') return undefined;
-    const pick = function (pattern) {
-      return typeof document.querySelector === 'function' ? document.querySelector('[class*="' + pattern + '"]') : null;
-    };
-    const sidebar = pick('sidebarCol');
-    const center = pick('centerCol');
-    const measure = function () {
-      const rect = sidebar === null ? null : sidebar.getBoundingClientRect();
-      const width = rect !== null && rect.width > 0 ? Math.round(rect.width) : 0;
-      root.style.setProperty('--dsr-sidebar-w', width + 'px');
-      const board = center === null ? null : center.getBoundingClientRect();
-      if (board !== null && board.left > 0) root.style.setProperty('--dsr-center-left', Math.round(board.left) + 'px');
-      else root.style.removeProperty('--dsr-center-left');
-      // A host that still paints its own conversation header above this column
-      // would have a pane cover it. The panes therefore start where an ordinary
-      // conversation starts, whatever the strip height happens to be.
-      if (board !== null && board.top > 0) root.style.setProperty('--dsr-center-top', Math.round(board.top) + 'px');
-      else root.style.removeProperty('--dsr-center-top');
-    };
-    measure();
-    let observer = null;
-    if (typeof ResizeObserver === 'function') {
-      try {
-        observer = new ResizeObserver(measure);
-        if (sidebar !== null) observer.observe(sidebar);
-        if (center !== null) observer.observe(center);
-      } catch (error) { observer = null; }
-    }
-    if (typeof window !== 'undefined') window.addEventListener('resize', measure);
-    return function () {
-      if (observer !== null) { try { observer.disconnect(); } catch (error) { /* already gone */ } }
-      if (typeof window !== 'undefined') window.removeEventListener('resize', measure);
-    };
-  }, []);
-}
-
-/** Narrow windows stack the panes: a 300px column cannot hold a conversation. */
-function useNarrowBoard() {
-  const read = function () {
-    return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? window.matchMedia('(max-width: 860px)').matches === true
-      : false;
-  };
-  const [narrow, setNarrow] = useState(read());
-  useEffect(function () {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
-    const query = window.matchMedia('(max-width: 860px)');
-    const onChange = function (event) { setNarrow(event.matches === true); };
-    if (typeof query.addEventListener === 'function') {
-      query.addEventListener('change', onChange);
-      return function () { query.removeEventListener('change', onChange); };
-    }
-    return undefined;
-  }, []);
-  return narrow;
-}
-
-/** The split board: several live sessions side by side, each fully usable. */
-function SplitWorkspace(props) {
-  const controller = props.controller;
-  const state = useRadar(controller);
-  const split = state.split || {};
-  const ids = Array.isArray(split.ids) ? split.ids : [];
-  useEffect(function () {
-    if (typeof controller.noteSplitView !== 'function') return undefined;
-    controller.noteSplitView(true);
-    return function () { controller.noteSplitView(false); };
-  }, [controller]);
-  // Diffs and round lists are derived once per snapshot, never once per second.
-  const panes = useMemo(function () {
-    const out = [];
-    for (const id of ids) {
-      const entry = wsEntry(state, id);
-      if (entry === null) continue;
-      const turns = wsTurnList(state, id);
-      out.push({ id: id, entry: entry, turns: turns });
-    }
-    return out;
-  }, [state.entries, state.archivedEntries, state.tree, ids.join('|')]);
-  const visible = split.solo !== '' && ids.includes(split.solo)
-    ? panes.filter(function (pane) { return pane.id === split.solo; })
-    : panes;
-  const columns = visible.length > 1 ? splitColumns(visible.length, Number(split.columns) || 0) : 1;
-  const narrow = useNarrowBoard();
-  // A column that cannot hold a readable conversation is not a column: when the
-  // board is narrower than its columns need, the panes stack instead of being
-  // squeezed to a sliver. Measured off the grid's own content box, so a dock
-  // that reserves room on the right is already accounted for.
-  const boardFit = useBoardFit(columns);
-  const boardColumns = narrow ? 1 : Math.max(1, Math.min(columns, boardFit.columns));
-  const pinned = Array.isArray(state.pinnedIds) ? state.pinnedIds : [];
-  // Moving focus moves the host's own conversation too. Every pane is a real
-  // session and carries its own composer, so focus alone would leave the input
-  // another key sends to pointing at whatever session the host still had
-  // selected. Handing the host the focused pane keeps typing - including a
-  // shortcut or a submission from a scrolled-away pane - in the same session,
-  // and makes the tab strip mark the pane you are writing into.
-  useEffect(function () {
-    const focused = split.focusId;
-    if (typeof focused !== 'string' || focused === '' || focused === state.currentId) return;
-    if (typeof controller.openSession !== 'function') return;
-    controller.openSession(focused);
-  }, [split.focusId, controller]);
-
-  // A board switched on from a shortcut has no focused pane yet; focusing the
-  // one the host is showing means the composer you land on is the composer a
-  // keystroke goes to without a click first.
-  useEffect(function () {
-    if (ids.length === 0) return;
-    const focusId = typeof split.focusId === 'string' ? split.focusId : '';
-    if (focusId !== '' && ids.includes(focusId)) return;
-    const first = typeof state.currentId === 'string' && ids.includes(state.currentId) ? state.currentId : ids[0];
-    if (typeof first === 'string' && typeof controller.focusPane === 'function') controller.focusPane(first);
-  }, [ids.join('|'), split.focusId, controller]);
-
-  if (ids.length === 0) {
-    return h('section', { className: 'dsr-split dsr-split--empty' }, [
-      h('div', { className: 'dsr-split-empty' }, [
-        h('span', { className: 'dsr-split-empty__glyph', key: 'g' }, h(Icon, { name: 'split', size: 26 })),
-        h('h1', { className: 'dsr-split-empty__title', key: 't' }, '还没有分屏'),
-        h('p', { className: 'dsr-split-empty__text', key: 'x' }, '6 个会话并排，每个窗格都是完整会话：可以接着对话、批准操作、看实时输出。'),
-        h('div', { className: 'dsr-split-empty__acts', key: 'a' }, [
-          h('button', { type: 'button', className: 'dsr-ws-primary', key: 'start', onClick: function () { controller.showSplit(); } }, pinned.length > 0 ? '用固定会话开始' : '从当前会话开始'),
-          h('button', { type: 'button', className: 'dsr-ws-ghost', key: 'back', onClick: function () { controller.hideSplit(); } }, '回到会话'),
-        ]),
-        pinned.length > 0 ? h('div', { className: 'dsr-split-empty__picks', key: 'picks' }, pinned.slice(0, 6).map(function (id) {
-          const entry = wsEntry(state, id);
-          if (entry === null) return null;
-          return h('button', {
-            type: 'button', key: id, className: 'dsr-split-empty__pick',
-            title: wsTitle(entry, id),
-            onClick: function () { controller.openSplit([id]); controller.showSplit(); },
-          }, [h('span', { className: 'dsr-split-empty__pickmark', key: 'm' }, wsMark(entry, id)), h('span', { key: 't' }, wsTitle(entry, id))]);
-        })) : null,
-      ]),
-    ]);
-  }
-
-  // ---- custom layout -------------------------------------------------------
-  // The grid is described by track ratios rather than pixels, so a resize, a
-  // reload or another pane count keeps the proportions the reader dragged. The
-  // in-flight drag lives in local state: the store is written once, on release,
-  // so a pointermove never re-publishes the whole radar.
-  // Per-pane size: {id: {c, r}} lets one session claim two columns or two rows.
-  const spans = split.spans !== null && typeof split.spans === 'object' ? split.spans : {};
-  const visibleIds = visible.map(pane => pane.id);
-  // A lone session on the final row can use the empty tracks. This is a view
-  // decision only: never rewrite a user's stored sizes or span preferences.
-  const fillLast = boardColumns > 1 && visibleIds.length > boardColumns && visibleIds.length % boardColumns === 1
-    && !Number(split.columns) && !visibleIds.some(id => spans[id]);
-  const layout = splitPaneLayout(visibleIds, boardColumns, fillLast
-    ? { [visibleIds[visibleIds.length - 1]]: { c: boardColumns, r: 1 } }
-    : spans);
-  const slotOf = function (id) {
-    return layout.panes.find(function (pane) { return pane.id === id; }) || { row: 0, col: 0, spanC: 1, spanR: 1 };
-  };
-  const rows = layout.rows;
-  const [dragLayout, setDragLayout] = useState(null);
-  const dividerDrag = useRef(null);
-  const colRatios = dragLayout !== null && dragLayout.axis === 'cols'
-    ? dragLayout.ratios
-    : normalizeSplitRatios(split.colRatios, boardColumns);
-  const rowRatios = dragLayout !== null && dragLayout.axis === 'rows'
-    ? dragLayout.ratios
-    : normalizeSplitRatios(split.rowRatios, rows);
-  const trackTemplate = function (ratios, minimum) {
-    return ratios.map(function (share) { return 'minmax(' + minimum + ', ' + share.toFixed(4) + 'fr)'; }).join(' ' + SPLIT_DIVIDER_SIZE + 'px ');
-  };
-  const startDivider = function (axis, index) {
-    return function (event) {
-      if (dividerDrag.current || (event.button !== undefined && event.button !== 0)) return;
-      const grid = event.currentTarget.closest('.dsr-split__grid');
-      if (grid === null) return;
-      // clientWidth/Height exclude scrollbars. Padding includes the dock's
-      // reservation and is not draggable track space. In a stacked, scrolling
-      // layout the tracks can be taller than the visible grid.
-      const style = getComputedStyle(grid);
-      const ratios = axis === 'cols' ? colRatios : rowRatios;
-      const size = axis === 'cols'
-        ? grid.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
-        : grid.scrollHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
-      const usable = Math.max(1, size - (ratios.length - 1) * SPLIT_DIVIDER_SIZE);
-      dividerDrag.current = { pointerId: event.pointerId, axis: axis, index: index, base: ratios, latest: ratios, moved: false, usable: usable, start: axis === 'cols' ? event.clientX : event.clientY };
-      try { event.currentTarget.setPointerCapture(event.pointerId); } catch (error) { /* best-effort */ }
-      event.preventDefault();
-    };
-  };
-  const moveDivider = function (event) {
-    const drag = dividerDrag.current;
-    if (drag === null || drag.pointerId !== event.pointerId) return;
-    const position = drag.axis === 'cols' ? event.clientX : event.clientY;
-    // Every frame is measured against the ratios the drag started from, so a
-    // long drag never accumulates rounding drift.
-    const ratios = resizeSplitRatios(drag.base, drag.base.length, drag.index, (position - drag.start) / drag.usable);
-    drag.latest = ratios;
-    drag.moved = true;
-    setDragLayout({ axis: drag.axis, ratios: ratios });
-  };
-  const endDivider = function (event) {
-    const drag = dividerDrag.current;
-    if (drag === null || drag.pointerId !== event.pointerId) return;
-    dividerDrag.current = null;
-    try { event.currentTarget.releasePointerCapture(event.pointerId); } catch (error) { /* best-effort */ }
-    setDragLayout(null);
-    // The last frame lives on the drag record: a state update may not have
-    // flushed yet when the pointer goes up within one frame.
-    if (!drag.moved || event.type === 'pointercancel' || event.type === 'lostpointercapture') return;
-    if (typeof controller.setSplitRatios === 'function') controller.setSplitRatios(drag.axis, drag.latest);
-  };
-  const dividerProps = function (axis, index, start, end) {
-    const extent = String(start * 2 + 1) + ' / ' + String(end * 2);
-    return {
-      key: 'divider-' + axis + '-' + index + '-' + start,
-      className: cx('dsr-split__divider', axis === 'rows' && 'is-h'),
-      role: 'separator',
-      tabIndex: 0,
-      'aria-label': axis === 'cols' ? '调整分屏列宽' : '调整分屏行高',
-      'aria-valuenow': Math.round((axis === 'cols' ? colRatios : rowRatios).slice(0, index + 1).reduce((sum, value) => sum + value, 0) * 100),
-      'aria-orientation': axis === 'cols' ? 'vertical' : 'horizontal',
-      title: (axis === 'cols' ? '拖动或按左右键调整列宽' : '拖动或按上下键调整行高') + '，双击或按 Enter 重置布局',
-      style: axis === 'cols'
-        ? { gridColumn: String(index * 2 + 2), gridRow: extent }
-        : { gridColumn: extent, gridRow: String(index * 2 + 2) },
-      onPointerDown: startDivider(axis, index),
-      onPointerMove: moveDivider,
-      onPointerUp: endDivider,
-      onPointerCancel: endDivider,
-      onLostPointerCapture: endDivider,
-      onDoubleClick: function () { if (typeof controller.resetSplitLayout === 'function') controller.resetSplitLayout(); },
-      onKeyDown: function (event) {
-        if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || event.defaultPrevented) return;
-        if (event.key === 'Enter' && typeof controller.resetSplitLayout === 'function') {
-          event.preventDefault();
-          controller.resetSplitLayout();
-          return;
-        }
-        const keys = axis === 'cols' ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown'];
-        if (!keys.includes(event.key)) return;
-        event.preventDefault();
-        const positive = event.key === keys[1];
-        const current = axis === 'cols' ? colRatios : rowRatios;
-        const next = resizeSplitRatios(current, current.length, index, (positive ? 1 : -1) * 0.04);
-        if (typeof controller.setSplitRatios === 'function') controller.setSplitRatios(axis, next);
-      },
-    };
-  };
-
-  // No board chrome at all: the panes are the session area and the dividers are
-  // the only thing added between them. Everything else lives in the dock's split
-  // tab, which is the one place management already had.
-  return h('section', { className: 'dsr-split' }, [
-    h('div', {
-      className: cx('dsr-split__grid', split.solo !== '' && 'is-solo', dragLayout !== null && 'is-resizing'),
-      key: 'grid',
-      // Divider tracks sit between the panes and carry the same 14px the gap
-      // used to, so the resting layout is unchanged; dragging one just moves
-      // share from one neighbouring track to the other.
-      style: {
-        '--dsr-track-cols': trackTemplate(colRatios, '0px'),
-        '--dsr-track-rows': trackTemplate(rowRatios, '300px'),
-        '--dsr-board-inset': boardFit.rightInset + 'px',
-      },
-      ref: boardFit.ref,
-    }, visible.map(function (pane, position) {
-      return h(SplitPane, {
-        key: 'pane-' + pane.id,
-        id: pane.id,
-        entry: pane.entry,
-        turns: pane.turns,
-        column: slotOf(pane.id).col,
-        row: slotOf(pane.id).row,
-        spanC: slotOf(pane.id).spanC,
-        spanR: slotOf(pane.id).spanR,
-        focused: split.focusId === pane.id,
-        solo: split.solo === pane.id,
-        base: pane.id === state.currentId,
-        stallMs: state.ringStallMs,
-        controller: controller,
-        live: props.live,
-      });
-    }), (function () {
-      // A merged pane covers only its section of a divider. Keep the rest
-      // draggable (e.g. two narrow panes above one wide one).
-      const dividers = [];
-      const segments = function (axis, count, length) {
-        const vertical = axis === 'cols';
-        for (let index = 0; index < count - 1; index += 1) {
-          let first = 0;
-          for (let at = 0; at <= length; at += 1) {
-            const covered = at === length || layout.panes.some(function (pane) {
-              const x = vertical ? index : at;
-              const y = vertical ? at : index;
-              return x >= pane.col && x + (vertical ? 1 : 0) < pane.col + pane.spanC
-                && y >= pane.row && y + (vertical ? 0 : 1) < pane.row + pane.spanR;
-            });
-            if (!covered) continue;
-            if (at > first) dividers.push(h('div', dividerProps(axis, index, first, at)));
-            first = at + 1;
-          }
-        }
-      };
-      segments('cols', boardColumns, rows);
-      segments('rows', rows, boardColumns);
-      return dividers;
-    })()),
-  ]);
-}
-
-/** The board's entry from inside a conversation: one icon beside the title. */
-function SplitEntryButton(props) {
-  const controller = props.controller;
-  const state = useRadar(controller);
-  const split = state.split || {};
-  const ids = Array.isArray(split.ids) ? split.ids : [];
-  const current = typeof state.currentId === 'string' ? state.currentId : '';
-  const open = split.view === true;
-  return h('button', {
-    type: 'button',
-    className: cx('dsr-splittoggle', open && 'is-active'),
-    'data-dsr-session-header': props.sessionId || current,
-    title: open ? '收起分屏监控' : '在分屏里同时看多个会话 · Alt+Shift+S',
-    'aria-label': open ? '收起分屏监控' : '打开分屏监控',
-    'aria-pressed': open ? 'true' : 'false',
-    onClick: function () {
-      if (open) {
-        controller.hideSplit();
-        return;
-      }
-      if (current !== '' && !ids.includes(current) && ids.length < WS_MAX_PANES) controller.addToSplit(current);
-      controller.showSplit();
-    },
-  }, h(Icon, { name: 'split', size: 15 }));
-}
-
 /* ---- quick open (Ctrl+F) -------------------------------------------------- */
 
 /** How many rows the palette renders; the footer reports the rest. */
@@ -2326,17 +1855,96 @@ function paletteScore(entry, needle, fields) {
   return total;
 }
 
+/** Function scopes typed after `@`: they filter sessions, not workspaces. */
+const PALETTE_FILTERS = [
+  { key: 'active', trigger: 'act', word: 'Act', label: '活跃会话', hint: '只看活跃会话（运行中、等你处理或待验收）' },
+  { key: 'pinned', trigger: 'pin', word: 'Pin', label: '固定会话', hint: '只看已固定的会话；拖动固定行可以调整顺序' },
+];
+
+/** `@Act` / `@Pin` (any casing) are filters; everything else is a workspace. */
+function paletteFilterOf(word) {
+  const needle = String(word === undefined || word === null ? '' : word).trim().toLowerCase();
+  if (needle === '') return '';
+  for (const item of PALETTE_FILTERS) {
+    if (item.trigger === needle) return item.key;
+  }
+  return '';
+}
+
+/** How a workspace name has to be written after `@` to stay a workspace. */
+function paletteScopeToken(name) {
+  const text = String(name === undefined || name === null ? '' : name).trim();
+  if (/\s/.test(text) || text.charAt(0) === '"' || paletteFilterOf(text) !== '') {
+    return '@"' + text.replace(/"/g, '') + '" ';
+  }
+  return '@' + text + ' ';
+}
+
 /**
- * `@工作区 关键词`: a leading scope, and the text that follows it. While the
- * scope is still being typed there is no space yet, which is what turns the
- * field into a workspace picker.
+ * `@工作区 关键词` or `@Act 关键词` / `@Pin 关键词`: a leading scope and the
+ * text after it. A bare trigger word is a session filter; a quoted scope
+ * (`@"Act" 关键词`) always names a workspace, so a workspace that shares a
+ * trigger's name stays reachable. While the scope is still being typed there
+ * is no space yet, which is what turns the field into a picker.
  */
 function paletteQueryOf(query) {
   const text = String(query === undefined || query === null ? '' : query).trim();
   if (text.charAt(0) !== '@') return { scope: '', typed: text.toLowerCase(), completing: false };
+  const rest = text.slice(1);
+  if (rest.charAt(0) === '"') {
+    const close = rest.indexOf('"', 1);
+    if (close < 0) return { scope: rest.slice(1).toLowerCase(), typed: '', completing: true, quoted: true };
+    const scope = rest.slice(1, close).trim().toLowerCase();
+    const after = rest.slice(close + 1).trim();
+    if (after === '') return { scope, typed: '', completing: true, quoted: true };
+    return { scope, typed: after.toLowerCase(), completing: false, quoted: true };
+  }
   const space = text.search(/\s/);
-  if (space < 0) return { scope: text.slice(1).toLowerCase(), typed: '', completing: true };
-  return { scope: text.slice(1, space).toLowerCase(), typed: text.slice(space + 1).trim().toLowerCase(), completing: false };
+  if (space < 0) {
+    const scope = rest.toLowerCase();
+    const filter = paletteFilterOf(scope);
+    return filter === '' ? { scope, typed: '', completing: true } : { scope, typed: '', completing: true, filter };
+  }
+  const scope = text.slice(1, space).toLowerCase();
+  const filter = paletteFilterOf(scope);
+  const base = { scope, typed: text.slice(space + 1).trim().toLowerCase(), completing: false };
+  if (filter !== '') base.filter = filter;
+  return base;
+}
+
+/**
+ * The `@` picker: function filters first, then workspaces that still hold
+ * sessions. Both are offered even when a workspace shares a trigger's name;
+ * picking the workspace completes to the quoted form so it stays a workspace.
+ */
+function paletteScopeSuggestions(parts, workspaces) {
+  const out = [];
+  if (!parts || parts.completing !== true) return out;
+  const typed = String(parts.scope || '').toLowerCase();
+  if (parts.quoted !== true) {
+    for (const item of PALETTE_FILTERS) {
+      if (fuzzyHit(typed, item.trigger) < 0) continue;
+      out.push({
+        kind: 'filter', key: 'filter-' + item.key, name: '@' + item.word, detail: item.label,
+        trigger: item.trigger, complete: '@' + item.word + ' ', title: item.hint + ' · Tab 补全',
+      });
+    }
+  }
+  const all = Array.isArray(workspaces) ? workspaces : [];
+  // Workspaces that share a trigger's name go right after the filters, so the
+  // eight-chip cap can never hide the one case where quoting matters most.
+  const ordered = all.filter(function (item) { return paletteFilterOf(item.name) !== ''; })
+    .concat(all.filter(function (item) { return paletteFilterOf(item.name) === ''; }));
+  for (const item of ordered) {
+    if (fuzzyHit(typed, item.name.toLowerCase()) < 0) continue;
+    const collides = paletteFilterOf(item.name) !== '';
+    out.push({
+      kind: 'workspace', key: 'workspace-' + item.name, name: item.name, detail: String(item.count),
+      complete: paletteScopeToken(item.name),
+      title: item.name + ' · ' + item.count + ' 个会话' + (collides ? ' · 与筛选词同名的工作区（按字面限定）' : '') + ' · Tab 补全',
+    });
+  }
+  return out.slice(0, 8);
 }
 
 /** Every workspace that still holds a session, busiest first. */
@@ -2361,27 +1969,105 @@ function paletteWhyHit(entry, typed) {
   return tokens.every(function (token) { return fuzzyHit(token, title) < 0; });
 }
 
-/** Every non-archived session the query matches, best first. */
-function paletteMatches(entries, query) {
+/**
+ * Every non-archived session the query matches, best first. `options.pinnedIds`
+ * is the reader's pin order, used when `@Pin` lists pinned sessions.
+ */
+function paletteMatches(entries, query, options) {
   const parts = paletteQueryOf(query);
-  const fields = parts.scope === '' ? PALETTE_FIELDS : PALETTE_SCOPED_FIELDS;
+  const filter = typeof parts.filter === 'string' ? parts.filter : '';
+  // A filter trigger is not a workspace scope; only an unfiltered scope names
+  // a workspace (a quoted scope stays a workspace even if it looks like one).
+  const workspaceScope = filter === '' ? parts.scope : '';
+  const fields = workspaceScope === '' ? PALETTE_FIELDS : PALETTE_SCOPED_FIELDS;
+  const pinnedIds = options && Array.isArray(options.pinnedIds) ? options.pinnedIds : null;
   const hits = [];
   for (const entry of Array.isArray(entries) ? entries : []) {
     if (entry === null || entry === undefined || entry.archived === true) continue;
+    if (filter === 'active' && !wsTabActive(entry)) continue;
+    if (filter === 'pinned' && entry.pinned !== true) continue;
     // A scope is a filter, not part of the words: it narrows to one workspace
     // (fuzzily, so "dsh" finds "dsh-dev") and the words then search inside it.
-    if (parts.scope !== '' && fuzzyHit(parts.scope, wsWorkspace(entry).toLowerCase()) < 0) continue;
+    if (workspaceScope !== '' && fuzzyHit(workspaceScope, wsWorkspace(entry).toLowerCase()) < 0) continue;
     const score = paletteScore(entry, parts.typed, fields);
     if (score < 0) continue;
     hits.push({ entry: entry, score: score });
   }
-  // Strong matches first, then the dock's own triage order: whoever waits on
-  // you, then whoever is working, then the recent tail.
   hits.sort(function (left, right) {
+    if (filter === 'pinned') {
+      // Pinned sessions keep the reader's own pin order (the tab order) when
+      // the text match is equally good.
+      if (left.score !== right.score) return left.score - right.score;
+      const leftAt = pinnedIds === null ? -1 : pinnedIds.indexOf(left.entry.id);
+      const rightAt = pinnedIds === null ? -1 : pinnedIds.indexOf(right.entry.id);
+      const leftRank = leftAt < 0 ? Number.MAX_SAFE_INTEGER : leftAt;
+      const rightRank = rightAt < 0 ? Number.MAX_SAFE_INTEGER : rightAt;
+      if (leftRank !== rightRank) return leftRank - rightRank;
+      return wsTriage(left.entry, right.entry);
+    }
+    // Active, non-subagent sessions come first even when a quiet title is a
+    // slightly closer text match; within each layer stronger matches win, then
+    // the dock's triage order (waiting on you, working, recent tail).
+    const leftActive = wsTabActive(left.entry) ? 0 : 1;
+    const rightActive = wsTabActive(right.entry) ? 0 : 1;
+    if (leftActive !== rightActive) return leftActive - rightActive;
     if (left.score !== right.score) return left.score - right.score;
     return wsTriage(left.entry, right.entry);
   });
   return hits.map(function (hit) { return hit.entry; });
+}
+
+/**
+ * `@workspace New <prompt>`: a create-session command rather than a search.
+ * The prompt keeps its original casing; only the command word is insensitive.
+ */
+function paletteNewCommandOf(query) {
+  const text = String(query === undefined || query === null ? '' : query).trim();
+  const match = /^@(?:"([^"]+)"|(\S+))\s+[Nn][Ee][Ww](?:\s+([\s\S]*))?$/.exec(text);
+  if (match === null) return null;
+  const quoted = match[1] !== undefined;
+  const raw = (quoted ? match[1] : match[2]).trim();
+  if (raw === '') return null;
+  // A bare @Act / @Pin is the session filter, not a workspace-create command.
+  // A workspace that happens to be called Act or Pin is reached as @"Act".
+  if (!quoted && paletteFilterOf(raw) !== '') return null;
+  return { scope: raw.toLowerCase(), prompt: String(match[3] || '').trim() };
+}
+
+/** Workspace choices known to the snapshot, including empty workspaces. */
+function paletteWorkspaceChoices(state) {
+  const out = [];
+  const seen = new Set();
+  for (const item of Array.isArray(state && state.workspaces) ? state.workspaces : []) {
+    if (item === null || item === undefined) continue;
+    const name = String(item.title || item.path || item.id || '').trim();
+    const id = String(item.id || item.path || name);
+    if (name === '' || seen.has(name)) continue;
+    seen.add(name);
+    out.push({ id: id, name: name, path: String(item.path || '') });
+  }
+  for (const item of paletteWorkspaces(Array.isArray(state && state.entries) ? state.entries : [])) {
+    if (seen.has(item.name)) continue;
+    seen.add(item.name);
+    out.push({ id: item.name, name: item.name, path: '' });
+  }
+  return out;
+}
+
+/** Resolve the palette's scoped workspace the same way the controller does. */
+function paletteWorkspaceChoice(state, scope) {
+  const needle = String(scope || '').trim().toLowerCase();
+  if (needle === '') return null;
+  const choices = paletteWorkspaceChoices(state);
+  const exact = choices.find(function (item) { return item.name.toLowerCase() === needle || item.id.toLowerCase() === needle; });
+  if (exact !== undefined) return exact;
+  let winner = null;
+  let best = Infinity;
+  for (const item of choices) {
+    const hit = fuzzyHit(needle, item.name.toLowerCase());
+    if (hit >= 0 && hit < best) { winner = item; best = hit; }
+  }
+  return winner;
 }
 
 /**
@@ -2397,43 +2083,54 @@ function SessionPalette(props) {
   const entries = Array.isArray(state.entries) ? state.entries : [];
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
+  const [dragId, setDragId] = useState('');
+  const [overId, setOverId] = useState('');
   const inputRef = useRef(null);
   const rowsRef = useRef(null);
-  const openRef = useRef(open);
-  openRef.current = open;
   const now = useWsNow(open, false);
   // Mounted globally for Ctrl+F: don't rank the entire roster while hidden.
   const parts = paletteQueryOf(query);
-  const rows = useMemo(function () { return open ? paletteMatches(entries, query) : []; }, [open, entries, query]);
+  const activeFilter = typeof parts.filter === 'string'
+    ? PALETTE_FILTERS.find(function (item) { return item.key === parts.filter; }) || null
+    : null;
+  const command = open ? paletteNewCommandOf(query) : null;
+  const commandTarget = command === null ? null : paletteWorkspaceChoice(state, command.scope);
+  const commandBusy = Boolean(state.ui && state.ui.paletteCreate && state.ui.paletteCreate.status === 'busy');
+  const commandError = command !== null && state.ui && state.ui.paletteCreate && state.ui.paletteCreate.status === 'error'
+    ? String(state.ui.paletteCreate.error || '') : '';
+  const paneId = state.ui && typeof state.ui.palettePaneId === 'string' && state.split && state.split.view === true
+    && Array.isArray(state.split.ids) && state.split.ids.includes(state.ui.palettePaneId) ? state.ui.palettePaneId : '';
+  const paneEntry = paneId === '' ? null : wsEntry(state, paneId);
+  const paneIndex = paneId === '' ? -1 : state.split.ids.indexOf(paneId);
+  const pinnedIds = Array.isArray(state.pinnedIds) ? state.pinnedIds : null;
+  const rows = useMemo(function () {
+    return open ? paletteMatches(entries, query, { pinnedIds: pinnedIds }) : [];
+  }, [open, entries, query, pinnedIds]);
   const suggest = open && parts.completing;
   const workspaces = useMemo(function () { return suggest ? paletteWorkspaces(entries) : []; }, [suggest, entries]);
-  // While `@…` is still being typed, the matching workspaces are offered above
-  // the rows; picking one completes the scope and the caret stays in the field.
-  const suggestions = parts.completing
-    ? workspaces.filter(function (item) { return fuzzyHit(parts.scope, item.name.toLowerCase()) >= 0; }).slice(0, 6)
-    : [];
+  // While `@…` is still being typed, the matching function filters and
+  // workspaces are offered above the rows; picking one completes the scope and
+  // the caret stays in the field.
+  const suggestions = parts.completing ? paletteScopeSuggestions(parts, workspaces) : [];
   const shown = rows.slice(0, PALETTE_MAX);
-  const active = Math.max(0, Math.min(Math.max(0, shown.length - 1), index));
-  // Ctrl+F (⌘F) is the gesture a reader already knows, and the browser hands it
-  // to the page, so the field owns it itself instead of depending on the host's
-  // shortcut registry — a bare primary binding is not a legal Web default there.
+  const commandOffset = command === null ? 0 : 1;
+  const optionCount = shown.length + commandOffset;
+  const active = Math.max(0, Math.min(Math.max(0, optionCount - 1), index));
+  const highlighted = command === null ? shown[Math.max(0, active)] : undefined;
+  const highlightedId = highlighted && typeof highlighted.id === 'string' ? highlighted.id : '';
+  // The host command resolves "pin current" through the controller, so the
+  // palette publishes the row under the keyboard cursor before a shortcut can
+  // reach it (↑↓, hover, filtering and the command row all move this target).
   useEffect(function () {
-    const onKey = function (event) {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
-      if (event.code !== 'KeyF') return;
-      // Swallowing it is the point: find-in-page is not what this app means.
-      event.preventDefault();
-      if (openRef.current) return;
-      if (typeof controller.openPalette === 'function') controller.openPalette();
-    };
-    window.addEventListener('keydown', onKey, true);
-    return function () { window.removeEventListener('keydown', onKey, true); };
-  }, [controller]);
+    if (typeof controller.setPaletteTarget === 'function') controller.setPaletteTarget(open ? highlightedId : '');
+  }, [open, highlightedId, controller]);
   // Opening starts a fresh search every time; closing throws it away.
   useEffect(function () {
     if (!open) {
       setQuery('');
       setIndex(0);
+      setDragId('');
+      setOverId('');
       return undefined;
     }
     const timer = setTimeout(function () {
@@ -2460,19 +2157,40 @@ function SessionPalette(props) {
   }, [open, active, query]);
   if (!open) return null;
   const pick = function (id) {
+    if (typeof controller.pickPaletteSession === 'function') { controller.pickPaletteSession(id); return; }
+    if (paneId !== '') {
+      controller.closePalette();
+      controller.setPaneSession(paneId, id);
+      return;
+    }
     controller.closePalette();
     controller.openSession(id);
   };
+  const createSession = function () {
+    if (command === null || command.prompt === '' || commandBusy) return;
+    if (commandTarget === null) return;
+    if (typeof controller.createPaletteSession === 'function') {
+      void controller.createPaletteSession(command.scope, command.prompt);
+    }
+  };
   const move = function (delta) {
-    const count = shown.length;
+    const count = optionCount;
     if (count === 0) return;
     setIndex((active + delta + count) % count);
   };
-  const complete = function (name) {
-    setQuery('@' + name + ' ');
+  const complete = function (suggestion) {
+    setQuery(suggestion.complete);
     setIndex(0);
   };
+  /** The pin shortcut toggles the highlighted row without closing the field. */
+  const togglePin = function (entry) {
+    if (entry === undefined || entry === null) return;
+    if (entry.origin === 'subagent') return;
+    if (typeof controller.togglePin === 'function') controller.togglePin(entry.id);
+  };
+  const pinShortcut = shortcutLabel(state, 'sessionRadar.pinCurrent');
   const onKey = function (event) {
+    if (event.defaultPrevented || event.isComposing) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       // The dock also closes on Esc; the palette is the surface on screen.
@@ -2480,22 +2198,37 @@ function SessionPalette(props) {
       controller.closePalette();
       return;
     }
-    // Tab takes the first workspace suggestion: type `@ds`, Tab, and the scope
-    // is closed off ready for a title.
+    // Tab takes the first suggestion: type `@ds`, Tab, and the workspace scope
+    // is closed off ready for a title. `@` alone offers the active filter first.
     if (event.key === 'Tab' && suggestions.length > 0) {
       event.preventDefault();
-      complete(suggestions[0].name);
+      complete(suggestions[0]);
+      return;
+    }
+    if (shortcutMatchesEvent(state, 'sessionRadar.pinCurrent', event)) {
+      event.preventDefault();
+      const entry = shown[active - commandOffset];
+      if (entry !== undefined) togglePin(entry);
       return;
     }
     if (event.key === 'ArrowDown') { event.preventDefault(); move(1); return; }
     if (event.key === 'ArrowUp') { event.preventDefault(); move(-1); return; }
     if (event.key === 'Enter') {
       event.preventDefault();
-      const entry = shown[active];
+      if (command !== null && active === 0) { createSession(); return; }
+      const entry = shown[active - commandOffset];
       if (entry !== undefined) pick(entry.id);
     }
   };
-  const emptyText = parts.completing && parts.scope !== ''
+  const emptyText = command !== null
+    ? commandTarget === null ? '没有匹配「@' + command.scope + '」的工作区。'
+      : command.prompt === '' ? '在「' + commandTarget.name + '」新建会话：在 New 后输入第一句提示词，按 Enter 创建。'
+        : '按 Enter 在「' + commandTarget.name + '」创建会话并发送第一句提示词。'
+    : activeFilter !== null
+      ? (parts.typed !== ''
+        ? '没有匹配「' + parts.typed + '」的' + activeFilter.label + '。'
+        : '没有' + activeFilter.label + '。')
+    : parts.completing && parts.scope !== ''
     ? '没有匹配「@' + parts.scope + '」的工作区。'
     : parts.scope !== ''
       ? '工作区「' + parts.scope + '」里没有匹配的会话。'
@@ -2509,71 +2242,177 @@ function SessionPalette(props) {
         h(Icon, { name: 'search', size: 13, key: 'icon' }),
         h('input', {
           ref: inputRef, key: 'input', type: 'text', value: query, autoComplete: 'off', spellCheck: false,
-          placeholder: '搜索会话 · @工作区 只搜一个工作区', 'aria-label': '搜索未归档的会话，@ 开头按工作区筛选',
+          placeholder: paneId !== ''
+            ? '搜索并替换第 ' + (paneIndex + 1) + ' 格 · @Act 活跃 · @Pin 固定'
+            : '搜索会话 · @Act 活跃 · @Pin 固定 · @工作区 限定',
+          'aria-label': paneId !== '' ? '搜索会话并替换当前聚焦的分屏窗格，@Act 只看活跃，@Pin 只看固定' : '搜索未归档的会话，@Act 只看活跃，@Pin 只看固定，@ 开头按工作区筛选',
           onChange: function (event) { setQuery(event.target.value); setIndex(0); },
           onKeyDown: onKey,
         }),
         h('kbd', { className: 'dsr-palette__hint', key: 'esc' }, 'Esc'),
       ]),
-      suggestions.length > 0 ? h('div', { className: 'dsr-palette__scopes', key: 'scopes', role: 'group', 'aria-label': '工作区' }, [
-        h('span', { className: 'dsr-palette__scopeslabel', key: 'label' }, '工作区'),
+      paneId !== '' ? h('div', { className: 'dsr-palette__target', key: 'target', role: 'status' }, [
+        h(Icon, { name: 'split', size: 11, key: 'i' }),
+        h('span', { key: 't' }, '替换第 ' + (paneIndex + 1) + ' 格 · ' + wsTitle(paneEntry, paneId)),
+      ]) : null,
+      suggestions.length > 0 ? h('div', { className: 'dsr-palette__scopes', key: 'scopes', role: 'group', 'aria-label': '筛选与工作区' }, [
+        h('span', { className: 'dsr-palette__scopeslabel', key: 'label' }, '筛选'),
         suggestions.map(function (item) {
           return h('button', {
-            type: 'button', key: 'scope-' + item.name, className: 'dsr-palette__scope',
-            title: item.name + ' · ' + item.count + ' 个会话 · Tab 补全',
+            type: 'button', key: 'scope-' + item.key, className: 'dsr-palette__scope',
+            'data-scope-kind': item.kind, 'data-scope-key': item.key,
+            title: item.title,
             // Keep the caret in the field: the click is a completion, not a move.
             onMouseDown: function (event) { event.preventDefault(); },
-            onClick: function () { complete(item.name); },
+            onClick: function () { complete(item); },
           }, [
             h('span', { className: 'dsr-palette__scopename', key: 'n' }, item.name),
-            h('span', { className: 'dsr-palette__scopecount', key: 'c' }, String(item.count)),
+            h('span', { className: 'dsr-palette__scopecount', key: 'c' }, item.detail),
           ]);
         }),
       ]) : null,
-      h('div', { className: 'dsr-palette__list', key: 'list', ref: rowsRef, role: 'listbox', 'aria-label': '匹配的会话' }, shown.length === 0
-        ? h('p', { className: 'dsr-palette__empty', key: 'empty' }, emptyText)
-        : shown.map(function (entry, position) {
-          const selected = position === active;
-          // When the words only hit the session's current action or state, show
-          // that instead of the workspace — otherwise the row gives no clue why
-          // it matched at all.
-          const actionHit = paletteWhyHit(entry, parts.typed);
-          const meta = actionHit
-            ? [wsStatus(entry), wsAction(entry)]
-            : [wsWorkspace(entry), wsStatus(entry), wsAgo(entry.updatedAt, now)];
+      h('div', { className: 'dsr-palette__list', key: 'list', ref: rowsRef, role: 'listbox', 'aria-label': command !== null ? '新建会话' : '匹配的会话' }, [
+        command !== null ? (function () {
+          const selected = active === 0;
+          const ready = commandTarget !== null && command.prompt !== '' && !commandBusy;
+          const workspaceName = commandTarget === null ? command.scope : commandTarget.name;
           return h('button', {
-            type: 'button', key: 'row-' + entry.id, role: 'option',
-            className: cx('dsr-palette__row', selected && 'is-active'),
+            type: 'button', key: 'command-new', role: 'option',
+            className: cx('dsr-palette__row', 'dsr-palette__new', selected && 'is-active', commandBusy && 'is-busy', !ready && 'is-disabled'),
             'aria-selected': selected ? 'true' : 'false',
+            'aria-disabled': ready ? undefined : 'true',
             'data-active': selected ? 'true' : 'false',
-            'data-session': entry.id,
-            'data-ring': wsRing(entry),
-            title: wsTitle(entry, entry.id) + ' · ' + wsStatus(entry),
-            onPointerEnter: function () { setIndex(position); },
-            onClick: function () { pick(entry.id); },
+            'data-command': 'new',
+            'data-workspace': commandTarget === null ? '' : commandTarget.id,
+            title: commandTarget === null ? '找不到工作区「' + command.scope + '」'
+              : commandBusy ? '正在创建会话并发送第一句提示词…'
+                : ready ? '按 Enter 在「' + workspaceName + '」新建会话，并把输入作为第一句提示词发送'
+                  : '在「' + workspaceName + '」新建会话：先输入第一句提示词',
+            onPointerEnter: function () { setIndex(0); },
+            onClick: createSession,
           }, [
-            h('span', { className: 'dsr-palette__mark', key: 'mark', 'data-tone': wsTone(entry) }, wsMark(entry, entry.id)),
+            h('span', { className: cx('dsr-palette__mark', 'dsr-palette__newmark'), key: 'mark', 'data-tone': 'new' }, h(Icon, { name: commandBusy ? 'refresh' : 'plus', size: 12 })),
             h('span', { className: 'dsr-palette__body', key: 'body' }, [
               h('span', { className: 'dsr-palette__title', key: 'title' }, [
-                h('span', { key: 't' }, wsTitle(entry, entry.id)),
-                entry.pinned === true ? h('span', { className: 'dsr-palette__tag', key: 'pin', title: '已固定在标签栏' }, h(Icon, { name: 'pin-filled', size: 8 })) : null,
-                entry.id === state.currentId ? h('span', { className: 'dsr-palette__tag is-current', key: 'cur' }, '当前') : null,
+                h('span', { key: 't' }, commandTarget === null ? '找不到工作区「' + command.scope + '」' : '在 ' + workspaceName + ' 新建会话'),
               ]),
-              h('span', { className: 'dsr-palette__meta', key: 'meta' }, meta.filter(Boolean).join(' · ')),
+              h('span', { className: 'dsr-palette__meta', key: 'meta' }, commandBusy
+                ? '正在创建工作区会话并发送提示词…'
+                : commandError !== '' ? commandError
+                  : command.prompt === '' ? '在 New 后输入第一句提示词'
+                    : '第一句：' + command.prompt),
             ]),
-            h('span', { className: 'dsr-palette__enter', key: 'enter', 'aria-hidden': 'true' }, selected ? '↵' : ''),
+            h('span', { className: 'dsr-palette__enter', key: 'enter', 'aria-hidden': 'true' }, commandBusy ? '…' : ready && selected ? '↵' : ''),
           ]);
-        })),
+        })() : null,
+        shown.length === 0 && (command === null || commandTarget === null || command.prompt === '')
+          ? h('p', { className: 'dsr-palette__empty', key: 'empty' }, emptyText)
+          : shown.map(function (entry, position) {
+            const optionIndex = position + commandOffset;
+            const selected = optionIndex === active;
+            const hot = wsTabActive(entry);
+            const pinned = entry.pinned === true;
+            const dragging = dragId === entry.id;
+            const over = overId === entry.id && dragId !== '' && dragId !== entry.id;
+            // When the words only hit the session's current action or state, show
+            // that instead of the workspace — otherwise the row gives no clue why
+            // it matched at all.
+            const actionHit = paletteWhyHit(entry, parts.typed);
+            const meta = actionHit
+              ? [wsStatus(entry), wsAction(entry)]
+              : [wsWorkspace(entry), wsStatus(entry), wsAgo(entry.updatedAt, now)];
+            return h('button', {
+              type: 'button', key: 'row-' + entry.id, role: 'option',
+              className: cx('dsr-palette__row', selected && 'is-active', hot && 'is-live', pinned && 'is-pinned', dragging && 'is-dragging', over && 'is-over'),
+              'aria-selected': selected ? 'true' : 'false',
+              'aria-grabbed': pinned ? (dragging ? 'true' : 'false') : undefined,
+              draggable: pinned,
+              'data-active': selected ? 'true' : 'false',
+              'data-session': entry.id,
+              'data-active-session': hot ? 'true' : 'false',
+              'data-pinned': pinned ? 'true' : 'false',
+              'data-ring': wsRing(entry),
+              title: wsTitle(entry, entry.id) + ' · ' + wsStatus(entry) + (hot ? ' · 活跃会话' : '') + (pinned ? ' · 拖动调整固定顺序' : ''),
+              onDragStart: function (event) {
+                if (!pinned) return;
+                setDragId(entry.id);
+                try {
+                  event.dataTransfer.effectAllowed = 'move';
+                  event.dataTransfer.setData('text/plain', 'dsr-session:' + entry.id);
+                } catch (error) { /* older webview */ }
+              },
+              onDragEnd: function () {
+                setDragId('');
+                setOverId('');
+                // Dragging a button may move focus off the field; hand it back so
+                // the next arrow / Alt+P keystroke still reaches the palette.
+                const node = inputRef.current;
+                if (node !== null && node !== undefined && typeof node.focus === 'function') {
+                  setTimeout(function () { node.focus(); }, 0);
+                }
+              },
+              onDragOver: function (event) {
+                // Only pinned rows are reorderable; an unpinned row is not a slot.
+                if (!pinned || dragId === '' || dragId === entry.id) return;
+                event.preventDefault();
+                try { event.dataTransfer.dropEffect = 'move'; } catch (error) { /* no-op */ }
+                if (overId !== entry.id) setOverId(entry.id);
+              },
+              onDragLeave: function () { if (overId === entry.id) setOverId(''); },
+              onDrop: function (event) {
+                if (!pinned) return;
+                event.preventDefault();
+                if (dragId !== '' && dragId !== entry.id && typeof controller.reorderPinOnto === 'function') {
+                  controller.reorderPinOnto(dragId, entry.id);
+                }
+                setDragId('');
+                setOverId('');
+                const node = inputRef.current;
+                if (node !== null && node !== undefined && typeof node.focus === 'function') {
+                  setTimeout(function () { node.focus(); }, 0);
+                }
+              },
+              onPointerEnter: function () { setIndex(optionIndex); },
+              onClick: function () { pick(entry.id); },
+            }, [
+              pinned ? h('span', { className: 'dsr-palette__grip', key: 'grip', title: '拖动调整固定顺序', 'aria-hidden': 'true' }, h(Icon, { name: 'menu', size: 9 })) : null,
+              h('span', { className: 'dsr-palette__mark', key: 'mark', 'data-tone': wsTone(entry) }, wsMark(entry, entry.id)),
+              h('span', { className: 'dsr-palette__body', key: 'body' }, [
+                h('span', { className: 'dsr-palette__title', key: 'title' }, [
+                  h('span', { key: 't' }, wsTitle(entry, entry.id)),
+                  hot ? h('span', { className: 'dsr-palette__livedot', key: 'live', title: '活跃会话', 'aria-label': '活跃会话' }) : null,
+                  entry.pinned === true ? h('span', { className: 'dsr-palette__tag', key: 'pin', title: '已置顶' }, h(Icon, { name: 'pin-filled', size: 8 })) : null,
+                  entry.id === state.currentId ? h('span', { className: 'dsr-palette__tag is-current', key: 'cur' }, '当前') : null,
+                ]),
+                h('span', { className: 'dsr-palette__meta', key: 'meta' }, meta.filter(Boolean).join(' · ')),
+              ]),
+              h('span', { className: 'dsr-palette__enter', key: 'enter', 'aria-hidden': 'true' }, selected ? (paneId !== '' ? '替换' : '↵') : ''),
+            ]);
+          }),
+      ]),
       h('footer', { className: 'dsr-palette__foot', key: 'foot' }, [
-        h('span', { className: 'dsr-palette__footleft', key: 'left' }, [
-          parts.scope !== '' ? h('span', { className: 'dsr-palette__footscope', key: 'scope', title: '只在这个工作区里搜' }, '@' + parts.scope) : null,
+        h('span', { className: 'dsr-palette__footleft', key: 'left' }, command !== null ? [
+          h('span', { className: 'dsr-palette__footscope', key: 'scope', title: '目标工作区' }, '@' + command.scope),
+          h('span', { key: 'count' }, commandBusy ? '正在新建会话…' : commandTarget === null ? '找不到工作区' : command.prompt === '' ? '等待输入第一句提示词' : 'Enter 新建并发送第一句'),
+        ] : [
+          activeFilter !== null
+            ? h('span', { className: 'dsr-palette__footscope', key: 'scope', 'data-filter': activeFilter.key, title: activeFilter.hint + '（@' + activeFilter.word + '）' }, '@' + activeFilter.word + ' · ' + activeFilter.label)
+            : parts.scope !== ''
+              ? h('span', { className: 'dsr-palette__footscope', key: 'scope', title: parts.quoted ? '只在同名工作区里搜（按字面限定）' : '只在这个工作区里搜' }, parts.quoted ? '@"' + parts.scope + '"' : '@' + parts.scope)
+              : null,
           h('span', { key: 'count' }, rows.length === 0
             ? '0 个匹配'
             : rows.length > shown.length ? rows.length + ' 个匹配 · 显示前 ' + shown.length + ' 个' : rows.length + ' 个匹配'),
         ]),
-        h('span', { className: 'dsr-palette__keys', key: 'keys' }, [
+        h('span', { className: 'dsr-palette__keys', key: 'keys' }, command !== null ? [
+          h('kbd', { key: 'a' }, '↑↓'), ' 选择 · ', h('kbd', { key: 'b' }, 'Enter'), ' 新建 · ', h('kbd', { key: 'c' }, 'Esc'), ' 关闭',
+        ] : [
           suggestions.length > 0 ? h(Fragment, { key: 'tab' }, [h('kbd', { key: 'tabk' }, 'Tab'), ' 补全 · ']) : null,
-          h('kbd', { key: 'a' }, '↑↓'), ' 选择 · ', h('kbd', { key: 'b' }, 'Enter'), ' 打开 · ', h('kbd', { key: 'c' }, 'Esc'), ' 关闭',
+          h('kbd', { key: 'a' }, '↑↓'), ' 选择 · ', h('kbd', { key: 'b' }, 'Enter'), paneId !== '' ? ' 替换窗格 · ' : ' 打开 · ',
+          pinShortcut !== '' ? h(Fragment, { key: 'pink' }, [
+            h('kbd', { key: 'k' }, pinShortcut), ' ' + (highlighted !== undefined && highlighted.pinned === true ? '取消固定' : '固定') + ' · ',
+          ]) : null,
+          h('kbd', { key: 'c' }, 'Esc'), ' 关闭',
         ]),
       ]),
     ]),
@@ -2603,7 +2442,7 @@ function SplitSettings(props) {
   return h('div', { className: 'dsr-ws-settings' }, [
     h('span', { className: 'dsr-ws-group__title', key: 't' }, [h(Icon, { name: 'dock', size: 12, key: 'i' }), h('span', { key: 'x' }, '会话窗口')]),
     h(WsSettingRow, {
-      key: 'tabbar', icon: 'split', title: '顶部标签栏', sub: '固定会话排成浏览器标签',
+      key: 'tabbar', icon: 'split', title: '顶部标签栏', sub: '一栏切换置顶 / 活跃会话，子代理不上栏',
       children: h(WsSwitch, { checked: prefs.tabBar !== false, onChange: function (on) { controller.setPref('tabBar', on); } }),
     }),
     h(WsSettingRow, {
@@ -2619,10 +2458,28 @@ function SplitSettings(props) {
       }),
     }),
     h(WsSettingRow, {
-      key: 'cols', icon: 'columns', title: '分屏列数', sub: '新分栏开在当前会话右边',
+      key: 'defaultPanes', icon: 'split', title: '默认窗格数', sub: '新开分屏时默认只分 3 个，最多 3 个原生会话',
+      children: h(WsSegmented, {
+        label: '默认窗格数', value: Number(prefs.defaultSplitPanes) || 3,
+        options: [{ value: 1, label: '1', title: '单个会话' }, { value: 2, label: '2', title: '两个会话' }, { value: 3, label: '3', title: '三个会话' }],
+        onChange: function (value) { controller.setPref('defaultSplitPanes', value); },
+      }),
+    }),
+    h(WsSettingRow, {
+      key: 'defaultPreset', icon: 'wide', title: '默认布局', sub: '下次新建分屏时使用，可先选内置或已保存的布局',
+      children: h('select', {
+        className: 'dsr-ws-select', 'aria-label': '默认布局',
+        value: typeof prefs.defaultSplitPreset === 'string' && prefs.defaultSplitPreset !== '' ? prefs.defaultSplitPreset : 'builtin-three',
+        onChange: function (event) { controller.setPref('defaultSplitPreset', event.target.value); },
+      }, (Array.isArray(split.presets) && split.presets.length > 0 ? split.presets : SPLIT_PRESET_BUILTIN).map(function (preset) {
+        return h('option', { key: preset.id, value: preset.id }, preset.name);
+      })),
+    }),
+    h(WsSettingRow, {
+      key: 'cols', icon: 'columns', title: '分屏列数', sub: '当前分屏的列数；默认布局会在新开分屏时重新套用',
       children: h(WsSegmented, {
         label: '分屏列数', value: Number(prefs.splitColumns) || 0,
-        options: [{ value: 0, label: '自动' }, { value: 2, label: '2' }, { value: 3, label: '3' }],
+        options: [{ value: 0, label: '自动' }, { value: 1, label: '1' }, { value: 2, label: '2' }, { value: 3, label: '3' }],
         onChange: function (value) { controller.setSplitColumns(value); },
       }),
     }),
@@ -2647,11 +2504,30 @@ function SplitSettings(props) {
         onClick: function () { controller.showSplit(); },
       }, [h(Icon, { name: 'arrow-right', size: 10, key: 'i' })]),
     }),
-    h('p', { className: 'dsr-ws-keys', key: 'keys' }, [
-      h('span', { className: 'dsr-ws-keys__group', key: 'a' }, [h('kbd', { key: 'k' }, 'Alt'), '+', h('kbd', { key: 'n' }, '1–6'), h('span', { key: 't' }, '聚焦')]),
-      h('span', { className: 'dsr-ws-keys__group', key: 'b' }, [h('kbd', { key: 'k' }, 'Alt'), '+', h('kbd', { key: 'n' }, '[ ]'), h('span', { key: 't' }, '切换')]),
-      h('span', { className: 'dsr-ws-keys__group', key: 'c' }, [h('kbd', { key: 'k' }, 'Alt'), '+', h('kbd', { key: 'n' }, '⇧S'), h('span', { key: 't' }, '分屏')]),
-    ]),
+    h('div', { className: 'dsr-ws-keys', key: 'keys' }, (function () {
+      const state = props.state || {};
+      const groups = [
+        { key: 'palette', label: '搜索会话', ids: ['sessionRadar.palette'] },
+        { key: 'toggle', label: '会话管理器', ids: ['sessionRadar.toggle'] },
+        { key: 'split', label: '分屏', ids: ['sessionRadar.split'] },
+        { key: 'tree', label: '会话树', ids: ['sessionRadar.treePopup'] },
+        { key: 'pin', label: '固定 / 取消固定', ids: ['sessionRadar.pinCurrent'] },
+        { key: 'cycle', label: '切换固定会话', ids: ['sessionRadar.pinnedPrev', 'sessionRadar.pinnedNext'] },
+        { key: 'tabMode', label: '置顶 / 活跃', ids: ['sessionRadar.tabMode'] },
+        { key: 'panes', label: '聚焦窗格', ids: ['sessionRadar.pane1', 'sessionRadar.pane2', 'sessionRadar.pane3'] },
+      ];
+      const out = [];
+      for (const group of groups) {
+        const labels = group.ids.map(function (id) { return shortcutLabel(state, id); }).filter(Boolean);
+        if (labels.length === 0) continue;
+        out.push(h('span', { className: 'dsr-ws-keys__group', key: group.key }, [
+          h('kbd', { key: 'k' }, labels.join(' / ')),
+          h('span', { key: 't' }, group.label),
+        ]));
+      }
+      out.push(h('p', { className: 'dsr-ws-hint', key: 'hint' }, '快捷键可在 DSH 的快捷键设置里自定义；这里显示当前生效的键位。'));
+      return out;
+    })()),
   ]);
 }
 

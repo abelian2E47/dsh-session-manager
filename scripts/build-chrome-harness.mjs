@@ -15,10 +15,11 @@ const read = rel => fs.readFileSync(path.join(root, rel), 'utf8');
 const styles = await import(pathToFileURL(path.join(root, 'src/styles.mjs')).href + '?t=' + Date.now());
 const workspace = await import(pathToFileURL(path.join(root, 'src/workspace-css.mjs')).href + '?t=' + Date.now());
 const workflow = await import(pathToFileURL(path.join(root, 'src/workflow-css.mjs')).href + '?t=' + Date.now());
+const split = await import(pathToFileURL(path.join(root, 'src/split-css.mjs')).href + '?t=' + Date.now());
 const js = read('test/chrome-harness.js').replace('__STATE__', () => read('test/visual-state.json'));
 const html = read('test/visual-harness.template.html')
   .replace('__TOKENS__', () => read('test/visual-tokens.css'))
-  .replace('__RADAR_CSS__', () => styles.RADAR_CSS + '\n' + workspace.WORKSPACE_CSS + '\n' + workflow.WORKFLOW_CSS)
+  .replace('__RADAR_CSS__', () => styles.RADAR_CSS + '\n' + workspace.WORKSPACE_CSS + '\n' + split.SPLIT_CSS + '\n' + workflow.WORKFLOW_CSS)
   .replace('__HARNESS_CSS__', () => read('test/visual-harness.css') + read('test/chrome-harness.css'))
   .replace('__SCRIPT__', () => js);
 

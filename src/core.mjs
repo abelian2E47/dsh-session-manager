@@ -1390,7 +1390,7 @@ function bucketIndexAt(buckets, time) {
 function activityDeltaFor(map, index) {
   let entry = map.get(index);
   if (entry === undefined) {
-    entry = { tokens: 0, sessions: new Map(), models: {}, modelTokens: {} };
+    entry = { tokens: 0, durationMs: 0, sessions: new Map(), models: {}, modelTokens: {}, spans: [] };
     map.set(index, entry);
   }
   return entry;
@@ -1399,7 +1399,7 @@ function activityDeltaFor(map, index) {
 function activitySessionDeltaFor(entry, id) {
   let session = entry.sessions.get(id);
   if (session === undefined) {
-    session = { title: '', tokens: 0, models: {}, modelTokens: {} };
+    session = { title: '', tokens: 0, durationMs: 0, models: {}, modelTokens: {}, spans: [] };
     entry.sessions.set(id, session);
   }
   return session;
@@ -1408,15 +1408,26 @@ function activitySessionDeltaFor(entry, id) {
 /**
  * Turns are credited to the bucket their start fell in, which is wrong for a
  * turn that ran across midnight or past the edge of the picked window: the
- * whole spend shows up on one side. Here each turn's tokens are spread over
- * the buckets its wall-clock span covers, and the part that happened outside
- * the window is dropped, so the page reports "what was spent inside the range"
- * rather than "what the session spent in total".
+ * whole spend shows up on one side. Here each turn's tokens, model tokens and
+ * running time are spread over the buckets its wall-clock span covers, and the
+ * part that happened outside the window is dropped, so the page reports "what
+ * was spent inside the range" rather than "what the session spent in total".
+ *
+ * The window can be narrower than the bucket grid (a custom range that starts
+ * mid-week and is grouped by week), so the overlap is clipped to both. Only a
+ * turn whose start day was actually folded into these buckets is taken back
+ * from its origin bucket; one that started before the window was never
+ * credited there in the first place.
  *
  * Returns true when at least one turn needed correction.
  */
-function spreadTurnTokens(buckets, turns, scope = null) {
+function spreadTurnTokens(buckets, turns, scope = null, windowStart = null, windowEnd = null) {
   if (buckets.length === 0 || !isRecord(turns)) return false;
+  const firstStart = buckets[0].start;
+  const lastEnd = buckets[buckets.length - 1].end;
+  const lower = windowStart !== null && Number.isFinite(Number(windowStart)) ? Math.max(firstStart, Number(windowStart)) : firstStart;
+  const upper = windowEnd !== null && Number.isFinite(Number(windowEnd)) ? Math.min(lastEnd, Number(windowEnd)) : lastEnd;
+  if (!(upper > lower)) return false;
   const delta = new Map();
   let touched = false;
   for (const state of Object.values(turns)) {
@@ -1426,30 +1437,37 @@ function spreadTurnTokens(buckets, turns, scope = null) {
     if (scope instanceof Set && !scope.has(id)) continue;
     const total = Math.max(0, Number(state.tokens) || 0);
     const modelTokens = isRecord(state.modelTokens) ? state.modelTokens : {};
-    const modelTotal = sumModelTokens(modelTokens);
-    if (total <= 0 && modelTotal <= 0) continue;
     const start = Math.max(0, Number(state.startedAt) || 0);
     if (start <= 0) continue;
     const length = Math.max(0, Number(state.durationMs) || 0);
+    // Without a duration there is no time axis to spread along; the ledger's
+    // start-bucket credit (if any) already is the whole answer.
     if (length <= 0) continue;
     const end = start + length;
-    if (end <= buckets[0].start || start >= buckets[buckets.length - 1].end) continue;
+    if (end <= lower || start >= upper) continue;
     const startIndex = bucketIndexAt(buckets, start);
-    // A turn that starts and ends inside one bucket is already where it belongs.
-    if (startIndex >= 0 && end <= buckets[startIndex].end) continue;
+    // A turn that starts and ends inside one bucket, inside the window, is
+    // already fully credited where it belongs.
+    const originCredited = start >= lower && start < upper;
+    if (originCredited && startIndex >= 0 && end <= buckets[startIndex].end && end <= upper) continue;
     touched = true;
     const title = String(state.title || id);
     // Add the in-window portion to every bucket the turn covers.
     for (let index = Math.max(0, startIndex); index < buckets.length && buckets[index].start < end; index += 1) {
       const bucket = buckets[index];
-      const overlap = Math.min(end, bucket.end) - Math.max(start, bucket.start);
-      if (overlap <= 0) continue;
-      const share = Math.min(1, overlap / length);
+      const from = Math.max(start, bucket.start, lower);
+      const to = Math.min(end, bucket.end, upper);
+      if (to <= from) continue;
+      const share = Math.min(1, (to - from) / length);
       const entry = activityDeltaFor(delta, index);
-      entry.tokens += total * share;
       const session = activitySessionDeltaFor(entry, id);
       session.title = session.title || title;
+      entry.tokens += total * share;
       session.tokens += total * share;
+      entry.durationMs += length * share;
+      session.durationMs += length * share;
+      entry.spans.push([from, to]);
+      session.spans.push([from, to]);
       for (const [name, value] of Object.entries(modelTokens)) {
         const amount = Math.max(0, Number(value) || 0) * share;
         if (amount <= 0) continue;
@@ -1457,13 +1475,16 @@ function spreadTurnTokens(buckets, turns, scope = null) {
         session.modelTokens[name] = (session.modelTokens[name] || 0) + amount;
       }
     }
-    // Take back what the start bucket was credited with.
-    if (startIndex < 0) continue;
+    // Take back what the start bucket was credited with, but only when the
+    // turn's start day was inside this window and therefore folded in.
+    if (!originCredited || startIndex < 0) continue;
     const origin = activityDeltaFor(delta, startIndex);
     origin.tokens -= total;
+    origin.durationMs -= length;
     const originSession = activitySessionDeltaFor(origin, id);
     originSession.title = originSession.title || title;
     originSession.tokens -= total;
+    originSession.durationMs -= length;
     for (const [name, value] of Object.entries(modelTokens)) {
       const amount = Math.max(0, Number(value) || 0);
       if (amount <= 0) continue;
@@ -1475,10 +1496,14 @@ function spreadTurnTokens(buckets, turns, scope = null) {
     const bucket = buckets[index];
     if (bucket === undefined) continue;
     bucket.tokens = Math.max(0, Math.round(bucket.tokens + entry.tokens));
+    bucket.durationMs = Math.max(0, Math.round(bucket.durationMs + entry.durationMs));
+    if (entry.spans.length > 0) bucket.spans = mergeSpans(bucket.spans.concat(entry.spans), bucket.start, bucket.end);
     for (const [id, session] of entry.sessions) {
       const item = bucket.sessions[id] || (bucket.sessions[id] = { ...emptySessionEntry(), title: session.title || id });
       if (!item.title) item.title = session.title || id;
       item.tokens = Math.max(0, Math.round(item.tokens + session.tokens));
+      item.durationMs = Math.max(0, Math.round((Number(item.durationMs) || 0) + session.durationMs));
+      if (session.spans.length > 0) item.spans = mergeSpans(item.spans.concat(session.spans), bucket.start, bucket.end);
       for (const [name, value] of Object.entries(session.modelTokens)) {
         item.modelTokens[name] = Math.max(0, Math.round((Number(item.modelTokens[name]) || 0) + value));
       }
@@ -1765,7 +1790,7 @@ export function activityRange(days, options = {}, now = Date.now()) {
       if (bucket !== undefined) absorbActivityRecord(bucket, raw, scope);
     }
   }
-  if (turns !== null) spreadTurnTokens(buckets, turns, scope);
+  if (turns !== null) spreadTurnTokens(buckets, turns, scope, bounds.start, bounds.end);
   const view = assembleActivityView('custom', buckets, {});
   return {
     ...view,
@@ -1797,9 +1822,11 @@ function scopedRecord(raw, scope) {
  * GitHub-style daily activity wall: seven weekday rows by 53 weeks, with a
  * four-step token intensity scale. Future cells stay blank rather than zero.
  * When a window is supplied, cells outside it are flagged so the wall can dim
- * them while keeping the long-range rhythm readable.
+ * them while keeping the long-range rhythm readable. With the turn ledger at
+ * hand, a run that crosses midnight is credited to both days by the time it
+ * actually covered, matching the range totals above the wall.
  */
-export function activityWall(days, now = Date.now(), weeks = 53, range = null, scope = null) {
+export function activityWall(days, now = Date.now(), weeks = 53, range = null, scope = null, turns = null) {
   const source = isRecord(days) ? days : {};
   const count = Math.max(4, Math.min(60, Math.floor(Number(weeks) || 53)));
   const bounds = isRecord(range) && Number(range.start) > 0 && Number(range.end) > Number(range.start)
@@ -1808,9 +1835,7 @@ export function activityWall(days, now = Date.now(), weeks = 53, range = null, s
   const today = startOfLocalDay(now);
   const first = addLocalDays(startOfLocalWeek(now), -(count - 1) * 7);
   const rawWeeks = [];
-  let maxTokens = 0;
-  let activeDays = 0;
-  let totalTokens = 0;
+  const byKey = new Map();
   for (let week = 0; week < count; week += 1) {
     const cells = [];
     for (let day = 0; day < 7; day += 1) {
@@ -1822,15 +1847,59 @@ export function activityWall(days, now = Date.now(), weeks = 53, range = null, s
       const busyMs = spanTotalMs(mergeSpans(Array.isArray(raw.spans) ? raw.spans : [], time, time + 24 * 60 * 60 * 1000));
       const future = time > today;
       const outside = bounds !== null && !future && (time < bounds.start || time >= bounds.end);
-      if (!future && !outside && (tokens > 0 || durationMs > 0)) activeDays += 1;
-      if (!future) {
-        // Inside a chosen window only that window decides the colour scale.
-        totalTokens += outside ? 0 : tokens;
-        maxTokens = Math.max(maxTokens, outside ? 0 : tokens);
-      }
-      cells.push({ key, time, tokens, durationMs, busyMs, future, outside, level: 0 });
+      const cell = { key, time, tokens, durationMs, busyMs, future, outside, level: 0 };
+      cells.push(cell);
+      byKey.set(key, cell);
     }
     rawWeeks.push(cells);
+  }
+  if (isRecord(turns)) {
+    for (const state of Object.values(turns)) {
+      if (!isRecord(state)) continue;
+      const id = String(state.sessionId || '');
+      if (id === '' || (scope instanceof Set && !scope.has(id))) continue;
+      const total = Math.max(0, Number(state.tokens) || 0);
+      const start = Math.max(0, Number(state.startedAt) || 0);
+      const length = Math.max(0, Number(state.durationMs) || 0);
+      if (start <= 0 || length <= 0) continue;
+      const end = start + length;
+      // The ledger credited the whole run to its start day; take that back
+      // and hand every overlapped day only its own share.
+      const origin = byKey.get(localDayKey(start));
+      if (origin !== undefined) {
+        origin.tokens -= total;
+        origin.durationMs -= length;
+      }
+      let cursor = startOfLocalDay(start);
+      for (let guard = 0; guard < 400 && cursor < end; guard += 1) {
+        const next = addLocalDays(cursor, 1);
+        const from = Math.max(start, cursor);
+        const to = Math.min(end, next);
+        if (to > from) {
+          const share = (to - from) / length;
+          const cell = byKey.get(localDayKey(cursor));
+          if (cell !== undefined) {
+            cell.tokens += total * share;
+            cell.durationMs += length * share;
+          }
+        }
+        cursor = next;
+      }
+    }
+  }
+  let maxTokens = 0;
+  let activeDays = 0;
+  let totalTokens = 0;
+  for (const cells of rawWeeks) {
+    for (const cell of cells) {
+      cell.tokens = Math.max(0, Math.round(cell.tokens));
+      cell.durationMs = Math.max(0, Math.round(cell.durationMs));
+      if (cell.future) continue;
+      if (!cell.outside && (cell.tokens > 0 || cell.durationMs > 0)) activeDays += 1;
+      // Inside a chosen window only that window decides the colour scale.
+      totalTokens += cell.outside ? 0 : cell.tokens;
+      maxTokens = Math.max(maxTokens, cell.outside ? 0 : cell.tokens);
+    }
   }
   for (const cells of rawWeeks) {
     for (const cell of cells) {
@@ -2065,24 +2134,6 @@ function forkSourceOf(row) {
   const lineage = values !== null && isRecord(values.forkLineage) ? values.forkLineage : null;
   const source = lineage !== null && typeof lineage.sourceSessionId === 'string' ? lineage.sourceSessionId : '';
   return source;
-}
-
-/**
- * Which round of a session a fork cut belongs to: the round whose log span
- * contains the cut seq, or 0 when the rounds are not loaded or the cut is
- * unknown. The branch tree hangs a child session under the round it was cut
- * from, so this is what turns a flat lineage into a conversation tree.
- */
-export function roundIndexForSeq(turns, atSeq) {
-  const seq = Number(atSeq) || 0;
-  const list = Array.isArray(turns) ? turns : [];
-  if (seq <= 0 || list.length === 0) return 0;
-  for (const turn of list) {
-    if (!isRecord(turn)) continue;
-    const last = Number(turn.lastSeq) || 0;
-    if (last > 0 && last >= seq) return Number(turn.index) || 0;
-  }
-  return 0;
 }
 
 /**
@@ -3267,7 +3318,7 @@ export function attachWorkspaceSummaries(turns, summaries) {
 export function splitColumns(count, preference = 0) {
   const total = Math.max(1, Math.min(6, Math.floor(Number(count) || 1)));
   const fixed = Number(preference);
-  if (fixed === 2 || fixed === 3) return fixed;
+  if (Number.isInteger(fixed) && fixed >= 1 && fixed <= 6) return fixed;
   if (total <= 1) return 1;
   if (total === 2) return 2;
   if (total === 3) return 3;
@@ -3352,7 +3403,11 @@ export const SPLIT_PRESET_BUILTIN = [
 
 function splitPresetTracks(value, count) {
   const list = Array.isArray(value) ? value : [];
-  if (list.length !== count) return [];
+  if (list.length === 0) return [];
+  if (list.length > SPLIT_MAX_PRESET_TRACKS) return [];
+  // Columns know their exact count; rows do not carry one, so count 0 accepts
+  // any valid non-empty row list (for example the two rows of a stacked preset).
+  if (count > 0 && list.length !== count) return [];
   const shares = list.map(Number);
   if (shares.some(share => !Number.isFinite(share) || share <= 0)) return [];
   return shares;
@@ -3381,7 +3436,7 @@ export function normalizeSplitPreset(value) {
     name: name,
     columns: columns,
     tracks: splitPresetTracks(value.tracks, columns),
-    rows: splitPresetTracks(value.rows, SPLIT_MAX_PRESET_TRACKS),
+    rows: splitPresetTracks(value.rows, 0),
     spans: spans,
   };
 }
@@ -3567,6 +3622,16 @@ export function entryNeedsAttention(entry) {
 }
 
 /**
+ * Whether a session belongs to the active layer of the tab strip and dock.
+ * Pinning never moves a session out of this layer, and sub-agent traces never
+ * enter the session chrome even while they are running or were pinned before.
+ */
+export function entryIsTabActive(entry) {
+  if (!isRecord(entry) || entry.origin === 'subagent') return false;
+  return entryIsLive(entry) || entryNeedsAttention(entry);
+}
+
+/**
  * The one state a tab or a dock row paints:
  *   run     working, tool call still inside the safe window (green light)
  *   stalled a tool call that ran past the stall window (red light)
@@ -3592,12 +3657,14 @@ export function entryRing(entry, options = {}) {
  * ones in tab order. Anything else stays out - a switch list is not a history.
  */
 export function switchOrder(entries, pinOrder) {
-  const list = (Array.isArray(entries) ? entries : []).filter(entry => isRecord(entry) && entry.archived !== true);
+  const list = (Array.isArray(entries) ? entries : [])
+    .filter(entry => isRecord(entry) && entry.archived !== true && entry.origin !== 'subagent');
   const byId = new Map(list.map(entry => [entry.id, entry]));
+  const pins = new Set(Array.isArray(pinOrder) ? pinOrder : []);
   const out = [];
   const seen = new Set();
   const active = list
-    .filter(entry => entryIsLive(entry) || entryNeedsAttention(entry))
+    .filter(entryIsTabActive)
     .sort((left, right) => {
       const rankLeft = entryNeedsAttention(left) ? 0 : 1;
       const rankRight = entryNeedsAttention(right) ? 0 : 1;
@@ -3607,7 +3674,7 @@ export function switchOrder(entries, pinOrder) {
   for (const entry of active) {
     if (seen.has(entry.id)) continue;
     seen.add(entry.id);
-    out.push({ entry: entry, pinned: false, active: true });
+    out.push({ entry: entry, pinned: pins.has(entry.id), active: true });
   }
   for (const id of Array.isArray(pinOrder) ? pinOrder : []) {
     const entry = byId.get(id);
@@ -3616,11 +3683,6 @@ export function switchOrder(entries, pinOrder) {
     out.push({ entry: entry, pinned: true, active: false });
   }
   return out;
-}
-
-/** Tab order: everything doing something first, then the pinned tabs as ordered. */
-export function tabOrderIds(entries, pinOrder) {
-  return switchOrder(entries, pinOrder).map(row => row.entry.id);
 }
 
 /* ---- relay: hand one session's finished round to the next one ------------- */

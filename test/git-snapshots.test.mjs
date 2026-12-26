@@ -234,3 +234,66 @@ test('host routes resolve workspaces from host records and commit on turn/end', 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('rc.4 strict Cordis service lookup and turn observers are safe', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-rc4-snapshot-'));
+  const ws = join(root, 'workspace');
+  const home = join(root, 'private');
+  await mkdir(ws);
+  const routes = new Map();
+  const listeners = new Map();
+  let cleanup;
+  let provider;
+  const registry = { get: id => id === 'w' ? {path: ws} : undefined };
+  const ctx = new Proxy({
+    connection: { fetch: { register(route) {
+      routes.set(route.path, route);
+      return () => routes.delete(route.path);
+    } } },
+    reflect: { get(key) {
+      if (key === 'workspaceRegistry') return registry;
+      if (key === 'workingDirectory') return provider;
+    } },
+    on(event, cb) {
+      listeners.set(event, cb);
+      return () => listeners.delete(event);
+    },
+    effect(register) { cleanup = register(); },
+  }, { get(target, key, receiver) {
+    if (key === 'workingDirectory' || key === 'workspaceRegistry' || key === 'sessionPersistence')
+      throw new Error('cannot get property "' + key + '" without inject');
+    return Reflect.get(target, key, receiver);
+  } });
+  async function call(action) {
+    const result = await routes.get('/api/session-manager.git').fetch(new Request('http://local/fixture', {
+      method: 'POST', body: JSON.stringify({action, workspaceId: 'w'}),
+    }));
+    assert.equal(result.status, 200);
+    return result.json();
+  }
+  try {
+    apply(ctx, { gitBaseDir: home });
+    await writeFile(join(ws, 'a.txt'), 'baseline');
+    await call('enable');
+    const end = listeners.get('session/event');
+    const stop = listeners.get('agent/turn-stopping');
+    const session = {id: 'strict', header: {cwd: ws}};
+    await writeFile(join(ws, 'a.txt'), 'fallback header');
+    await end(session, {type: 'turn/end', data: {turn: 1}});
+    assert.equal((await call('tree')).commits[0].turn,1);
+    await end({id: 'missing', header: {}}, {type: 'turn/end', data: {turn: 2}});
+    await end({ get id() { throw new Error('closed context'); } }, {type: 'turn/end', data: {turn: 2}});
+    provider = {get() { throw new Error('provider not ready'); }};
+    await writeFile(join(ws, 'a.txt'), 'provider not ready');
+    await stop({agent: {session}, turn: 2});
+    assert.equal((await call('tree')).commits[0].turn,2);
+    provider = {get: () => ws};
+    await writeFile(join(ws, 'a.txt'), 'provider ready');
+    await end({id: 'strict', header: {}}, {type: 'turn/end', data: {turn: 3}});
+    assert.equal((await call('tree')).commits[0].turn,3);
+    assert.equal((await call('tree')).commits.length,4);
+  } finally {
+    await cleanup?.();
+    await rm(root, { recursive: true, force: true });
+  }
+});

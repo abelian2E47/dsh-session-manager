@@ -129,7 +129,7 @@ export function apply(ctx) { /* 注册两个 HTTP 路由 */ }
 1. `installRadarStyles()` —— 把两套 CSS 塞进 `<style data-plugin="dsh-session-manager">`；
 2. `new RadarController(ctx)` —— 建数据控制器，它立刻开始读 localStorage、拉会话列表；
 3. 往**插槽**里注册 11 个界面组件（下面 2.3 讲）；
-4. 注册 12 个快捷键命令；
+4. 注册 11 个快捷键命令（默认键位集中在 `controller.mjs` 的 `SHORTCUT_DEFAULTS`，用户可在 DSH 快捷键设置里逐条覆盖；控制器订阅 `shortcuts.catalog` 把生效键位同步进快照）；
 5. 往宿主的"工作区右键菜单"贡献一项"置顶工作区"；
 6. `ctx.effect(...)` 登记清理函数 —— 插件卸载或热重载时，把上面注册的一切反注册掉。
 
@@ -143,12 +143,14 @@ export function apply(ctx) { /* 注册两个 HTTP 路由 */ }
 | --- | --- | --- | --- |
 | `sidebar.panellist` | `session-manager` | `ManagerPanelIcon` | 左侧导航的"会话管理器"入口图标 |
 | `main` | `session-manager` | `RadarPage` | 中间主区域：雷达总览 / 统计 / 工作区 |
-| `main` | `session-manager.split` | `SplitWorkspace` | 中间主区域：分屏监控面板 |
+| `main` | `session-manager.split` | `SplitWorkspace`（`SplitBoardBoundary` 包裹） | 中间主区域：分屏面板；此座位声明私有子槽 `session-manager.split.conversation` |
+| `session-manager.split.conversation` | 单占（由分屏 `main` 座位声明） | `SplitConversationSurface` | 每个窗格里的原生 `conversation.content` 内嵌会话 |
 | `shell.overlay` | `…dock` | `Dock` | 右侧雷达抽屉 |
 | `shell.overlay` | `…sessiondock` | `SessionDock` | 右侧会话坞 |
 | `shell.overlay` | `…dockfab` | `PinCurrentButton` | 右下角固定 / 取消固定当前会话按钮 |
 | `shell.overlay` | `…tabs` | `WorkspaceTabs` | 顶部标签栏 |
 | `shell.overlay` | `…palette` | `SessionPalette` | `Ctrl+F` 悬浮搜索（未归档会话） |
+| `shell.overlay` | `…treePopup` | `SessionTreePopup` | `Alt+Shift+T` 会话树弹窗（复用侧栏的 `PiTreeView`，分屏时跟随聚焦窗格） |
 | `shell.overlay` | `…relay` | `RelayDialog` | 会话接力编辑器 |
 | `conversation.session.header.utilities` | `session-manager.split` | `SplitEntryButton` | 会话标题栏右侧的分屏图标 |
 | `sidebar.right.pane.tab` | `dsh-session-manager.tree` | `TreePanel` | 右侧栏的"会话树 / Git"页签（pi 风格条目树与私有 Git 树切换） |
@@ -361,11 +363,11 @@ dsh.sessionRadar.v1.split           分屏布局（窗格 id、列数、比例�
 | 点击语义 | `openOrDetail(props, id)` | 1.7.0 起所有卡片 / 行 / 历史 / 用量卡的**主点击**都走它：宿主给了 `onOpen` 就进那个会话，没有才退回 `onSelect` 打开侧边详情；眼睛图标才是显式的「看详情」入口 |
 | 右侧雷达抽屉 | `Dock`、`SessionRow`、`SearchResultsPanel`、`DetailPanel`、`PrefsMenu`、`PrefsSidebar` | `Dock` 是主容器 |
 | 详情面板 | `DStat`、`CurrentState`、`PlanSection`、`DeliverablesSection`、`OutputSection` | 单会话的全部细节 |
-| 会话树与 Git 树 | `SessionTree`（即 `PiTreeView`）、`PiTreeRow`、`GitTreePanel`、`TreePanel`、`SessionTreeSection` | 用户消息与每轮最终回复 + 回退按钮、旧分支提示条 + 书签/筛选/折叠；私有 Git 时间线、diff、启用开关与恢复确认；子代理分区 |
+| 会话树与 Git 树 | `SessionTree`（即 `PiTreeView`）、`PiTreeRow`、`GitTreePanel`、`TreePanel`、`SessionTreePopup`、`SessionTreeSection` | 用户消息与每轮最终回复 + 回退按钮、旧分支提示条 + 书签/筛选/折叠；私有 Git 时间线、diff、启用开关与恢复确认；子代理分区；`SessionTreePopup` 是快捷键打开的同一棵树的弹窗（`ui.treePopup`） |
 | 雷达主页面 | `RadarPage`、`PageLiveView`、`SessionCard`、`DetailPanel` | 中间区域的"卡片矩阵" |
 | 工作区页 | `WorkspaceBoard`、`WorkspaceCard`、`HistorySessionCard`、`BulkBar` | 按工作区分组 + 批量操作 |
 | 统计页 | `ActivityView`、`UsageView`、`SignalTiles`、`CostStrip` | token / 耗时 / 模型分布 |
-| 通用对话框 | `ConfirmDialog`、`ExpandableText`、`SortSelect`、`FilterSelect` | — |
+| 通用对话框 | `ConfirmDialog`、`SortSelect`、`FilterSelect` | — |
 
 **前端概念速查（针对没有前端经验的人）：**
 
@@ -386,22 +388,25 @@ dsh.sessionRadar.v1.split           分屏布局（窗格 id、列数、比例�
 | --- | --- | --- |
 | `WorkspaceTabs` | 顶部标签栏 | 拖动排序、中键取消、`+` 搜索固定 |
 | `SessionDock` / `PinCurrentButton` | 右侧会话坞 + 固定当前会话按钮 | 四页签（会话 / 分屏 / 接力 / 归档），图标＋短标签＋各自计数、拖动调宽度（双击还原 352px）、`Esc` 收起、页签选择记住；会话页把活跃与固定放在一栏里，用 `.dsr-ws-grouphead.is-divider` 的横向分割线分开，活跃行按「等你 → 卡住 → 在跑 → 其余」排、固定行可拖动排序、同一会话只出现一次；顶部 `.dsr-ws-dock__filter`（搜索框＋四个状态片）；行首 3px 状态轨由 `wsRing(entry)` 决定（run / stalled / review / wait / idle），点行进会话、行尾三个图标是分屏 / 上锁 / 固定；按钮单击切换固定，角标计数，灯点报告运行 / 待验收 |
-| `SplitWorkspace` | 分屏面板主容器 | **只有 grid + 分隔条，没有任何头部 / 工具条 / 底栏**；列 / 行比例持久化、按可读宽度自动降列（`useBoardFit`）。管理动作（加格、换会话、换序、单屏、宽 / 高、移出、等宽、列数）全在会话坞「分屏」页签。焦点跟着宿主走：`split.focusId` 一变就 `openSession(id)`，否则"在哪个窗格里打字"和"宿主的当前会话"会分叉 |
+| `SplitWorkspace`（`src/split-ui.js`） | 分屏面板主容器 | **只有 grid + 分隔条，没有任何头部 / 工具条 / 底栏**；列 / 行比例持久化、按可读宽度自动降列（`useSplitFit`）。管理动作（加格、换会话、换序、单屏、宽 / 高、移出、等宽、列数）全在会话坞「分屏」页签。焦点变化只调用 `controller.activatePane(id)` 标记已读（窗格自己已 retain，不再额外预热第二份引用），**绝不调用 `ctx.uiWorkspace.openSession()` 或 `controller.openSession()`**：前者会选回普通会话面板并立刻卸载分屏，后者还会清掉 `split.view`。原生输入框由各窗格自己的 `SessionProvider` 绑定，发送目标不依赖宿主当前会话 |
 | `WsSplitPresets` / `WsPresetCard` / `WsPresetGlyph` | 布局预设画廊（会话坞「分屏」页签） | 五套内置布局 + 自己存的；预设只存**位置**（第几个窗格跨几列几行）和轨道比例，不绑会话 id，所以对任意窗格数量都能重新贴合；点卡片按当前窗格补齐并按预设排版，把标签栏的会话拖到卡片上则"这个会话 + 这个版式"一步到位；拖分隔条 / 改跨度 / 改列数都会清掉"当前预设"标记 |
-| `SplitPane` | 单个窗格 | 只渲染 `WsLiveConversation`（宿主内容），**不叠加任何自家 chrome**；`memo` + 标量 props；焦点与运行 / 卡住 / 等验收 / 待处理四个状态用伪元素细线画在边缘 |
-| `WsLiveConversation` | **窗格里的真会话** | 见下方专题 |
-| `SessionPalette` | `Ctrl+F` 悬浮搜索 | 只有打开标志放在控制器里（`ui.paletteOpen`），输入与高亮行走组件本地 state，所以打字不会重新发布整个雷达；`fuzzyHit()` 是纯函数（前缀 0 / 词首 1 / 包含 2 / 子序列 20+跳字，单字只认字面），`paletteScore()` 按字段加权（标题 0、工作区 3、状态 5、动作 6）并把空格分开的多个词按与关系累加；`@工作区 文本` 由 `paletteQueryOf()` 拆开，范围本身也走 `fuzzyHit`，范围内的词只看标题 / 状态 / 动作（`PALETTE_SCOPED_FIELDS`）；`paletteWorkspaces()` 给出还有会话的工作区与数量供 `@` 选择器用；最多渲染 40 行，归档会话一律不参与 |
+| `SplitPane` | 单个窗格外壳 | 只负责网格位置、焦点、方向键 / 单屏 / Esc 键盘语义与 `aria`，内部挂 `SplitConversationHost`；`memo` + 标量 props，不再接收轮次摘要或状态彩条 |
+| `SplitConversationHost` / `SplitConversationBoundary` | **窗格里的真会话挂载器** | `useConversationReference` 按窗格 `retain` 一个会话并释放；`SessionProvider` 显式绑定该引用，在私有会话子槽内渲染 `SplitConversationSurface`。加载、打开失败或原生工厂不可用时只显示主题化的提示与重试，**没有自绘消息降级**；边界把异常限制在单格 |
+| `SplitConversationSurface` | **原生会话工厂调用者** | 作为私有子槽占用者拿到宿主标准 hooks 与 `renderFactorySlot`，按官方内嵌会话算法计算 `phase/hero`，调用 `renderFactorySlot('conversation.content', { variant: 'embedded', phase, hero, onWorkspaceSelected })`，不传本地 `slots` 覆盖，保留原生视图选择 |
+| `SessionPalette` | `Ctrl+F` 悬浮搜索 | 只有打开标志放在控制器里（`ui.paletteOpen`），输入与高亮行走组件本地 state，所以打字不会重新发布整个雷达；`fuzzyHit()` 是纯函数（前缀 0 / 词首 1 / 包含 2 / 子序列 20+跳字，单字只认字面），`paletteScore()` 按字段加权（标题 0、工作区 3、状态 5、动作 6）并把空格分开的多个词按与关系累加；`@工作区 文本` 由 `paletteQueryOf()` 拆开，范围本身也走 `fuzzyHit`，范围内的词只看标题 / 状态 / 动作（`PALETTE_SCOPED_FIELDS`）；`@Act` / `@Pin` 是功能筛选词（`paletteFilterOf()`），按 `wsTabActive()` 与 `entry.pinned` 过滤，引号范围 `@"Act"` 强制按字面工作区；`paletteScopeSuggestions()` 把功能筛选和 `paletteWorkspaces()` 提供的工作区一起列在选择器里；`Alt+P` 切换高亮行固定，固定行可拖动并经 `reorderPinOnto()` 调整固定顺序；最多渲染 40 行，归档会话一律不参与 |
 | `WsRelayRow` / `RelayDialog` | 会话接力 | 每行一条接力；编辑器用 seed 派生表单，不靠 effect 填表 |
 | `SplitSettings` / `ArchiveSettings` | 设置页两组 | 表单 + 持久化 |
 | `WsRoundDiff` / `WsDiffFiles` / `WsDiffFile` | 逐轮 diff 展示 | 折叠、按文件名搜索、按需加载行级差异 |
 
-**关键专题：分屏 = 会话界面 + 分割线**
+**关键专题：分屏 = 原生内嵌会话 + 分割线**
 
-1.8.0 起分屏不提供任何自己的界面：屏幕上只有若干份宿主会话界面和它们之间的分隔线，管理动作全在会话坞。因此 CSS 上有一条硬约束：`.dsr-split` / `.dsr-split__grid` / `.dsr-split-pane` / `.dsr-split-pane__slot` **必须保持透明**（`verify-chrome.mjs` 会逐层断言），宿主的壁纸才能在整块区域连续铺开一份，而不是每格各贴一次。定位到会话列左侧的浮层（标签栏、固定按钮）用 `useHostSidebarVar()` 量出的 `--dsr-center-left` / `--dsr-sidebar-w` / `--dsr-center-top`，三者都由真实宿主列的 `ResizeObserver` 驱动；标签栏占用会话列的宽和高都**贴着实测值**，不按窗口顶部算，这样宿主自己在会话列上方画了标题栏时窗格不会压住它，宿主没有画时也不会多让出一段空白。
+分屏不提供自己的消息界面，管理动作全在会话坞。`src/split-css.mjs` 只给外壳加样式：面板、网格、窗格沿用宿主 `--dsw-alias-bg-base` 等主题 token，原生组件内部不被插件覆盖；只有分隔条、焦点描边、加载 / 错误提示属于插件。旧版「全透明共享壁纸」和自绘摘要卡样式已删除，浏览器测试改为断言每格挂载原生 `conversation.content` 内嵌工厂、保留原生消息 / 工具 / 输入区，且旧 feed / 折叠卡片不存在。定位到会话列左侧的浮层（标签栏、固定按钮）仍用 `useHostSidebarVar()` 量出的 `--dsr-center-left` / `--dsr-sidebar-w` / `--dsr-center-top`，由真实宿主列的 `ResizeObserver` 驱动。
 
-**关键专题：在分屏里提问**
+**历史读取优先级**：分屏打开时 `prepareSession` 只确保窗格有 telemetry 行；运行中的会话走已有的单一 watch（同一份事件流同时提供历史与实时更新）。空闲窗格不预取插件自己的 `remote.session.events(maxMessages: 180)` 和元数据，避免这些重复请求排在宿主原生会话的 `events(maxMessages: 500, turnWindow)` 前面。原生 `reference.ready` 之后才在浏览器空闲时用 `ensurePaneHistory` 后台补齐该窗格的 telemetry 历史；打开窗格抽屉、右侧会话面板或切换回雷达概览时也会按需读取，读取失败不会标记为已加载，下次打开可重试。
 
-每个窗格都是宿主自己的会话内容区（见下一节），所以输入框、附件、审批、模型选择本来就在。真正缺的是"焦点归属"：`focusSplitPane()`（`ui.js`）在任何入口点进某个窗格时同时做三件事 —— `focusPane(id)` 记住焦点、`openSession(id)` 把宿主的当前会话切过去（发送键、快捷键、回滚对话框都跟着走）、`revealPane(id)` 在单屏模式下先把这一格放回来（否则消息会写进一个看不见的窗格）。会话坞的窗格行和顶部标签栏都在面板之外，走的是同一个函数。
+**关键专题：在分屏里提问与聚焦**
+
+每个窗格都是宿主自己的原生会话内容区（见下一节），所以输入框、附件、审批、模型选择本来就在，而且输入框绑定在自己的 `SessionProvider` 上。`focusSplitPane()`（`ui.js`）从会话坞、标签栏或快捷键进入某格时调用 `focusPane(id)` 记住焦点、`revealPane(id)` 在单屏模式下放回这一格、`activatePane(id)` 标记已读与预热。窗格点击、输入或获得焦点时 `SplitPane` 也只调用 `focusPane(id)`；`SplitWorkspace` 的 effect 在焦点变化时调用 `activatePane()`。**这条路径绝不能调用任何 `openSession()`**：`ctx.uiWorkspace.openSession(id)` 会导航回普通会话面板（宿主据此卸载 `main#session-manager.split`），`controller.openSession(id)` 还会把 `split.view` 置 false，表现就是点分屏跳到别的会话且看不到分屏。原生输入框各自绑定 `SessionProvider`，所以不需要也不应该切换宿主当前面板。
 
 **关键专题：布局预设**
 
@@ -411,24 +416,32 @@ dsh.sessionRadar.v1.split           分屏布局（窗格 id、列数、比例�
 
 这是整个插件技术上最巧的地方。一般插件做到"并排看几个会话"，只能显示摘要卡片 —— 因为会话界面里的输入框、工具卡片、审批按钮都属于**宿主自己的组件**，还依赖一堆只有宿主内部才有的插槽和会话上下文。
 
-这个项目借了两样东西：
+重写后的接线完全照宿主官方的内嵌会话方式，分三层：
 
 ~~~js
-// 1. 宿主的"可复用工厂"：能生产一份完整的会话内容区
-props.renderFactory('conversation.content', { variant: 'split', phase: 'active', hero: false })
+// 1. 分屏自己的 main 座位声明一个私有会话作用域子槽
+register('main', {
+  name: 'main', key: 'session-manager.split',
+  children: { 'session-manager.split.conversation': { kind: 'single', scope: 'session', inject: { openWorkspace } } },
+}, SplitWorkspace, () => ({ controller }));
+register('session-manager.split.conversation', { name: 'session-manager.split.conversation' }, SplitConversationSurface)
 
-// 2. 宿主提供的 SessionProvider：给子树指定"当前是哪个会话"
-h(props.SessionProvider, { session: sessionState.reference }, ...)
+// 2. 每个窗格 retain 自己的会话（带 conversation facet），用宿主 SessionProvider 绑定
+sessions.retain(id, { source: 'sessionSplit', facets: { conversation: true } })
+h(props.SessionProvider, { session: reference }, h('div', { className: 'dsr-split-pane__slot' }, props.renderSlot(SPLIT_NATIVE_SLOT, {})))
+
+// 3. 私有子槽的占用者用宿主标准 props 调官方可复用工厂，内嵌呈现
+props.renderFactorySlot('conversation.content', {
+  variant: 'embedded', phase, hero, onWorkspaceSelected: props.openWorkspace,
+})
 ~~~
 
-`renderFactory('conversation.content', ...)` 让宿主**自己**渲染它的会话内容区（输入框、工具卡、审批都在），`SessionProvider` 说明"渲染的是这个会话"。于是每个窗格都是货真价实的会话，而不是截图式的摘要。
+- 只有声明了非 root 作用域的子槽，宿主 `ui-renderer` 才会在 `standardKit` 里给这个座位下发 `SessionProvider` 与绑定的 `renderSlot`。此前分屏没有声明子槽，导致两个 prop 都不存在，界面退回插件自绘的摘要卡；现在私有子槽是插件自己声明的，**不重复声明宿主的 `main.conversation`**。
+- `retain` 必须带 `facets: { conversation: true }`，否则 `ui-conversation` 的绑定不会保持事件订阅，窗格拿不到完整实时会话。引用随窗格卸载 `release()`；`ready` 拒绝、`retain` 抛错或宿主缺少能力时只显示提示与重试。
+- `variant: 'embedded'` 是宿主 `ui-subagent` 侧栏会话同款的官方内嵌呈现：原生消息、思考、工具卡、审批、流式输出、输入框和主题都在，但使用内嵌宽度规则、不接管主会话标题栏。`phase/hero` 的计算与官方 `ConversationSlotPanel` 一致；不传本地 `slots` 覆盖，所以原生视图选择保持宿主默认行为。
+- 插件**不再包含任何自定义消息渲染**：`WsTurnPreview`、最近四条 `turns.slice(-4)` 预览、`dsr-split-turn*`、`dsr-split-pane__feed` 与降级 feed 已从源码和样式中删除。`SplitConversationBoundary` 只隔离单格异常并显示错误/重试，`SplitBoardBoundary` 兜住整板错误。
 
-配套的两个约束写在注释里了：
-
-- 这个工厂**自己拥有**会话内部的子插槽，所以窗格**不能**重复声明它们（1.4.1 的 bug 就是重复声明 `main.conversation` 被拒，导致分屏打不开）；
-- 窗格**不再**声明任何子插槽：1.5.0 删掉了"统一输入框"（`SplitComposer` / `SplitInputBridge` / `session-manager.split.scope`），每格直接用宿主自己的输入框，接线成本归零。
-
-**性能约束**：`WsLiveConversation` 和 `SplitPane` 都包了 `memo`，`PaneClock` 自己独立管自己那一秒，`useWsNow()` 单独提取。目的只有一个：数据每秒都在变，但不要牵连重画会话。
+**性能约束**：`SplitPane` 与 `SplitConversationHost` 都包了 `memo`，只传标量 / 稳定引用，不把遥测对象或轮次数组传给窗格；原生会话自己订阅自己的快照，流式输出不会导致整板重画。旧的 `PaneClock` 与每秒驱动外壳的逻辑随重写移除。
 
 ---
 
@@ -622,10 +635,13 @@ test/chrome-harness.html            一个自包含的 HTML（约 350 KB），�
 ~~~text
 拖动结束 → controller.addToSplit(id) / setPaneSession()
         → 更新 this.split.ids，persistSplit() 写 localStorage
-        → publish() → SplitWorkspace 重渲染
-        → 新窗格读快照拿到 entry
-        → WsLiveConversation 用 SessionProvider + conversation.content 工厂
-          向宿主"借"一份真会话界面
+        → publish() → SplitWorkspace 重渲染，原生窗格由 id/title 等标量 props memo
+        → SplitPane → SplitConversationHost
+        → sessions.retain(id, { source: 'sessionSplit', facets: { conversation: true } })
+        → 宿主的 SessionProvider(session: reference)
+        → 私有子槽 session-manager.split.conversation → SplitConversationSurface
+        → renderFactorySlot('conversation.content', { variant: 'embedded', ... })
+          由宿主原样渲染消息、工具卡、审批、流式输出与输入框
 ~~~
 
 ---

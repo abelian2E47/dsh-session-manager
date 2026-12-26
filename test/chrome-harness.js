@@ -13,6 +13,11 @@ state.currentId = 's1';
 state.selected = null;
 // Three pins are live, one (s5) is idle, so the switch sheet has both sections.
 state.pinnedIds = ['s1', 's2', 's3', 's5'];
+// Keep the projected pin flag in step with the pin order, the way the real
+// controller does in buildSnapshot(): the palette filter and rows read entry.pinned.
+for (const entry of state.entries) {
+  entry.pinned = state.pinnedIds.includes(entry.id) && entry.archived !== true && entry.origin !== 'subagent';
+}
 // Freshness for the tab order: a couple of sessions touched
 // today, one deliberately left stale (it is pinned, so it still shows).
 (function freshen() {
@@ -126,7 +131,7 @@ state.git = {
   details: { ['ws:s1:' + gitCommits[0].hash]: { status: 'ready', commit: gitCommits[0], files: [{ path: 'src/ui.js', status: 'modified', added: 2, removed: 0 }, { path: 'docs/session-tree.png', status: 'added', added: null, removed: null, binary: true }], totalFiles: 2, diff: gitDiff, truncated: false } },
   notice: null, restoring: null,
 };
-state.ui = Object.assign({}, state.ui, { tree: { sessionId: 's1', mode: params.get('mode') === 'git' ? 'git' : 'chat' } });
+state.ui = Object.assign({}, state.ui, { palettePaneId: '', paletteCreate: { status: 'idle', workspace: '', error: '' }, treePopup: { open: false, sessionId: '' }, tree: { sessionId: 's1', mode: params.get('mode') === 'git' ? 'git' : 'chat' } });
 
 /** The one state a tab or a card paints. Mirrors entryRing in src/core.mjs. */
 const RING_STALL_MS = 10 * 60 * 1000;
@@ -145,8 +150,9 @@ const ringOf = function (entry) {
  * tab order. Mirrors switchOrder in src/core.mjs: nothing unrelated is listed.
  */
 const switchOrder = function () {
-  const list = (state.entries || []).filter(function (entry) { return entry.archived !== true; });
+  const list = (state.entries || []).filter(function (entry) { return entry.archived !== true && entry.origin !== 'subagent'; });
   const byId = new Map(list.map(function (entry) { return [entry.id, entry]; }));
+  const pins = new Set(state.pinnedIds || []);
   const isLive = function (entry) {
     return entry.running === true || entry.status === 'running' || entry.status === 'tool'
       || entry.status === 'approval' || entry.status === 'question';
@@ -166,7 +172,7 @@ const switchOrder = function () {
     .forEach(function (entry) {
       if (seen.has(entry.id)) return;
       seen.add(entry.id);
-      rows.push({ entry: entry, pinned: false, active: true });
+      rows.push({ entry: entry, pinned: pins.has(entry.id), active: true });
     });
   for (const id of state.pinnedIds || []) {
     const entry = byId.get(id);
@@ -179,16 +185,28 @@ const switchOrder = function () {
 
 const listeners = new Set();
 let snapshot = state;
+const refreshTabs = function () {
+  const rows = switchOrder();
+  const pinnedIds = state.pinnedIds || [];
+  const eligiblePins = pinnedIds.filter(function (id) {
+    const entry = (state.entries || []).find(function (item) { return item.id === id; });
+    return entry !== undefined && entry.archived !== true && entry.origin !== 'subagent';
+  });
+  state.activeTabIds = rows.filter(function (row) { return row.active; }).map(function (row) { return row.entry.id; });
+  state.pinnedTabIds = eligiblePins;
+  state.tabMode = (state.prefs && state.prefs.tabMode) === 'active' ? 'active' : 'pinned';
+  state.tabIds = state.tabMode === 'pinned' ? state.pinnedTabIds : state.activeTabIds;
+  state.autoTabIds = state.tabMode === 'active' ? state.tabIds.filter(function (id) { return pinnedIds.indexOf(id) < 0; }) : [];
+};
 const notify = function () {
+  refreshTabs();
   snapshot = { ...state };
   listeners.forEach(function (fn) { fn(); });
 };
 
-// Tabs mirror the controller: live sessions first, then the pins, and the
-// auto ones carry no close button.
+// One bar, switched between the active list and the pin list.
 state.ringStallMs = RING_STALL_MS;
-state.tabIds = switchOrder().map(function (row) { return row.entry.id; });
-state.autoTabIds = state.tabIds.filter(function (id) { return state.pinnedIds.indexOf(id) < 0; });
+refreshTabs();
 state.relays = [{
   id: 'r1', sourceId: 's1', mode: 'other', targetId: 's2', trigger: 'done',
   prompt: '把刚才的设计稿接过来，补上暗色主题的那一版。', author: 'model',
@@ -212,6 +230,9 @@ state.ui = Object.assign({}, state.ui, {
     ? { open: true, seed: { id: 'r1', sourceId: 's1', mode: 'other', targetId: 's2', trigger: 'done', prompt: '把刚才的设计稿接过来，补上暗色主题的那一版。', author: 'model', enabled: true, once: false } }
     : { open: false, seed: null },
 });
+// Publish the relay fixtures and the initial dock tab too: the snapshot is a
+// shallow copy, so it has to be taken after every top-level fixture field.
+notify();
 const posOf = function (id) {
   const ids = (state.split && state.split.ids) || [];
   const at = ids.indexOf(id);
@@ -264,25 +285,95 @@ const controller = {
   openSession: function (id) {
     // The real controller drops every floating surface on a switch.
     state.currentId = id;
-    state.ui = Object.assign({}, state.ui, { paletteOpen: false });
+    state.ui = Object.assign({}, state.ui, { paletteOpen: false, palettePaneId: '', paletteCreate: { status: 'idle', workspace: '', error: '' }, treePopup: { open: false, sessionId: '' } });
     notify();
   },
-  openPalette: function () {
-    state.ui = Object.assign({}, state.ui, { paletteOpen: true });
+  openPalette: function (paneId) {
+    const target = typeof paneId === 'string' && state.split.ids.includes(paneId) ? paneId
+      : state.split.view === true && state.split.open === true && state.split.ids.includes(state.split.focusId) ? state.split.focusId : '';
+    state.ui = Object.assign({}, state.ui, { paletteOpen: true, palettePaneId: target, paletteCreate: { status: 'idle', workspace: '', error: '' }, treePopup: { open: false, sessionId: '' } });
     notify();
     return true;
   },
   closePalette: function () {
     if (state.ui.paletteOpen !== true) return false;
-    state.ui = Object.assign({}, state.ui, { paletteOpen: false });
+    state.ui = Object.assign({}, state.ui, { paletteOpen: false, palettePaneId: '', paletteCreate: { status: 'idle', workspace: '', error: '' } });
     notify();
     return true;
+  },
+  openTreePopup: function (sessionId) {
+    const target = typeof sessionId === 'string' && sessionId !== ''
+      ? sessionId
+      : (state.split.view === true && state.split.open === true && state.split.ids.includes(state.split.focusId) ? state.split.focusId : (state.currentId || ''));
+    if (target === '') return false;
+    state.ui = Object.assign({}, state.ui, {
+      paletteOpen: false, palettePaneId: '', paletteCreate: { status: 'idle', workspace: '', error: '' },
+      treePopup: { open: true, sessionId: target },
+    });
+    notify();
+    return true;
+  },
+  closeTreePopup: function () {
+    if (!state.ui.treePopup || state.ui.treePopup.open !== true) return false;
+    state.ui = Object.assign({}, state.ui, { treePopup: { open: false, sessionId: '' } });
+    notify();
+    return true;
+  },
+  toggleTreePopup: function (sessionId) {
+    if (state.ui.treePopup && state.ui.treePopup.open === true) {
+      controller.closeTreePopup();
+      return false;
+    }
+    return controller.openTreePopup(sessionId);
+  },
+  pickPaletteSession: function (id) {
+    const paneId = state.ui.palettePaneId || '';
+    const replace = paneId !== '' && state.split.view === true && state.split.open === true && state.split.ids.includes(paneId);
+    state.ui = Object.assign({}, state.ui, { paletteOpen: false, palettePaneId: '', paletteCreate: { status: 'idle', workspace: '', error: '' } });
+    if (replace) {
+      if (id === paneId) { notify(); return true; }
+      return controller.setPaneSession(paneId, id);
+    }
+    controller.openSession(id);
+    return true;
+  },
+  createPaletteSession: function (scope, prompt) {
+    const needle = String(scope || '').toLowerCase();
+    const target = (state.workspaces || []).find(function (item) {
+      return String(item.title || '').toLowerCase() === needle || String(item.id || '').toLowerCase() === needle || String(item.title || '').toLowerCase().indexOf(needle) >= 0;
+    });
+    if (!target) {
+      state.ui = Object.assign({}, state.ui, { paletteCreate: { status: 'error', workspace: scope, error: '找不到这个工作区' } });
+      notify();
+      return Promise.resolve(null);
+    }
+    const id = 'created-session-' + (state.entries.length + 1);
+    const entry = { id: id, title: String(prompt || '').slice(0, 40), workspace: target.title, running: true, status: 'running', updatedAt: Date.now(), turn: 1 };
+    state.entries = state.entries.concat([entry]);
+    state.currentId = id;
+    state.ui = Object.assign({}, state.ui, { paletteOpen: false, palettePaneId: '', paletteCreate: { status: 'done', workspace: target.title, error: '' } });
+    state.split = Object.assign({}, state.split, { view: false });
+    window.__paletteCreated = { id: id, workspace: target.title || target.id, workspaceId: target.id, prompt: prompt };
+    notify();
+    return Promise.resolve(id);
   },
   openOverview: function () {},
   openDetail: function (id) { state.selected = id; notify(); },
   openFullDetail: function (id) { state.selected = id; notify(); },
   showSplit: function () { state.split = Object.assign({}, state.split, { view: true, open: true }); notify(); },
   hideSplit: function () { state.split = Object.assign({}, state.split, { view: false }); notify(); },
+  setTabMode: function (value) {
+    const next = value === 'active' ? 'active' : 'pinned';
+    if (state.prefs.tabMode === next) return false;
+    state.prefs = Object.assign({}, state.prefs, { tabMode: next });
+    notify();
+    return true;
+  },
+  toggleTabMode: function () {
+    const next = state.prefs.tabMode === 'active' ? 'pinned' : 'active';
+    controller.setTabMode(next);
+    return next;
+  },
   closeSplit: function () { state.split = Object.assign({}, state.split, { view: false, open: false, ids: [] }); notify(); },
   setSplitColumns: function (value) { state.prefs = Object.assign({}, state.prefs, { splitColumns: value }); notify(); },
   setSplitRatios: function (axis, ratios) { state.split = Object.assign({}, state.split, axis === 'cols' ? { colRatios: ratios.slice() } : { rowRatios: ratios.slice() }); notify(); },
@@ -304,7 +395,7 @@ const controller = {
     const list = (state.split.ids || []).slice();
     let added = 0;
     for (const id of ids || []) {
-      if (list.length >= 6) break;
+      if (list.length >= 3) break;
       if (list.indexOf(id) >= 0) continue;
       list.push(id);
       added += 1;
@@ -316,16 +407,12 @@ const controller = {
   },
   removeFromSplit: function (id) { state.split = Object.assign({}, state.split, { ids: state.split.ids.filter(function (item) { return item !== id; }) }); notify(); },
   openTreeIn: function (id) { state.tree = Object.assign({}, state.tree, { sessionId: id, open: true }); notify(); },
-  toggleTreeSidebar: function (id) { state.tree = Object.assign({}, state.tree, { sessionId: id, open: state.tree.open !== true }); notify(); },
-  treePanelOpen: function () { return state.tree.open === true; },
-  treeSidebar: function () { return { isExpanded: function () { return state.tree.open === true; } }; },
   ensureRounds: function () { return null; },
   refreshRounds: function () { return null; },
   clearTreeNotice: function () { state.tree = Object.assign({}, state.tree, { notice: null }); notify(); },
   setTreeMode: function (mode) { state.tree = Object.assign({}, state.tree, { mode: mode === 'git' ? 'git' : 'chat' }); notify(); },
   openGitIn: function (id) { state.tree = Object.assign({}, state.tree, { sessionId: id, mode: 'git', open: true }); notify(); },
   setTreeLabel: function (id, label) { state.tree.labels = Object.assign({}, state.tree.labels, { [id]: label }); notify(); },
-  forkFromNode: function (sessionId, node) { window.__forkFromNode = { sessionId: sessionId, node: node }; return Promise.resolve('child'); },
   rewindFromNode: function (sessionId, node) { window.__rewindFromNode = { sessionId: sessionId, node: node }; return Promise.resolve('child'); },
   returnToBranch: function (target, hide) { window.__returnToBranch = { target: target, hide: hide }; return Promise.resolve(true); },
   clearRewindNotice: function () { state.rewind = { status: 'idle' }; notify(); },
@@ -352,17 +439,31 @@ const controller = {
   previewFile: function () {},
   jumpToRound: function (sessionId, turn, seq) { window.__roundJump = { sessionId, turn, seq }; },
   togglePin: function (id) {
+    const entry = state.entries.find(function (item) { return item.id === id; });
+    if (!entry || entry.origin === 'subagent' || entry.archived === true) return false;
     const list = state.pinnedIds.slice();
     const at = list.indexOf(id);
     if (at < 0) list.push(id); else list.splice(at, 1);
     state.pinnedIds = list;
+    entry.pinned = list.includes(id);
     notify();
+    return entry.pinned;
   },
   reorderPin: function (id, to) {
     const list = state.pinnedIds.filter(function (item) { return item !== id; });
     list.splice(Math.max(0, Math.min(list.length, to)), 0, id);
     state.pinnedIds = list;
     notify();
+  },
+  reorderPinOnto: function (id, targetId) {
+    if (id === targetId || !state.pinnedIds.includes(id) || !state.pinnedIds.includes(targetId)) return false;
+    const list = state.pinnedIds.filter(function (item) { return item !== id; });
+    const to = list.indexOf(targetId);
+    if (to < 0) return false;
+    list.splice(to, 0, id);
+    state.pinnedIds = list;
+    notify();
+    return true;
   },
   setDockOpen: function (open) { state.prefs = Object.assign({}, state.prefs, { dockOpen: open }); notify(); },
   toggleDock: function () { controller.setDockOpen(state.prefs.dockOpen !== true); },
@@ -464,24 +565,58 @@ const UseRadar = function (props) {
   return props.children(value);
 };
 
-// Each pane renders the host's own conversation factory behind a session
-// provider; the factory owns the composer, so a pane adds nothing else.
-const live = {
-  renderFactory: function (name, ownerProps) {
-    return createElement('div', { className: 'chrome-fake-slot', 'data-factory': name }, fakeConversation(ownerProps || {}));
-  },
+// Mirror the host's session-scoped slot contract. The plugin seat receives a
+// bound renderSlot and SessionProvider; each pane wraps a retained reference in
+// that provider, and the private child renders the host's embedded
+// conversation.content factory. The fake factory below stands in for the real
+// native conversation DOM (message stream, tool row and composer all remain).
+const NativeSessionContext = React.createContext(null);
+const nativeFactoryCalls = [];
+window.__nativeFactoryCalls = nativeFactoryCalls;
+function HarnessNativeConversation() {
+  const reference = React.useContext(NativeSessionContext);
+  const id = reference && reference.id;
+  const entry = (state.entries || []).find(function (item) { return item.id === id; }) || {};
+  const session = { blank: false, awaitingFirstTurn: false, running: entry.running === true, openState: 'open', promptAttempted: true };
+  const conversation = { activeTargets: new Set([id]) };
+  const sessions = { byId: {} };
+  sessions.byId[id] = { blank: false };
+  return createElement(parts.SplitConversationSurface, {
+    sessionId: id,
+    useSession: function (select) { return select(session); },
+    useConversation: function (select) { return select(conversation); },
+    useSessions: function (select) { return select(sessions); },
+    openWorkspace: function () {},
+    renderFactorySlot: function (name, input) {
+      nativeFactoryCalls.push({ session: id, name: name, variant: input.variant, phase: input.phase, hero: input.hero });
+      window.__chromeState.nativeFactoryCalls = nativeFactoryCalls;
+      return createElement('div', {
+        className: 'chrome-fake-slot', 'data-native-factory': name, 'data-native-session': id,
+        'data-conversation-variant': input.variant, 'data-content-phase': input.phase,
+      }, fakeConversation(entry));
+    },
+  });
+}
+const nativeHost = {
   SessionProvider: function (props) {
-    const entry = (state.entries || []).find(function (item) { return item.id === props.session; }) || {};
-    return createElement('div', { className: 'chrome-fake-session' }, props.children || fakeConversation(entry));
+    return createElement(NativeSessionContext.Provider, { value: props.session }, props.children);
+  },
+  renderSlot: function (name) {
+    if (name !== mod.__treeHelpers.SPLIT_NATIVE_SLOT) return null;
+    return createElement(HarnessNativeConversation, { key: 'native' });
   },
 };
 // The panes retain a real session reference in production; this stub keeps the
-// harness free of a live host.
+// harness free of a live host and records the facets each pane requested.
 if (!controller.ctx) controller.ctx = {};
 controller.ctx.sessions = {
-  retain: function (id) { return { ready: Promise.resolve(), release: function () {}, id: id }; },
+  retain: function (id, options) {
+    window.__chromeState.retainCalls = (window.__chromeState.retainCalls || []).concat([{ id: id, options: options }]);
+    return { ready: Promise.resolve(), release: function () {}, id: id };
+  },
 };
 
+window.__dsrHarness = window.__dsrHarness || {};
 if (mode === 'tabs' || mode === 'all') {
   const holder = document.createElement('div');
   document.body.appendChild(holder);
@@ -494,6 +629,14 @@ if (mode === 'dock' || mode === 'all') {
   // The plugin's seat holds its own controller, not this one; the tabs are read
   // back from state.ui below to see whether the press landed.
   window.__dsrHarness.dock = holder;
+}
+if (mode === 'dock' || mode === 'all' || mode === 'palette') {
+  // The real shell.overlay keeps the radar Dock mounted even while closed, and
+  // that is what registers the in-page shortcut fallback when the host refuses
+  // the commands. Mount it hidden here so Alt+T and friends stay testable.
+  const radarHolder = document.createElement('div');
+  document.body.appendChild(radarHolder);
+  mount(radarHolder, createElement(parts.Dock, { controller: controller }));
 }
 if (mode === 'settings') {
   mount(document.getElementById('right'), createElement(UseRadar, null, function (value) {
@@ -508,7 +651,11 @@ if (mode === 'tree' || mode === 'git') {
 }
 if (mode === 'split' || mode === 'all') {
   mount(document.getElementById('center'), createElement(UseRadar, null, function () {
-    return createElement(parts.SplitWorkspace, { controller: controller, live: live });
+    return createElement(parts.SplitWorkspace, {
+      controller: controller,
+      renderSlot: nativeHost.renderSlot,
+      SessionProvider: nativeHost.SessionProvider,
+    });
   }));
 }
 if (mode === 'relay') {
@@ -607,6 +754,9 @@ if (mode === 'palette' || mode === 'all') {
   if (mode === 'palette') {
     state.prefs = Object.assign({}, state.prefs, { dockOpen: true });
     state.ui = Object.assign({}, state.ui, { paletteOpen: true });
+    // The snapshot is a shallow copy taken earlier; publish the fixture state
+    // before the first mount so the palette and dock open on load.
+    notify();
   }
   const dock = document.createElement('div');
   if (mode === 'palette') {
@@ -616,4 +766,15 @@ if (mode === 'palette' || mode === 'all') {
   const holder = document.createElement('div');
   document.body.appendChild(holder);
   mount(holder, createElement(parts.SessionPalette, { controller: controller }));
+  const treeHolder = document.createElement('div');
+  document.body.appendChild(treeHolder);
+  mount(treeHolder, createElement(parts.SessionTreePopup, { controller: controller }));
+}
+if (mode === 'treepopup') {
+  state.prefs = Object.assign({}, state.prefs, { dockOpen: false });
+  state.ui = Object.assign({}, state.ui, { treePopup: { open: true, sessionId: state.currentId } });
+  notify();
+  const holder = document.createElement('div');
+  document.body.appendChild(holder);
+  mount(holder, createElement(parts.SessionTreePopup, { controller: controller }));
 }

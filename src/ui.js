@@ -11,26 +11,19 @@ function cx() {
 }
 
 /**
- * Focus a split pane, wherever the click came from.
+ * Focus one split pane from outside the board (dock, tab strip, shortcuts).
  *
- * A pane is already a real session with its own composer, so the host's own
- * "which session am I in" has to move with the pane. Otherwise the board can
- * show the caret in pane 3 while a submission, a shortcut or a folded dialog
- * still lands in the session open in pane 1. The dock row and the tab strip are
- * outside the board, so they cannot rely on the board's own focus effect. A
- * solo board hides the other panes quietly; revealing the target first means a
- * message is never typed into a pane that is not on screen.
+ * Each native conversation owns its composer through its SessionProvider, so
+ * moving focus never re-targets submissions. The controller still remembers the
+ * focused pane, reveals it from solo mode and lets the host chrome follow it.
  */
 function focusSplitPane(controller, id) {
-  if (controller !== undefined && controller !== null && typeof controller.focusPane === 'function') controller.focusPane(id);
-  if (controller !== undefined && controller !== null && typeof controller.openSession === 'function') controller.openSession(id);
-  if (controller !== undefined && controller !== null && typeof controller.revealPane === 'function') controller.revealPane(id);
-  // The pane's composer is where the next keystroke has to go: a session opened
-  // from the dock leaves focus on the dock button otherwise.
+  if (controller === undefined || controller === null) return;
+  if (typeof controller.focusPane === 'function') controller.focusPane(id);
+  if (typeof controller.revealPane === 'function') controller.revealPane(id);
+  if (typeof controller.activatePane === 'function') controller.activatePane(id);
   if (typeof document === 'undefined' || typeof setTimeout !== 'function') return;
   const selector = '[data-dsr-pane="' + String(id).replace(/"/g, '') + '"]';
-  // Anything that takes typing counts: the host composer is a textarea, but a
-  // contenteditable editor or a bare input show up in some host builds.
   const writable = 'textarea, [contenteditable="true"], [contenteditable=""], input[type="text"], input:not([type])';
   const land = function () {
     const pane = document.querySelector(selector);
@@ -38,20 +31,13 @@ function focusSplitPane(controller, id) {
     const input = pane.querySelector(writable);
     if (input === null || typeof input.focus !== 'function') return null;
     input.focus({ preventScroll: true });
-    // Putting the caret at the end of a draft should not scroll the pane to it:
-    // the pane itself is the thing the reader is looking at.
     try {
       if (typeof input.setSelectionRange === 'function' && typeof input.value === 'string') {
-        const end = input.value.length;
-        input.setSelectionRange(end, end);
+        input.setSelectionRange(input.value.length, input.value.length);
       }
     } catch (error) { /* editors that own their selection */ }
     return input;
   };
-  // The pane may still be mounting (a board opened by this same click has to
-  // render its conversation first), so retry a few frames instead of guessing
-  // one delay: without this the caret stays in the dock and the question goes
-  // to whatever the host had selected before.
   let attempt = 0;
   const tick = function () {
     if (land() !== null) return;
@@ -78,6 +64,32 @@ function useRadar(controller) {
 }
 
 /**
+ * Subscribe to a derived slice of the radar snapshot. The cache is what makes
+ * useSyncExternalStore safe here: a publish that leaves the slice equal returns
+ * the previous object, so React skips the render entirely. Surfaces that show
+ * live native conversations use this to stay off the 64 ms telemetry tick.
+ */
+function useRadarSlice(controller, selector, equal) {
+  const selectorRef = useRef(selector);
+  const equalRef = useRef(equal);
+  selectorRef.current = selector;
+  equalRef.current = equal;
+  const cacheRef = useRef(null);
+  const subscribe = useCallback(callback => controller.subscribe(callback), [controller]);
+  const read = useCallback(function () {
+    const next = selectorRef.current(controller.getSnapshot());
+    const cache = cacheRef.current;
+    if (cache !== null) {
+      const same = equalRef.current ? equalRef.current(cache.value, next) : Object.is(cache.value, next);
+      if (same) return cache.value;
+    }
+    cacheRef.current = { value: next };
+    return next;
+  }, [controller]);
+  return useSyncExternalStore(subscribe, read, read);
+}
+
+/**
  * In-page fallbacks for the plugin's own shortcuts.
  *
  * The host registry owns the gestures whenever it accepted every command. When
@@ -87,44 +99,59 @@ function useRadar(controller) {
  */
 function useShortcutFallback(controller) {
   useEffect(function () {
-    if (controller.hasShortcut === true) return undefined;
     const onKey = function (event) {
-      if (event.defaultPrevented || event.ctrlKey || event.metaKey) return;
-      if (event.altKey && event.shiftKey) {
-        if (event.code === 'KeyS') {
-          event.preventDefault();
-          controller.toggleSplit();
-        }
+      if (event.defaultPrevented || event.isComposing) return;
+      const state = typeof controller.getSnapshot === 'function' ? controller.getSnapshot() : {};
+      const managed = controller.hasShortcut === true;
+      // The host owns every registered command once it accepted all of them.
+      // The one gesture the host cannot express on Web is the plain Ctrl+F
+      // default, so keep that legacy alias until the reader customizes it.
+      const legacyFind = shortcutAllowsLegacyFind(state) && shortcutIsPrimaryFindEvent(event);
+      const hit = function (id) { return !managed && shortcutMatchesEvent(state, id, event); };
+      if (hit('sessionRadar.split')) {
+        event.preventDefault();
+        controller.toggleSplit();
         return;
       }
-      if (!event.altKey) return;
-      const digit = /^Digit([1-6])$/.exec(event.code);
-      if (digit !== null) {
-        const id = typeof controller.splitIds === 'function' ? controller.splitIds()[Number(digit[1]) - 1] : undefined;
+      for (let slot = 1; slot <= SPLIT_MAX; slot += 1) {
+        if (!hit('sessionRadar.pane' + slot)) continue;
+        const id = typeof controller.splitIds === 'function' ? controller.splitIds()[slot - 1] : undefined;
         if (id !== undefined) {
           event.preventDefault();
           focusSplitPane(controller, id);
         }
         return;
       }
-      if (event.code === 'BracketRight') {
+      if (hit('sessionRadar.pinnedNext')) {
         event.preventDefault();
         controller.cyclePinned(1);
         return;
       }
-      if (event.code === 'BracketLeft') {
+      if (hit('sessionRadar.pinnedPrev')) {
         event.preventDefault();
         controller.cyclePinned(-1);
         return;
       }
-      if (event.code === 'KeyP') {
+      if (hit('sessionRadar.pinCurrent')) {
         event.preventDefault();
         controller.togglePinnedCurrent();
         return;
       }
-      if (event.code === 'KeyR') {
+      if (hit('sessionRadar.tabMode')) {
+        event.preventDefault();
+        if (typeof controller.toggleTabMode === 'function') controller.toggleTabMode();
+        return;
+      }
+      if (hit('sessionRadar.toggle')) {
         event.preventDefault();
         controller.toggle();
+        return;
+      }
+      if (hit('sessionRadar.palette') || legacyFind) {
+        if (typeof controller.openPalette !== 'function') return;
+        event.preventDefault();
+        if (state.ui && state.ui.paletteOpen === true) return;
+        controller.openPalette();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -1129,56 +1156,6 @@ function OutputSection(props) {
   ]);
 }
 
-const TURN_STATE_LABEL = { done: '已完成', running: '进行中', open: '已中断', error: '有失败' };
-
-/** Short verb for a per-turn file record, shown on its change pill. */
-const FILE_TOOL_LABEL = { write: '写入', edit: '编辑', apply_patch: '补丁', str_replace_editor: '编辑', present: '交付' };
-
-function fileToolLabel(item) {
-  if (item.kind === 'presented') return '交付';
-  return FILE_TOOL_LABEL[item.tool] || '改动';
-}
-
-/** One file the round touched, kept as the smallest unit of "what changed". */
-function TurnFilePill(props) {
-  const item = props.item;
-  const label = item.name || basename(item.path);
-  const title = item.path + ' · ' + fileToolLabel(item) + (item.description ? ' · ' + item.description : '');
-  const inner = [
-    h(Icon, { name: item.kind === 'presented' ? 'deliver' : 'code', size: 11, key: 'icon' }),
-    h('span', { className: 'dsr-file-pill__tool', key: 'tool' }, fileToolLabel(item)),
-    h('span', { key: 'name' }, label),
-  ];
-  return props.onPreview
-    ? h('button', { type: 'button', className: 'dsr-file-pill is-change', key: item.path, title: title, onClick: function () { props.onPreview(item); } }, inner)
-    : h('span', { className: 'dsr-file-pill is-change', key: item.path, title: title }, inner);
-}
-
-/** One round as a scannable row: state, one-line digest of what it did, tokens. */
-/**
- * A block of text that shows a readable slice and unfolds to the whole thing.
- * Prompts, replies and reasoning are kept verbatim by the ledger, so a long
- * message is only ever one click away from its full body.
- */
-function ExpandableText(props) {
-  const text = typeof props.text === 'string' ? props.text : '';
-  const limit = Number(props.limit) > 0 ? Number(props.limit) : 640;
-  const [open, setOpen] = useState(false);
-  if (text === '') return null;
-  const long = text.length > limit;
-  const shown = long && !open ? text.slice(0, limit).replace(/\s+$/, '') + '…' : text;
-  return h('div', { className: cx('dsr-prose', open && 'is-open') }, [
-    h('p', { className: 'dsr-prose__text', key: 'text' }, shown),
-    long ? h('button', {
-      type: 'button',
-      className: 'dsr-prose__more',
-      key: 'more',
-      'aria-expanded': open ? 'true' : 'false',
-      onClick: function () { setOpen(!open); },
-    }, open ? '收起' : '展开全文 · ' + text.length + ' 字') : null,
-  ]);
-}
-
 /* ---- pi-style conversation tree -----------------------------------------
    Inspired by pi's session tree: entries are individual messages/tool calls,
    branches are children of the entry they were cut from, the active leaf is
@@ -1415,7 +1392,7 @@ function PiTreeView(props) {
   return h('div', { className: cx('dsr-pi', props.variant === 'card' && 'is-card') }, [
     h('div', { className: 'dsr-pi__tools', key: 'tools' }, [
       h('input', {
-        type: 'search', className: 'dsr-pi__search', value: query, placeholder: '搜索提问与回复…', 'aria-label': '搜索会话树条目',
+        type: 'search', className: 'dsr-pi__search', value: query, autoFocus: props.autoFocusSearch === true, placeholder: '搜索提问与回复…', 'aria-label': '搜索会话树条目',
         onChange: function (event) { setQuery(event.target.value); },
       }),
       h('select', { className: 'dsr-pi__filter', value: filter, 'aria-label': '筛选会话树条目类型', onChange: function (event) { setFilter(event.target.value); } },
@@ -2385,7 +2362,7 @@ function ActivityView(props) {
     ? activityRange(state.activity || {}, { from: customFrom, to: customTo, grain: grain, turns: turnLedger, scope: scopeIds }, props.now)
     : activityBuckets(state.activity || {}, mode, props.now, { turns: turnLedger, scope: scopeIds });
   const windowRange = customActive ? { start: view.start, end: view.end } : null;
-  const wall = activityWall(state.activity || {}, props.now, 53, windowRange, scopeIds);
+  const wall = activityWall(state.activity || {}, props.now, 53, windowRange, scopeIds, turnLedger);
   const setRange = function (patch) {
     if (controller === undefined || controller === null || typeof controller.setPref !== 'function') return;
     controller.setPref('activityRange', { mode: mode, from: customFrom, to: customTo, grain: grain, timeMode: stored.timeMode === 'sum' ? 'sum' : 'busy', ...patch });
@@ -3078,6 +3055,79 @@ function TreePanel(props) {
   ]);
 }
 
+/**
+ * The conversation tree as a shortcut-opened modal: the same PiTreeView the
+ * right Sidebar shows, floated over the page for one session. The Sidebar tab
+ * remains the persistent home; this is only a second way in.
+ */
+function SessionTreePopup(props) {
+  const controller = props.controller;
+  const state = useRadar(controller);
+  const popup = state.ui && state.ui.treePopup;
+  const open = Boolean(popup && popup.open === true);
+  const sessionId = open && typeof popup.sessionId === 'string' ? popup.sessionId : '';
+  const entry = open && sessionId !== '' ? wsEntry(state, sessionId) : null;
+  useEffect(function () {
+    if (!open) return undefined;
+    const onKey = function (event) {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      // A bookmark editor inside the tree calls preventDefault on its own Esc,
+      // so this only closes the popup when the tree is not editing.
+      if (typeof controller.closeTreePopup === 'function') controller.closeTreePopup();
+    };
+    window.addEventListener('keydown', onKey);
+    return function () { window.removeEventListener('keydown', onKey); };
+  }, [open, controller]);
+  // Same pattern as the palette: when the host refused any command it keeps
+  // controller.hasShortcut false, and this surface owns the effective
+  // tree-popup binding itself. When the host accepted every command it runs
+  // the toggle, so stay quiet.
+  useEffect(function () {
+    if (controller.hasShortcut === true) return undefined;
+    const onKey = function (event) {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (!shortcutMatchesEvent(state, 'sessionRadar.treePopup', event)) return;
+      if (typeof controller.toggleTreePopup !== 'function') return;
+      event.preventDefault();
+      controller.toggleTreePopup();
+    };
+    window.addEventListener('keydown', onKey);
+    return function () { window.removeEventListener('keydown', onKey); };
+  }, [controller, state]);
+  if (!open) return null;
+  const close = function () { if (typeof controller.closeTreePopup === 'function') controller.closeTreePopup(); };
+  const openSidebar = function () {
+    close();
+    if (sessionId !== '' && typeof controller.openTreeIn === 'function') controller.openTreeIn(sessionId);
+  };
+  return h('div', { className: 'dsr-treepopup', role: 'presentation' }, [
+    h('div', { className: 'dsr-treepopup__veil', key: 'veil', 'aria-hidden': 'true', onClick: close }),
+    h('div', { className: 'dsr-treepopup__panel', key: 'panel', role: 'dialog', 'aria-modal': 'true', 'aria-label': '会话树' }, [
+      h('header', { className: 'dsr-treepopup__head', key: 'head' }, [
+        h('div', { className: 'dsr-treepopup__copy', key: 'copy' }, [
+          h('h2', { className: 'dsr-treepopup__title', key: 'title' }, [
+            h(Icon, { name: 'branch', size: 13, key: 'i' }),
+            h('span', { key: 't' }, '会话树'),
+          ]),
+          h('p', { className: 'dsr-treepopup__sub', key: 'sub' }, sessionId === ''
+            ? '没有可显示的会话'
+            : wsTitle(entry, sessionId) + ' · 只显示提问与每轮最终回复'),
+        ]),
+        h('div', { className: 'dsr-treepopup__acts', key: 'acts' }, [
+          sessionId !== '' ? h('button', { type: 'button', className: 'dsr-treepopup__open', key: 'open', title: '在右侧栏的会话树页签里打开', onClick: openSidebar }, '在侧栏打开') : null,
+          h(IconButton, { key: 'close', label: '关闭会话树', onClick: close }, h(Icon, { name: 'close', size: 13 })),
+        ]),
+      ]),
+      h('div', { className: 'dsr-treepopup__body', key: 'body' }, sessionId === ''
+        ? h('p', { className: 'dsr-treepopup__empty', key: 'empty' }, '当前没有可以展开会话树的会话。'
+          + (shortcutLabel(state, 'sessionRadar.treePopup') !== ''
+            ? '先打开一个会话，再按 ' + shortcutLabel(state, 'sessionRadar.treePopup') + '。'
+            : '先打开一个会话。'))
+        : h(PiTreeView, { key: 'tree-' + sessionId, controller: controller, state: state, sessionId: sessionId, variant: 'panel', autoFocusSearch: true })),
+    ]),
+  ]);
+}
+
 function gitCommitTitle(commit, state) {
   if (commit.kind === 'baseline') return '基线快照';
   if (commit.kind === 'safety') return '恢复前自动备份';
@@ -3275,7 +3325,7 @@ function installRadarStyles() {
   const existing = typeof document.querySelectorAll === 'function'
     ? document.querySelectorAll(selector)
     : [document.querySelector(selector)];
-  const css = RADAR_CSS + WORKSPACE_CSS + WORKFLOW_CSS;
+  const css = RADAR_CSS + WORKSPACE_CSS + SPLIT_CSS + WORKFLOW_CSS;
   let updated = false;
   for (const style of existing) {
     if (!style) continue;
@@ -3481,27 +3531,25 @@ function apply(ctx) {
   };
   register('sidebar.panellist', { name: 'sidebar.panellist', id: 'session-manager', order: 17, label: function () { return '会话管理器'; } }, ManagerPanelIcon);
   register('main', { name: 'main', key: 'session-manager' }, function (props) { return h(RadarPage, { controller: controller }); });
-  // The split board gets its own seat, which is what makes the host hand this
-  // entry a SessionProvider: each column binds a retained session to the host's
-  // reusable `conversation.content` factory through it, so every column keeps
-  // its own composer, approvals and attachments.
+  // The board declares its own session-scoped child slot. That declaration is
+  // what makes the host give this seat a SessionProvider and a bound renderSlot;
+  // each pane then mounts its own retained session and asks the host for the
+  // native embedded conversation. The child is private to this plugin, so the
+  // host's own conversation slots keep their single owners.
+  const splitOpenWorkspace = function (workspaceId, adopt) {
+    return ctx.uiWorkspace.openWorkspace(workspaceId, adopt);
+  };
   register('main', {
     name: 'main',
     key: 'session-manager.split',
+    children: {
+      [SPLIT_NATIVE_SLOT]: { kind: 'single', scope: 'session', inject: { openWorkspace: splitOpenWorkspace } },
+    },
   }, function (props) {
-    // This seat declares one session-scoped child, so the host hands it a
-    // SessionProvider - and, because it is itself a session-scoped renderer, the
-    // bound renderSlot it uses to render that child for one session at a time.
-    // Keep the live seat object stable: a new one on every render would defeat
-    // the pane memo and re-render the conversations on each telemetry publish.
-    const live = useMemo(function () {
-      return {
-        renderSlot: props.renderSlot,
-        SessionProvider: props.SessionProvider,
-      };
-    }, [props.renderSlot, props.SessionProvider]);
-    return h(SplitWorkspace, { controller: controller, live: live });
-  });
+    return h(SplitBoardBoundary, { onBack: function () { controller.hideSplit(); } },
+      h(SplitWorkspace, props));
+  }, function () { return { controller: controller }; });
+  register(SPLIT_NATIVE_SLOT, { name: SPLIT_NATIVE_SLOT }, SplitConversationSurface);
   register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.dock' }, Dock, function () { return { controller: controller }; });
   // The browser chrome: a fixed tab strip, the right dock, its collapsed
   // handle, and the rewind dialog. They are separate occupants so the tab bar
@@ -3513,6 +3561,8 @@ function apply(ctx) {
   // Always mounted so the shortcut has somewhere to land; it renders nothing at
   // rest.
   register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.palette' }, SessionPalette, function () { return { controller: controller }; });
+  // The conversation tree as a shortcut-opened modal, alongside the Sidebar tab.
+  register('shell.overlay', { name: 'shell.overlay', id: 'session-manager.treePopup' }, SessionTreePopup, function () { return { controller: controller }; });
   // One visible way into the split board from inside a conversation, next to the
   // session title's own utilities; the tab strip and the dock carry the rest.
   register('conversation.session.header.utilities', { name: 'conversation.session.header.utilities', id: 'session-manager.split', order: 30 }, SplitEntryButton, function () { return { controller: controller }; });
@@ -3605,6 +3655,9 @@ function apply(ctx) {
       } catch (error) {
         try {
           disposers.push(shortcuts.register(build(false)));
+          // Registered for desktop only: the current Web runtime has no host
+          // binding, so keep the in-page fallback armed.
+          allRegistered = false;
           return true;
         } catch (retryError) {
           console.warn('[dsh-session-manager] ' + label + ' shortcut registration failed:', error, retryError);
@@ -3628,61 +3681,68 @@ function apply(ctx) {
     };
     /** One shortcut spec, as the host wants it. */
     const asCommand = function (spec, withWeb) {
+      const definition = SHORTCUT_DEFAULTS[spec.id] || {};
+      const desktop = definition.desktop || { code: 'KeyF', modifiers: ['primary'] };
+      const web = definition.web || null;
       return {
         id: spec.id,
         label: function () { return spec.label; },
         aliases: spec.aliases,
-        defaults: altDefaults(spec.code, spec.desktopModifiers || ['alt'], withWeb ? spec.webModifiers : null),
-        regions: spec.regions || ['page', 'editable'],
+        defaults: altDefaults(desktop.code, desktop.modifiers, withWeb && web !== null ? web.modifiers : null),
+        regions: spec.regions || definition.regions || ['page', 'editable'],
         modals: [],
         resolve: spec.resolve,
       };
     };
     register(function (withWeb) {
       return asCommand({
-        id: 'sessionRadar.toggle', code: 'KeyR', webModifiers: ['primary', 'alt', 'shift'],
+        id: 'sessionRadar.toggle',
         label: '切换会话雷达', aliases: ['open session radar', 'toggle session radar'],
-        regions: ['page', 'editable', 'terminal'],
         resolve: function () { return { status: 'handled', run: function () { controller.toggle(); } }; },
       }, withWeb);
     }, 'radar');
 
     for (const spec of [
       {
-        id: 'sessionRadar.pinnedNext', code: 'BracketRight', webModifiers: ['primary', 'alt'],
+        id: 'sessionRadar.pinnedNext',
         label: '切换到下一个固定会话', aliases: ['next pinned session'],
         resolve: function () { return { status: 'handled', run: function () { return controller.cyclePinned(1); } }; },
       },
       {
-        id: 'sessionRadar.pinnedPrev', code: 'BracketLeft', webModifiers: ['primary', 'alt'],
+        id: 'sessionRadar.pinnedPrev',
         label: '切换到上一个固定会话', aliases: ['previous pinned session'],
         resolve: function () { return { status: 'handled', run: function () { return controller.cyclePinned(-1); } }; },
       },
       {
-        id: 'sessionRadar.pinCurrent', code: 'KeyP', webModifiers: ['primary', 'alt'],
+        id: 'sessionRadar.pinCurrent',
         label: '固定或取消固定当前会话', aliases: ['pin current session', 'unpin current session'],
         resolve: function () { return { status: 'handled', run: function () { return controller.togglePinnedCurrent(); } }; },
       },
       {
-        // Ctrl+F, the find gesture the reader already knows. The Web build's
-        // host refuses a bare primary binding, so the registered web default
-        // keeps Alt as well; the palette also listens for plain Ctrl+F itself,
-        // which is what the desktop app and the browser tab both deliver.
-        id: 'sessionRadar.palette', code: 'KeyF', desktopModifiers: ['primary'], webModifiers: ['primary', 'alt'],
-        label: '搜索并跳转到会话（Ctrl+F）', aliases: ['quick open session', 'search sessions', 'jump to session'],
-        regions: ['page', 'editable'],
+        id: 'sessionRadar.tabMode',
+        label: '切换置顶会话 / 活跃会话', aliases: ['toggle pinned and active sessions', 'switch session list'],
+        resolve: function () { return { status: 'handled', run: function () { return controller.toggleTabMode(); } }; },
+      },
+      {
+        id: 'sessionRadar.palette',
+        label: '搜索并跳转到会话', aliases: ['quick open session', 'search sessions', 'jump to session'],
         resolve: function () { return { status: 'handled', run: function () { return controller.openPalette(); } }; },
+      },
+      {
+        id: 'sessionRadar.treePopup',
+        label: '打开或关闭会话树弹窗', aliases: ['open session tree', 'toggle session tree popup', 'conversation tree popup'],
+        resolve: function () { return { status: 'handled', run: function () { return controller.toggleTreePopup(); } }; },
       },
     ]) {
       register(function (withWeb) { return asCommand(spec, withWeb); }, spec.id);
     }
-    // Alt+1…6 jumps straight to the Nth split pane. The number is the pane's own
+    // Alt+1…3 jumps straight to the Nth split pane. The number is the pane's own
     // position on the board, so the gesture matches what the board shows.
-    for (let slot = 1; slot <= 6; slot += 1) {
+    for (let slot = 1; slot <= SPLIT_MAX; slot += 1) {
       const index = slot - 1;
       register(function (withWeb) {
         return asCommand({
-          id: 'sessionRadar.pane' + slot, code: 'Digit' + slot, webModifiers: ['primary', 'alt'],
+          id: 'sessionRadar.pane' + slot,
           label: '聚焦第 ' + slot + ' 个分屏窗格', aliases: ['focus split pane ' + slot],
           resolve: function () {
             const id = controller.splitIds()[index];
@@ -3694,10 +3754,8 @@ function apply(ctx) {
     }
     register(function (withWeb) {
       return asCommand({
-        id: 'sessionRadar.split', code: 'KeyS',
-        desktopModifiers: ['alt', 'shift'], webModifiers: ['primary', 'alt', 'shift'],
+        id: 'sessionRadar.split',
         label: '打开或收起分屏监控', aliases: ['toggle split monitor', 'split sessions'],
-        regions: ['page', 'editable', 'terminal'],
         resolve: function () { return { status: 'handled', run: function () { controller.toggleSplit(); } }; },
       }, withWeb);
     }, 'split');
@@ -3707,6 +3765,7 @@ function apply(ctx) {
   } else {
     controller.hasShortcut = false;
   }
+  if (shortcuts && typeof controller.watchShortcuts === 'function') controller.watchShortcuts(shortcuts);
   // The workspace column lives in the host, so its ordering is a host contribution
   // rather than a slot: wait for the menu service without blocking the rest.
   if (typeof ctx.inject === 'function') {
